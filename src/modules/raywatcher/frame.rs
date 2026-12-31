@@ -585,7 +585,7 @@ impl LightingRecord {
 
 fn srgb_to_linear(encoded: Vec3) -> Vec3 {
     let convert = |v: f32| {
-        let v = v.max(0.0);
+        let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
         if v <= 0.04045 {
             v / 12.92
         } else {
@@ -639,7 +639,7 @@ pub fn tracked_celestial_light(
         let low_sun = Vec3::new(1.22, 0.58, 0.24);
         let high_sun = Vec3::new(1.12, 1.06, 0.96);
         let base_tint = low_sun.lerp(high_sun, smooth_noon);
-        let energy = (0.32 + 1.08 * elev_norm.powf(0.62)) * elev_fade;
+        let energy = (0.32 + 1.08 * elev_norm.clamp(0.0, 1.0).powf(0.62)) * elev_fade;
         let sun_col = base_tint * energy;
         let intensity = ((0.28 + 0.72 * elev_norm.powf(0.55)) * elev_fade).clamp(0.0, 1.0);
         if dir.length_squared() > 0.5 {

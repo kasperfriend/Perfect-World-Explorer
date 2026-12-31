@@ -1018,7 +1018,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rad = max(imp.z, 0.35);
         if (d2 < rad * rad) {
             let inv_rad = 1.0 / rad;
-            let t = sqrt(d2) * inv_rad;
+            let t = sqrt(max(d2, 0.0)) * inv_rad;
             let falloff = 1.0 - t * t;
             let ring = falloff * falloff;
             vel += clamp(imp.w, -1.0, 1.0) * ring * 0.36;
@@ -1167,7 +1167,7 @@ fn voronoi_edge(p: vec2<f32>) -> f32 {
             }
         }
     }
-    return max(sqrt(md2) - sqrt(md1), 0.0);
+    return max(sqrt(max(md2, 0.0)) - sqrt(max(md1, 0.0)), 0.0);
 }
 
 // Physical Gerstner-inspired trochoidal wave with analytic slope.
@@ -1381,12 +1381,12 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
     let row = face / 3u;
     let fx = f32(col) * fw + fuv.x * (fw - 1.0);
     let fy = f32(row) * fh + fuv.y * (fh - 1.0);
-    let x0 = i32(floor(fx));
-    let y0 = i32(floor(fy));
-    let x_max = min(i32(f32(col + 1u) * fw) - 1, i32(dim.x) - 1);
-    let y_max = min(i32(f32(row + 1u) * fh) - 1, i32(dim.y) - 1);
-    let x1 = clamp(x0 + 1, 0, max(x_max, 0));
-    let y1 = clamp(y0 + 1, 0, max(y_max, 0));
+    let x_max = max(min(i32(f32(col + 1u) * fw) - 1, i32(dim.x) - 1), 0);
+    let y_max = max(min(i32(f32(row + 1u) * fh) - 1, i32(dim.y) - 1), 0);
+    let x0 = clamp(i32(floor(fx)), 0, x_max);
+    let y0 = clamp(i32(floor(fy)), 0, y_max);
+    let x1 = clamp(x0 + 1, 0, x_max);
+    let y1 = clamp(y0 + 1, 0, y_max);
     let frac_xy = vec2<f32>(fx - f32(x0), fy - f32(y0));
     let c00 = textureLoad(src_sky_env, vec2<i32>(x0, y0), 0).rgb;
     let c10 = textureLoad(src_sky_env, vec2<i32>(x1, y0), 0).rgb;
@@ -1396,7 +1396,7 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
 }
 
 fn sky_fallback(dir: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, amb: vec3<f32>, fog: vec3<f32>) -> vec3<f32> {
-    let up_t = pow(clamp(dir.y, 0.0, 1.0), 0.48);
+    let up_t = pow(max(clamp(dir.y, 0.0, 1.0), 1e-6), 0.48);
     let zenith = max(amb * 0.95, vec3<f32>(fog.r * 0.50, fog.g * 0.72, fog.b * 1.10));
     var col = mix(fog, zenith, up_t);
     let dir_l2 = dot(dir, dir);
@@ -1507,7 +1507,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_t = 1.0 / vec2<f32>(f32(tw), f32(th));
     let uv = (vec2<f32>(gid.xy) + 0.5) * inv_t;
     let full_dim = vec2<i32>(textureDimensions(scene_depth));
-    let full_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let full_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
     let depth = textureLoad(scene_depth, full_px, 0);
 
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
@@ -1517,7 +1517,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let near_w = max(abs(near_h.w), 1e-6) * select(-1.0, 1.0, near_h.w >= 0.0);
     let far_w = max(abs(far_h.w), 1e-6) * select(-1.0, 1.0, far_h.w >= 0.0);
     let rd_raw = (far_h.xyz / far_w) - (near_h.xyz / near_w);
-    let ray_dir = rd_raw * inverseSqrt(max(dot(rd_raw, rd_raw), 1e-8));
+    let rd_l2 = dot(rd_raw, rd_raw);
+    let ray_dir = select(vec3<f32>(0.0, -1.0, 0.0), rd_raw * inverseSqrt(max(rd_l2, 1e-8)), rd_l2 > 1e-8);
 
     var scene_dist = 12000.0;
     var scene_world = eye + ray_dir * scene_dist;
@@ -1604,16 +1605,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let rim_disp = mix(vec3<f32>(0.08, 0.42, 0.46), sun_col * 0.85, 0.45);
                 let rim_shimmer = rim_band * rim_disp * 0.34;
                 let surf_col = mix(tir_col, above_col * (0.95 + 0.15 * brightness), snell_window) + rim_shimmer;
-                let under_trans = exp(-sigma * min(surf_t, 120.0) * 0.36);
+                let under_trans = exp(-max(sigma, vec3<f32>(0.0)) * clamp(surf_t, 0.0, 120.0) * 0.36);
                 let out_col = surf_col * under_trans + deep_scatter * (1.0 - under_trans) * 1.15;
-                textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(out_col, 1.0));
+                textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(max(out_col, vec3<f32>(0.0)), 1.0));
                 return;
             }
             let under_dist = min(scene_dist, 150.0);
-            let trans = exp(-sigma * under_dist * 0.42);
+            let trans = exp(-max(sigma, vec3<f32>(0.0)) * max(under_dist, 0.0) * 0.42);
             let bg = select(deep_scatter, textureSampleLevel(raster_bg, linear_samp, uv, 0.0).rgb, u.flags.z != 0u);
             var under_col = bg * trans + deep_scatter * (1.0 - trans) * 1.25;
-            let inv_clarity = 1.0 / clarity;
+            let inv_clarity = 1.0 / max(clarity, 0.05);
             if (depth > 0.00001 && u.optics.z > 0.01) {
                 let c = caustic_pattern(scene_world.xz, time) * exp(-max(h - scene_world.y, 0.0) * (0.06 * inv_clarity));
                 under_col += sun_col * c * u.optics.z * 0.22 * trans;
@@ -1635,14 +1636,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (d_surf < 28.0) {
                         let surf_xz = sp.xz + sun_dir.xz * (d_surf * inv_sun_y_u);
                         let beam = caustic_pattern(surf_xz * 0.55, time * 0.75);
-                        let atten = exp(-(d_surf * 0.085 + st * 0.045) * inv_clarity);
+                        let atten = exp(-max(d_surf * 0.085 + st * 0.045, 0.0) * inv_clarity);
                         shaft_acc += beam * atten;
                     }
                 }
                 let shaft_tint = mix(vec3<f32>(0.08, 0.34, 0.30), vec3<f32>(0.06, 0.42, 0.48), blue_mix);
                 under_col += shaft_tint * sun_col * (shaft_acc * (1.0 / 12.0)) * phase_u * u.optics.z * 0.52;
             }
-            textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(under_col, 1.0));
+            textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(max(under_col, vec3<f32>(0.0)), 1.0));
             return;
         }
     }
@@ -1722,8 +1723,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var shore_dir = vec2<f32>(0.916, 0.401);
     var shore_blend = 0.0;
     if (depth > 0.00001 && water_depth > 0.15 && water_depth < 12.0 && best_t < 260.0) {
-        let px_r = clamp(full_px + vec2<i32>(3, 0), vec2<i32>(0), full_dim - vec2<i32>(1));
-        let px_d = clamp(full_px + vec2<i32>(0, 3), vec2<i32>(0), full_dim - vec2<i32>(1));
+        let px_r = clamp(full_px + vec2<i32>(3, 0), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
+        let px_d = clamp(full_px + vec2<i32>(0, 3), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
         let zr = textureLoad(scene_depth, px_r, 0);
         let zd = textureLoad(scene_depth, px_d, 0);
         if (zr > 0.00001 && zd > 0.00001) {
@@ -1790,7 +1791,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var bed_col = shallow_tint;
     let full_dim_f = vec2<f32>(full_dim);
     let inv_full_dim_f = vec2<f32>(1.0) / max(full_dim_f, vec2<f32>(1.0));
-    let full_dim_max = full_dim - vec2<i32>(1);
+    let full_dim_max = max(full_dim - vec2<i32>(1), vec2<i32>(0));
     if (u.flags.z != 0u) {
         let refract_scale = clamp(water_depth * 0.0055, 0.0, 0.015);
         var refract_uv = clamp(uv + normal.xz * refract_scale, vec2<f32>(0.001), vec2<f32>(0.999));
@@ -1815,13 +1816,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Beer-Lambert depth absorption with crisp emerald-turquoise shallow-to-deep exponential shift.
-    let optical_len = water_depth / max(ndotv, 0.35);
-    let trans = exp(-sigma * min(optical_len, 45.0));
-    let shallow_band = 1.0 - exp(-water_depth * 0.62);
+    let optical_len = max(water_depth, 0.0) / max(ndotv, 0.35);
+    let trans = exp(-max(sigma, vec3<f32>(0.0)) * clamp(optical_len, 0.0, 45.0));
+    let shallow_band = 1.0 - exp(-max(water_depth, 0.0) * 0.62);
     let shallow_glow = mix(vec3<f32>(0.038, 0.268, 0.240), vec3<f32>(0.032, 0.315, 0.295), blue_mix) * daylight * brightness;
     let trough_ao = mix(0.68, 1.12, smoothstep(-0.38, 0.34, disp_y / max(w_amp, 0.26)));
     let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.55), deep_scatter, clamp(shallow_band * 0.85, 0.0, 1.0)) * trough_ao;
-    var water_col = bed_col * trans + scatter_col * (1.0 - trans);
+    var water_col = max(bed_col, vec3<f32>(0.0)) * trans + max(scatter_col, vec3<f32>(0.0)) * (1.0 - trans);
 
     // Drifting cloud shadow + analytic wave-crest self-shadowing on steep rolling backs.
     let c_shadow = sample_cloud_shadow(hit_pos, sun_dir);
@@ -1834,7 +1835,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Normal-aware tri-planar chromatic Voronoi caustics wrapping around submerged rocks, walls & Walker legs.
     if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 28.0) {
-        let c_fade = exp(-water_depth * (0.16 / clarity)) * smoothstep(0.0, 0.45, water_depth);
+        let c_fade = exp(-max(water_depth, 0.0) * (0.16 / max(clarity, 0.05))) * smoothstep(0.0, 0.45, water_depth);
         let disp = 0.055 * (1.0 - smoothstep(1.5, 12.0, water_depth));
         var c_uv = scene_world.xz;
         if (c_fade > 0.005) {
@@ -1879,11 +1880,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (u.params.x > 0.001 && crest > 0.001) {
         let steep_face = smoothstep(0.10, 0.52, wave_steepness);
         let sss_raw = -sun_dir + normal * 0.40;
-        let sss_dir = sss_raw * inverseSqrt(max(dot(sss_raw, sss_raw), 1e-8));
+        let sss_l2 = dot(sss_raw, sss_raw);
+        let sss_dir = select(normal, sss_raw * inverseSqrt(max(sss_l2, 1e-8)), sss_l2 > 1e-8);
         let sss_d = max(dot(v, sss_dir), 0.0);
         let sss_back = sss_d * sss_d * sss_d;
         let sss_wrap = 0.28 + 0.72 * sss_back;
-        let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-water_depth * 0.42)) * u.params.x;
+        let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-max(water_depth, 0.0) * 0.42)) * u.params.x;
         let sss_tint = mix(vec3<f32>(0.035, 0.39, 0.33), vec3<f32>(0.028, 0.44, 0.40), blue_mix);
         water_col += sss_tint * mix(u.ambient_color.rgb * daylight, lit_sun, 0.62) * sss * 0.72;
     }

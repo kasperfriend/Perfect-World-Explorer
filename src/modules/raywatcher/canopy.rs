@@ -75,7 +75,7 @@ pub fn effective_fog_start_distance(requested: f32, fog_end: f32) -> f32 {
 /// Values above one darken only partially attenuated map samples; open paths stay
 /// at 1.0 and opaque blockers stay at 0.0.
 pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
-    if !strength.is_finite() || strength <= 0.0 {
+    if !visibility.is_finite() || !strength.is_finite() || strength <= 0.0 {
         return 0.0;
     }
     visibility.clamp(0.0, 1.0).powf(strength.clamp(0.0, 8.0))
@@ -223,7 +223,8 @@ pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
     let u1 = ((step + 1) as f32 / count).clamp(0.0, 1.0);
     let start = u0.powf(1.65);
     let end = u1.powf(1.65);
-    start + (end - start) * jitter.clamp(0.0, 1.0)
+    let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.5 };
+    start + (end - start) * j
 }
 
 /// Normalized Henyey-Greenstein phase function (integrates to one over 4π).
@@ -2014,16 +2015,17 @@ fn shaft_map_moon(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 fn phase_hg(cos_theta: f32, g: f32) -> f32 {
+    let gg = clamp(g, -0.95, 0.95);
     let c = clamp(cos_theta, -1.0, 1.0);
-    let b = max(1.0 + g * g - 2.0 * g * c, 1e-5);
+    let b = max(1.0 + gg * gg - 2.0 * gg * c, 1e-5);
     let d = b * sqrt(b);
-    return (1.0 - g * g) / (4.0 * 3.14159265 * d);
+    return (1.0 - gg * gg) / (4.0 * 3.14159265 * d);
 }
 
 fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec2<f32> {
     let rel = world - center;
     return vec2<f32>(
-        dot(rel, right) / fog.map_data.x + 0.5,
+        dot(rel, right) / max(fog.map_data.x, 1e-4) + 0.5,
         dot(rel, up) / fog.map_data.x + 0.5
     );
 }
@@ -2247,7 +2249,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             source += moon_phase_col * visibility;
         }
-        let attenuation = exp(-density * segment);
+        let attenuation = exp(-max(density * segment, 0.0));
         scatter += transmittance * (1.0 - attenuation) * source;
         transmittance *= attenuation;
         if transmittance < 0.01 { break; }
@@ -2269,7 +2271,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
         vec2<u32>(rw - 1u, rh - 1u)
     );
     let current_depth = textureLoad(src_depth, vec2<i32>(full_pixel), 0);
-    let current = textureLoad(raw_fog, fog_pixel, 0);
+    let current = vec4<f32>(max(textureLoad(raw_fog, fog_pixel, 0).rgb, vec3<f32>(0.0)), clamp(textureLoad(raw_fog, fog_pixel, 0).a, 0.0, 1.0));
     var result = current;
 
     if temporal.flags.x != 0u {
@@ -2287,7 +2289,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         if !used_object_motion {
-            let uv = center / vec2<f32>(f32(rw), f32(rh));
+            let uv = center / max(vec2<f32>(f32(rw), f32(rh)), vec2<f32>(1.0));
             let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
             let previous_clip = temporal.previous_vp_times_current_inverse
                 * vec4<f32>(ndc, select(0.0001, current_depth, current_depth > 0.0), 1.0);
@@ -2452,7 +2454,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             if (center_depth > 0.0) {
                 let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
                 if (relative_depth > 0.008) { continue; }
-                depth_weight = exp(-relative_depth * 48.0);
+                depth_weight = exp(-max(relative_depth, 0.0) * 48.0);
             }
             let spatial_x = select(
                 select(spatial_x0, spatial_x1, dx == 0),

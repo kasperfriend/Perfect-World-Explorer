@@ -698,7 +698,7 @@ fn normal_weight(a: Vec3, b: Vec3, config: &DenoiseConfig) -> f32 {
         let d8 = d4 * d4;
         d8 * d8
     } else {
-        d.powf(config.phi_normal)
+        d.clamp(0.0, 1.0).powf(config.phi_normal.max(0.0))
     }
 }
 

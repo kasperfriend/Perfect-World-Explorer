@@ -99,7 +99,11 @@ pub fn dual_lobe_hg(cos_theta: f32, g_forward: f32, g_back: f32, blend: f32) -> 
     let hg = |c: f32, g: f32| {
         let g2 = g * g;
         let denom = (1.0 + g2 - 2.0 * g * c).max(1e-4);
-        (1.0 - g2) / (4.0 * std::f32::consts::PI * denom * denom.sqrt())
+        let g_c = g.clamp(-0.95, 0.95);
+    let g2_c = g_c * g_c;
+    let denom_c = (1.0 + g2_c - 2.0 * g_c * cos_theta.clamp(-1.0, 1.0)).max(1e-4);
+    let _ = (g2, denom);
+    (1.0 - g2_c) / (4.0 * std::f32::consts::PI * denom_c * denom_c.sqrt())
     };
     let b = blend.clamp(0.0, 1.0);
     hg(cos_theta, g_forward) * b + hg(cos_theta, g_back) * (1.0 - b)
@@ -1231,8 +1235,9 @@ fn ign(pixel: vec2<f32>, frame: f32) -> f32 {
 }
 
 fn hg(cos_t: f32, g: f32) -> f32 {
-    let g2 = g * g;
-    let d = max(1.0 + g2 - 2.0 * g * cos_t, 1e-4);
+    let gg = clamp(g, -0.95, 0.95);
+    let g2 = gg * gg;
+    let d = max(1.0 + g2 - 2.0 * gg * clamp(cos_t, -1.0, 1.0), 1e-4);
     return (1.0 - g2) / (4.0 * PI * d * sqrt(d));
 }
 
@@ -1535,13 +1540,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
-        let beer0 = exp(-od_sun * 0.92);
-        let powder = select(1.0, 1.0 - exp(-2.2 * od_sun), od_sun <= 3.5);
+        let beer0 = exp(-max(od_sun, 0.0) * 0.92);
+        let powder = select(1.0, 1.0 - exp(-2.2 * max(od_sun, 0.0)), od_sun <= 3.5);
         let rim = mix(0.68, 1.42, powder) * mix(0.86, 1.26, h) + golden_rim;
         let oct_rim_hi = mix(0.82, 1.12, h);
-        let b1 = sqrt(beer0);
-        let b2 = sqrt(b1);
-        let b3 = sqrt(b2);
+        let b1 = sqrt(max(beer0, 0.0));
+        let b2 = sqrt(max(b1, 0.0));
+        let b3 = sqrt(max(b2, 0.0));
         let scatter = (
             beer0 * phase * (rim * bump_relief)
             + 0.50 * b1 * mix(0.30, phase, 0.50) * oct_rim_hi
@@ -1560,7 +1565,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sample_lit = (sun_rad * scatter + amb * mix(0.62, 1.15, h)) * height_tint * shadow_tint;
 
         let march_len = base_step * grow;
-        let step_trans = exp(-density * march_len);
+        let step_trans = exp(-max(density * march_len, 0.0));
         light_accum += transmittance * (sample_lit - sample_lit * step_trans);
         weighted_dist += transmittance * sample_t;
         weight_sum += transmittance;
@@ -1652,8 +1657,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (ad > 0.0001) {
                     let ah = clamp((ap.y - alto_b) * (1.0 / 360.0), 0.0, 1.0);
                     let a_shade = mix(a_top_base, a_sun_peak, smoothstep(0.15, 0.85, ah)) + a_silver_add;
-                    let a_st = exp(-ad * a_step * 0.72);
-                    a_lit += a_trans * (a_shade * a_daylight) * (1.0 - a_st);
+                    let a_st = exp(-max(ad * a_step, 0.0) * 0.72);
+                    a_lit += a_trans * max(a_shade * a_daylight, vec3<f32>(0.0)) * (1.0 - a_st);
                     a_trans *= a_st;
                 }
             }
@@ -1730,11 +1735,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Check scene_depth so panning off foreground terrain/trees does not smear sky history.
     let full_dim = vec2<i32>(textureDimensions(scene_depth));
-    let full_max = full_dim - vec2<i32>(1);
+    let full_max = max(full_dim - vec2<i32>(1), vec2<i32>(0));
     let depth_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_max);
     let curr_z = textureLoad(scene_depth, depth_px, 0);
     if (curr_z > 0.00001) {
-        textureStore(out_history, vec2<i32>(gid.xy), curr);
+        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(max(curr.rgb, vec3<f32>(0.0)), clamp(curr.a, 0.0, 1.0)));
         return;
     }
 
@@ -1742,7 +1747,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // If this pixel was skipped by 2x2 checkerboard marching (curr.a < 0.0), reproject history cleanly
     // and fall back to valid neighbors in the 3x3 quad if history is missing/disoccluded.
-    let max_px = vec2<i32>(i32(cw) - 1, i32(ch) - 1);
+    let max_px = max(vec2<i32>(i32(cw) - 1, i32(ch) - 1), vec2<i32>(0));
     if (curr.a < 0.0) {
         var n_sum = vec4<f32>(0.0);
         var n_min = vec4<f32>(1e9);
@@ -1795,7 +1800,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_n = 1.0 / max(m_cnt, 1.0);
     let mean = m1 * inv_n;
     let variance = max(m2 * inv_n - mean * mean, vec4<f32>(0.0));
-    let stddev = sqrt(variance);
+    let stddev = sqrt(max(variance, vec4<f32>(0.0)));
 
     let md = prev_uv - uv;
     let md2 = dot(md, md);
@@ -1868,7 +1873,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     let z = textureLoad(scene_depth, px, 0);
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (z <= 0.00001) {
-        let s0 = textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0);
+        let s0 = max(textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0), vec4<f32>(0.0));
         if (s0.a > 0.002) {
             // 4-tap edge-aware bilateral upsample only on actual cloud pixels (skips 8 taps on clear sky).
             let cdim = vec2<f32>(textureDimensions(cloud_tex));
@@ -1882,7 +1887,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let w2 = exp(-abs(s2.a - s0.a) * 14.0);
             let w3 = exp(-abs(s3.a - s0.a) * 14.0);
             let w4 = exp(-abs(s4.a - s0.a) * 14.0);
-            let inv_w_sum = 1.0 / (1.0 + w1 + w2 + w3 + w4);
+            let inv_w_sum = 1.0 / max(1.0 + w1 + w2 + w3 + w4, 1e-4);
             let bi_col = max((s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) * inv_w_sum, vec4<f32>(0.0));
             var peak_soft = 1.0;
             if (bi_col.a < 0.72) {
@@ -1913,7 +1918,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 let cloud_xz = world_pos.xz + sdir.xz * min(t_hit, 7000.0);
                 let wind_t = u.anim.x * u.anim.y;
                 let drift = vec2<f32>(wind_t * 8.0, wind_t * 3.5);
-                let w_cov = textureSampleLevel(weather_tex, linear_samp, (cloud_xz + drift) * 0.00014, 0.0).r;
+                let w_cov = textureSampleLevel(weather_tex, linear_samp, fract((cloud_xz + drift) * 0.00014 + vec2<f32>(1.0)), 0.0).r;
                 let global_cov = clamp(u.layer.z, 0.0, 1.0);
                 let occ = smoothstep(0.32, 0.80, w_cov * (0.55 + 0.90 * global_cov));
                 let shadow_a = occ * dist_fade * smoothstep(0.06, 0.22, sdir.y) * 0.26;
@@ -1931,7 +1936,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         let to_sun = sun_uv - input.uv;
         let dist2 = dot(to_sun, to_sun);
         if (dist2 > 0.000025 && dist2 < 0.8464) {
-            let dist = sqrt(dist2);
+            let dist = sqrt(max(dist2, 0.0));
             let dither = fract(52.9829189 * fract(0.06711056 * input.pos.x + 0.00583715 * input.pos.y));
             let step_uv = to_sun * (0.78 / 12.0);
             var shaft_sum = 0.0;

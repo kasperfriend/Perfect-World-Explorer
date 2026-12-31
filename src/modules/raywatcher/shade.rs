@@ -471,7 +471,7 @@ pub fn apply_fog(colour: Vec3, params: &FrameParams, distance: f32) -> Vec3 {
 }
 
 fn linear_to_srgb(v: f32) -> f32 {
-    let v = v.max(0.0);
+    let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
     if v <= 0.0031308 {
         12.92 * v
     } else {
@@ -480,7 +480,7 @@ fn linear_to_srgb(v: f32) -> f32 {
 }
 
 fn srgb_to_linear(v: f32) -> f32 {
-    let v = v.max(0.0);
+    let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
     if v <= 0.04045 {
         v / 12.92
     } else {

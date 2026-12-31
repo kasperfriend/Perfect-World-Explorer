@@ -287,7 +287,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
     let mv_scale = vec2<f32>(1.0, 1.0);
     var mv_px = vec2<f32>(0.0);
     let obj_mv = textureLoad(src_object_mv, dcoord, 0);
-    let obj_coverage = textureLoad(src_object_coverage, dcoord, 0).x;
+    let obj_coverage = clamp(textureLoad(src_object_coverage, dcoord, 0).x, 0.0, 1.0);
     if (obj_coverage > 0.5) {
         mv_px = obj_mv.xy * mv_scale;
     } else if (prep_u.flags.z > 0.5) {
@@ -310,7 +310,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
             let near_w = max(abs(p_near.w), 1e-8) * select(-1.0, 1.0, p_near.w >= 0.0);
             let direction = p_far.xyz / far_w - p_near.xyz / near_w;
             let prev_clip = prep_u.prev_unjittered_vp * vec4<f32>(direction, 0.0);
-            if (abs(prev_clip.w) > 1e-4) {
+            if (prev_clip.w > 1e-4) {
                 let prev_ndc = prev_clip.xy / prev_clip.w;
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
                 mv_px = (prev_uv - uv_unjittered) * input_dim;
@@ -318,7 +318,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
         } else {
             // Finite geometry uses the f64-precomputed unjittered clip delta.
             let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0);
-            if (abs(prev_clip.w) > 1e-5) {
+            if (prev_clip.w > 1e-4) {
                 let prev_ndc = prev_clip.xyz / prev_clip.w;
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
                 mv_px = (prev_uv - uv_unjittered) * input_dim;
@@ -395,7 +395,7 @@ fn depth_aware_grid_guides(
             let candidate = textureLoad(src_grid_position, tap, 0);
             let candidate_normal_raw = textureLoad(src_normals, tap, 0).xyz;
             let cn2 = dot(candidate_normal_raw, candidate_normal_raw);
-            if (candidate.w > 0.0 && cn2 > 1e-8) {
+            if (candidate.w > 0.0 && cn2 > 1e-8 && cn2 < 1e8) {
                 let candidate_normal = candidate_normal_raw * inverseSqrt(cn2);
                 let plane_delta = abs(dot(target_position - candidate.xyz, candidate_normal));
                 if (plane_delta < best_plane_delta) {
@@ -432,7 +432,7 @@ fn depth_aware_grid_guides(
             }
             let tap_normal_raw = textureLoad(src_normals, tap, 0);
             let tn2 = dot(tap_normal_raw.xyz, tap_normal_raw.xyz);
-            if (tn2 <= 1e-8) {
+            if (tn2 <= 1e-8 || tn2 > 1e8) {
                 continue;
             }
             let tap_normal = tap_normal_raw.xyz * inverseSqrt(tn2);
@@ -462,15 +462,16 @@ fn depth_aware_grid_guides(
     }
 
     if (weight_sum > 1e-5) {
-        result.colour = colour_sum / weight_sum;
-        result.reflection = reflection_sum / weight_sum;
+        let inv_ws = 1.0 / weight_sum;
+        result.colour = max(colour_sum * inv_ws, vec4<f32>(0.0));
+        result.reflection = max(reflection_sum / weight_sum, vec4<f32>(0.0));
         let averaged_normal = normal_sum.xyz / weight_sum;
         let avg_n2 = dot(averaged_normal, averaged_normal);
         result.normal = vec4<f32>(
             select(reference_normal, averaged_normal * inverseSqrt(max(avg_n2, 1e-8)), avg_n2 > 1e-8),
             normal_sum.w / weight_sum,
         );
-        result.albedo = albedo_sum / weight_sum;
+        result.albedo = clamp(albedo_sum / weight_sum, vec4<f32>(0.0), vec4<f32>(1.0));
         result.valid = 1u;
     } else {
         // If all neighbours were rejected by the bilateral weights, retain the

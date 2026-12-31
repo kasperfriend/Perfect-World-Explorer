@@ -1920,10 +1920,13 @@ fn push_real_meshes_cancellable(
         let n_len2 = m.normal.length_squared();
         let normal = if m.normal.is_finite() && (n_len2 - 1.0).abs() <= 2e-3 {
             m.normal
-        } else if m.normal.is_finite() && n_len2 > 1e-6 {
+        } else if m.normal.is_finite() && n_len2.is_finite() && n_len2 > 1e-6 {
             m.normal * n_len2.sqrt().recip()
-        } else {
+        } else if area2_sq.is_finite() && area2_sq > 1e-12 {
             geo * area2_sq.sqrt().recip()
+        } else {
+            dropped += 1;
+            continue;
         };
         if !normal.is_finite() {
             dropped += 1;

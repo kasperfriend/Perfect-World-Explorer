@@ -157,12 +157,13 @@ pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f
     let distance = max_distance.max(0.0);
     let start = u0.powf(1.45) * distance;
     let end = u1.powf(1.45) * distance;
-    start + (end - start) * jitter.clamp(0.0, 1.0)
+    let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.5 };
+    start + (end - start) * j
 }
 
 pub fn phase_hg(cos_theta: f32, anisotropy: f32) -> f32 {
-    let g = anisotropy.clamp(-0.95, 0.95);
-    let c = cos_theta.clamp(-1.0, 1.0);
+    let g = if anisotropy.is_finite() { anisotropy.clamp(-0.95, 0.95) } else { 0.0 };
+    let c = if cos_theta.is_finite() { cos_theta.clamp(-1.0, 1.0) } else { 0.0 };
     let base = (1.0 + g * g - 2.0 * g * c).max(1.0e-5);
     let denominator = base * base.sqrt();
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denominator)
@@ -1334,9 +1335,9 @@ fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let b=max(1.0+gg*gg-2.0*gg*cl
 fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
  let pixel=min(
-  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*vec2<f32>(p.extents.xy)/vec2<f32>(f32(hw),f32(hh))),
-  p.extents.xy-vec2<u32>(1u));
- let uv=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(p.extents.xy);
+  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*vec2<f32>(p.extents.xy)/max(vec2<f32>(f32(hw),f32(hh)),vec2<f32>(1.0))),
+  max(p.extents.xy,vec2<u32>(1u))-vec2<u32>(1u));
+ let uv=(vec2<f32>(pixel)+vec2<f32>(0.5))/max(vec2<f32>(p.extents.xy),vec2<f32>(1.0));
  let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
  let far_h=p.inv_view_projection*vec4<f32>(ndc,0.0001,1.0);
  let far_world=far_h.xyz/(max(abs(far_h.w),1e-5)*select(-1.0,1.0,far_h.w>=0.0));
@@ -1489,7 +1490,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
   p.extents.xy-vec2<u32>(1u));
  let center=vec2<f32>(pixel)+vec2<f32>(0.5);
  let z=textureLoad(scene_depth,vec2<i32>(pixel),0);
- let current=textureLoad(raw,vec2<i32>(id.xy),0);var result=current;
+ let current=max(textureLoad(raw,vec2<i32>(id.xy),0),vec4<f32>(0.0));var result=current;
  if(p.flags.x!=0u){
   var old_pixel=center;var expected=z;var valid=true;
   let has_object_motion=z>0.0&&p.flags.w!=0u&&textureLoad(motion_coverage,vec2<i32>(pixel),0).x>=0.5;
@@ -1567,10 +1568,10 @@ struct VOut{@builtin(position) pos:vec4<f32>};
  if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}
  let full_f=vec2<f32>(full);
  let half_f=vec2<f32>(half);
- let half_max=half-vec2<i32>(1);
+ let half_max=max(half-vec2<i32>(1),vec2<i32>(0));
  let is_sky=z<=0.0;
  let inv_z=1.0/max(z,1e-5);
- let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))*(half_f/full_f)-vec2<f32>(0.5);
+ let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))*(half_f/max(full_f,vec2<f32>(1.0)))-vec2<f32>(0.5);
  let base=vec2<i32>(round(pos));var sum=vec3<f32>(0.0);var weight=0.0;
  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
   let tap=clamp(base+vec2<i32>(x,y),vec2<i32>(0),half_max);let tap_z=textureLoad(rays_depth,tap,0).x;
@@ -1583,7 +1584,7 @@ struct VOut{@builtin(position) pos:vec4<f32>};
   let w=exp(exp_arg);
   sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
  }}
- let rgb=select(vec3<f32>(0.0),sum/max(weight,1e-5),weight>1e-5);
+ let rgb=select(vec3<f32>(0.0),max(sum,vec3<f32>(0.0))/max(weight,1e-5),weight>1e-5);
  return vec4<f32>(rgb,0.0);
 }
 "#;
