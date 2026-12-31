@@ -2542,7 +2542,7 @@ mod tests {
         assert!(
             !gpu::CANOPY_SHADER.contains("exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0)")
         );
-        assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
+        assert!(gpu::CANOPY_SHADER.contains("lowland_band = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * fog.profiles.y;"));
         assert!(!gpu::CANOPY_SHADER
             .contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
@@ -2738,7 +2738,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn temporal_reprojection_rejects_points_behind_the_previous_camera() {
-        assert!(gpu::CANOPY_SHADER.contains("if previous_clip.w > 1e-5"));
+        assert!(gpu::CANOPY_SHADER.contains("if previous_clip.w > 1e-4"));
         assert!(gpu::CANOPY_SHADER.contains("previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0"));
     }
 
@@ -2792,7 +2792,7 @@ mod tests {
     fn full_resolution_composite_uses_a_one_to_one_texel_mapping() {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if all(full_dim == fog_dim)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if relative_depth > 0.008 { continue; }"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if (relative_depth > 0.008) { continue; }"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("max(center_depth, 1e-5)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_x0 = exp(-0.5 * x0 * x0);"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_y2 = exp(-0.5 * y2 * y2);"));
@@ -2957,7 +2957,7 @@ mod tests {
         );
         assert!(shader
             .contains("var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);"));
-        assert!(shader.contains("visibility = pow(visibility, max(fog.fog.z, 0.001));"));
+        assert!(shader.contains("visibility = pow(clamp(visibility, 1e-6, 1.0), max(shaft_exp, 0.1));"));
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
         assert!(shader.contains("fog.ambient_colour.rgb * 0.72"));

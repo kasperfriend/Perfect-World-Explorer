@@ -693,7 +693,7 @@ mod gpu {
             let sun_dir = if frame.sun.direction.is_finite() { frame.sun.direction.normalize_or_zero() } else { Vec3::Y };
             // Use unjittered VP / inverse VP so physical water planes & reflections stay rock-solid world-locked.
             if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 { self.active = false; return; }
-            let unjittered_inv_vp = unjittered_vp.inverse();
+            let unjittered_inv_vp = glam::Mat4::from_cols_array_2d(&glam::DMat4::from_cols_array_2d(&unjittered_vp.to_cols_array_2d().map(|c| c.map(f64::from))).inverse().to_cols_array_2d().map(|c| c.map(|v| v as f32)));
             if !unjittered_inv_vp.is_finite() { self.active = false; return; }
             let shade_u = WaterUniforms {
                 inv_view_projection: unjittered_inv_vp.to_cols_array_2d(),

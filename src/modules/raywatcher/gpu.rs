@@ -7671,11 +7671,10 @@ impl RaywatcherGpu {
 
         let multi_face = faces_to_render.len() > 1;
         let sky_proj = glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0))
-            * ::glam::camera::rh::proj::directx::perspective(
+            * ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
                 90.0f32.to_radians(),
                 1.0,
-                1.0f32.max(0.1),
-                16000.0,
+                0.5f32.max(0.1),
             );
         // Match sky_proj's handedness X-flip so clouds align seamlessly with the sky dome in every cubemap face.
         let cloud_proj = glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0))
@@ -9111,7 +9110,7 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float3 h = refl_base_n;"));
         assert!(dxr.contains("if (!is_water)"));
         assert!(dxr.contains("if (is_water && dot(normal, view_dir) > 0.0)"));
-        assert!(dxr.contains("is_water ? 0.0204"));
+        assert!(dxr.contains("float f0 = 0.0204;"));
         assert!(dxr.contains("params.point_light_bvh_meta.w"));
         assert!(dxr.contains("is_water ? native_min_reflect : 0.0"));
         assert!(dxr.contains("is_water ? 1.0 : 0.65"));

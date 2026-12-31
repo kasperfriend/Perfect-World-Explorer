@@ -802,7 +802,7 @@ mod gpu {
 
             // Use unjittered VP inverse so volumetric clouds remain world-locked with zero camera-relative crawl/jitter.
             if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 { self.invalidate_history(); return; }
-            let unjittered_inv_vp = unjittered_vp.inverse();
+            let unjittered_inv_vp = glam::Mat4::from_cols_array_2d(&glam::DMat4::from_cols_array_2d(&unjittered_vp.to_cols_array_2d().map(|c| c.map(f64::from))).inverse().to_cols_array_2d().map(|c| c.map(|v| v as f32)));
             if !unjittered_inv_vp.is_finite() { self.invalidate_history(); return; }
             let prev_reproj = if valid_hist && self.previous_vp.is_finite() {
                 let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, self.previous_vp);
@@ -1868,7 +1868,7 @@ struct CloudUniforms {
 fn fs(input: VOut) -> @location(0) vec4<f32> {
     let full = max(vec2<i32>(textureDimensions(scene_depth)), vec2<i32>(1));
     let full_max = max(full - vec2<i32>(1), vec2<i32>(0));
-    let px = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full_max);
+    let px = clamp(vec2<i32>(input.uv * vec2<f32>(full)), vec2<i32>(0), full_max);
     let z = textureLoad(scene_depth, px, 0);
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (z <= 0.00001) {

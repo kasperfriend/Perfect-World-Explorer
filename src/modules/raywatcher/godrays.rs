@@ -1683,7 +1683,7 @@ mod tests {
             .next()
             .unwrap_or(rust_source);
         assert!(production_source.contains("u32::from(sun_visibility_map_valid),"));
-        assert!(production_source.contains("frame.eye.y - settings.godrays_medium_height * 0.35"));
+        assert!(production_source.contains("frame.eye.y - settings.godrays_medium_height.max(1.0) * 0.35"));
         assert!(production_source.contains("sun_fallback"));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
@@ -1816,8 +1816,8 @@ mod tests {
 
     #[test]
     fn march_skips_zero_contribution_visibility_queries() {
-        assert!(gpu::MARCH_SHADER.contains("density > 0.0 && sun_horizon > 0.0"));
-        assert!(gpu::MARCH_SHADER.contains("density > 0.0 && moon_horizon > 0.0"));
+        assert!(gpu::MARCH_SHADER.contains("let sun_active=sun_horizon>0.0&&p.quality.z!=0u;"));
+        assert!(gpu::MARCH_SHADER.contains("let moon_active=moon_horizon>0.0&&p.quality.w!=0u;"));
         assert!(gpu::MARCH_SHADER.contains("static_data.x>0.0"));
         assert!(gpu::MARCH_SHADER.contains("static_data.x*dynamic_data.x"));
     }

@@ -1042,7 +1042,7 @@ mod tests {
 
         let shader = super::super::gpu::RAY_SHADER;
         assert!(
-            shader.contains("let fog_view_z = max((params.vp * vec4<f32>(point, 1.0)).w, 0.0);")
+            shader.contains("let fog_view_z = max(dot(vp_w_row, vec4<f32>(point, 1.0)), 0.0);")
         );
         assert!(shader.contains("linear_to_srgb(relit), params.fog_colour.xyz"));
     }

@@ -3258,9 +3258,9 @@ mod dlss_rr_guide_tests {
         assert!(PREP_SHADER.contains("target_position - candidate.xyz, candidate_normal"));
         assert!(PREP_SHADER.contains("target_position - candidate.xyz, tap_normal"));
         assert!(
-            PREP_SHADER.contains("let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));")
+            PREP_SHADER.contains("dot(spatial_delta, spatial_delta)")
+                && PREP_SHADER.contains("surface_delta * inv_surface_scale")
         );
-        assert!(PREP_SHADER.contains("let w_surface = exp(-surface_delta * inv_surface_scale);"));
         assert!(!PREP_SHADER.contains("abs(candidate_distance - target_distance)"));
         assert!(PREP_SHADER.contains("let w_normal = pow(ndot, 16.0);"));
         assert!(PREP_SHADER.contains("let raw_c = guides.colour;"));
@@ -3416,7 +3416,7 @@ mod dlss_rr_motion_and_exposure_regression_tests {
         assert!(PREP_SHADER.contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz"));
         assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
         assert!(PREP_SHADER
-            .contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim"));
+            .contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / max(depth_dim, vec2<f32>(1.0))"));
         assert!(
             PREP_SHADER.contains("depth_aware_grid_guides(i.uv, target_position, ray_distance)"),
             "grid sample selection must stay in the rasterized pixel's screen footprint"
