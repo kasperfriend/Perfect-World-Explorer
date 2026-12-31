@@ -130,7 +130,11 @@ fn validate_spirv(words: &[u32]) -> Result<(), String> {
     // wgpu 30 parses ShaderSource::SpirV with this same Naga front end.
     // Validate the emitted artifact before it reaches create_shader_module:
     // WGSL validation alone cannot catch a writer/reader round-trip mismatch.
-    let options = naga::front::spv::Options::default();
+    let options = naga::front::spv::Options {
+        adjust_coordinate_space: false,
+        strict_capabilities: true,
+        block_ctx_dump_prefix: None,
+    };
     let module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
         .parse()
         .map_err(|error| format!("SPIR-V round-trip parse: {error:?}"))?;
@@ -567,7 +571,11 @@ mod tests {
         let words = compile_validated_wgsl_to_spirv(wgsl_src).unwrap();
         let module = naga::front::spv::Frontend::new(
             words.iter().copied(),
-            &naga::front::spv::Options::default(),
+            &naga::front::spv::Options {
+                adjust_coordinate_space: false,
+                strict_capabilities: true,
+                block_ctx_dump_prefix: None,
+            },
         )
         .parse()
         .unwrap();
