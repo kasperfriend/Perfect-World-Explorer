@@ -850,16 +850,33 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  else if kind==2u {tex=textureSampleGrad(terrain_full,terrain_sampler,v*l.uv,index,dx,dy).rgb;}
  else if kind==1u {tex=textureSampleGrad(terrain,terrain_sampler,v*l.uv,index,dx,dy).rgb;}
  else {tex=textureSampleGrad(terrain_small,terrain_sampler,v*l.uv,index,dx,dy).rgb;}
+ if camera.lod.z>0.5 && t_steep>0.01 {
+  let v_flat=vec2<f32>(i.world.x,-i.world.z)*l.uv;
+  let dx_f=vec2<f32>(wx.x,-wx.z)*l.uv*camera.lod.y;
+  let dy_f=vec2<f32>(wy.x,-wy.z)*l.uv*camera.lod.y;
+  var tex_f=tex;
+  if kind==3u {tex_f=textureSampleGrad(terrain_bc0,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  else if kind==4u {tex_f=textureSampleGrad(terrain_bc1,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  else if kind==5u {tex_f=textureSampleGrad(terrain_bc2,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  else if kind==6u {tex_f=textureSampleGrad(terrain_bc3,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  else if kind==7u {tex_f=textureSampleGrad(terrain_bc4,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  else if kind==8u {tex_f=textureSampleGrad(terrain_bc5,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  else if kind==2u {tex_f=textureSampleGrad(terrain_full,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  else if kind==1u {tex_f=textureSampleGrad(terrain,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  else {tex_f=textureSampleGrad(terrain_small,terrain_sampler,v_flat,index,dx_f,dy_f).rgb;}
+  tex=mix(tex_f,tex,t_steep);
+ }
  var alpha=1.;if k>0u {alpha=sample_mask(l.mask,coord);}
  if !lightmapped {tex=to_linear(tex);}
  let l_lin=select(to_linear(clamp(tex,vec3<f32>(0.),vec3<f32>(1.))),tex,!lightmapped);
  let l_green=smoothstep(0.01,0.14,l_lin.g-max(l_lin.r,l_lin.b)*0.92);
  let l_luma=apbr_luma(l_lin);
+ let h_alpha=select(alpha,apbr_height_blend(apbr_luma(color),l_luma,alpha),k>0u && camera.lod.z>0.5);
  let l_r=mix(mix(0.95,0.74,smoothstep(0.06,0.45,l_luma)),0.92,l_green);
  let l_rel=mix(0.95,0.40,l_green);
- layer_rough=mix(layer_rough,l_r,alpha);
- layer_relief=mix(layer_relief,l_rel,alpha);
- color=mix(color,tex,alpha);}
+ layer_rough=mix(layer_rough,l_r,h_alpha);
+ layer_relief=mix(layer_relief,l_rel,h_alpha);
+ color=mix(color,tex,h_alpha);}
  // t2_3layer_batch_14 composite: `mul r0, r0, v0` with v0 = c0.x = 1.0 and
  // `mul_x2 r0, r0, r5`. There is no ambient term, no normal term and no scene
  // light: the lightmap is the only lighting, so terrain is never lit twice.

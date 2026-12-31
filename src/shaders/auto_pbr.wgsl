@@ -78,6 +78,58 @@ fn apbr_contact_ao(n_geo: vec3<f32>, local_var: f32, mode: f32, dist: f32) -> f3
     return clamp(1.0 - (eave * 0.14 + crevice * 0.26) * mask * fade, 0.68, 1.0);
 }
 
+
+// High-frequency procedural micro-grain (< 12m) so low-res stone, rock, and dirt
+// textures retain tactile crispness right against the camera.
+fn apbr_micro_grain(world_pos: vec3<f32>, dist: f32, mode: f32) -> f32 {
+    if mode > 2.5 {
+        return 0.0;
+    }
+    let fade = 1.0 - smoothstep(2.5, 12.5, dist);
+    if fade <= 0.001 {
+        return 0.0;
+    }
+    let p = world_pos * 13.7;
+    let n = sin(p.x * 1.3 + cos(p.z * 1.7 + p.y * 0.9)) * cos(p.z * 1.1 - sin(p.x * 1.9));
+    return n * 0.085 * fade;
+}
+
+// Anisotropic relief sharpening: boosts perpendicular ridge contrast for roof tiles,
+// wooden planks, stone steps, and bamboo while keeping isotropic surfaces smooth.
+fn apbr_aniso_relief_grad(uv_grad: vec2<f32>) -> vec2<f32> {
+    let ax = abs(uv_grad.x);
+    let ay = abs(uv_grad.y);
+    let dom = abs(ax - ay) / max(ax + ay, 1e-4);
+    let aniso = smoothstep(0.28, 0.78, dom);
+    let sx = select(1.0, 1.28, ax > ay);
+    let sy = select(1.0, 1.28, ay > ax);
+    return vec2<f32>(uv_grad.x * mix(1.0, sx, aniso), uv_grad.y * mix(1.0, sy, aniso));
+}
+
+// Softly attenuates POM displacement near atlas tile borders so brick corners and
+// narrow pillars do not pinch or smear at oblique viewing angles.
+fn apbr_pom_margin_fade(uv: vec2<f32>, uv_min: vec2<f32>, uv_max: vec2<f32>, scale: vec2<f32>) -> f32 {
+    let edge = min(uv - uv_min, uv_max - uv);
+    let margin = max(scale * 0.08, vec2<f32>(0.002));
+    let f = smoothstep(vec2<f32>(0.0), margin, edge);
+    return clamp(f.x * f.y, 0.0, 1.0);
+}
+
+// Height-weighted terrain layer blend: lets higher rock/cobble poke above grass/dirt
+// instead of softly ghosting layers together.
+fn apbr_height_blend(base_h: f32, layer_h: f32, alpha: f32) -> f32 {
+    let a = clamp(alpha, 0.0, 1.0);
+    if a <= 0.001 || a >= 0.999 {
+        return a;
+    }
+    let bh = base_h + (1.0 - a);
+    let lh = layer_h + a;
+    let m = max(bh, lh) - 0.22;
+    let wb = max(bh - m, 0.0);
+    let wl = max(lh - m, 0.0);
+    return clamp(wl / max(wb + wl, 1e-4), 0.0, 1.0);
+}
+
 // Normalized cliff triplanar projection weights from world normal.
 fn apbr_triplanar_weights(n: vec3<f32>) -> vec3<f32> {
     let a = abs(apbr_safe_norm(n, vec3<f32>(0.0, 1.0, 0.0)));
@@ -538,13 +590,14 @@ fn apbr_shade_sculpt(
     let base_rough_raw = select(mat.x, clamp(roughness_override, 0.22, 0.97), roughness_override > 0.0);
     let macro_mask = select(1.0, 0.25, mode > 1.5);
     var roughness = apbr_toksvig_roughness(
-        clamp(base_rough_raw + macro_v.x * macro_mask, 0.20, 0.97),
+        clamp(base_rough_raw + macro_v.x * macro_mask + micro_g * 0.45, 0.20, 0.97),
         edge_strength,
         dist,
     );
     let metallic = mat.y;
     let base_ao = apbr_horizon_ao(n_geo, mat.z, local_var, mode);
-    let cav_ao = apbr_cavity_ao(cavity, mode, params.y);
+    let micro_g = apbr_micro_grain(world_pos, dist, mode);
+    let cav_ao = apbr_cavity_ao(cavity + micro_g, mode, params.y);
     let contact_ao = apbr_contact_ao(n_geo, local_var, mode, dist);
     let macro_ao = clamp(1.0 + macro_v.y * macro_mask, 0.92, 1.08);
     let ao = clamp(base_ao * cav_ao * contact_ao * macro_ao, 0.42, 1.12);

@@ -228,6 +228,146 @@ impl AutoPbrBaker {
     }
 }
 
+
+/// Visual inspection modes shown in Graphics -> Auto PBR settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AutoPbrDebugView {
+    #[default]
+    Final,
+    Normals,
+    Cavity,
+    Roughness,
+    SelfShadow,
+}
+
+impl AutoPbrDebugView {
+    pub const ALL: [Self; 5] = [
+        Self::Final,
+        Self::Normals,
+        Self::Cavity,
+        Self::Roughness,
+        Self::SelfShadow,
+    ];
+
+    pub fn from_id(id: u8) -> Self {
+        match id {
+            1 => Self::Normals,
+            2 => Self::Cavity,
+            3 => Self::Roughness,
+            4 => Self::SelfShadow,
+            _ => Self::Final,
+        }
+    }
+
+    pub fn id(self) -> u8 {
+        match self {
+            Self::Final => 0,
+            Self::Normals => 1,
+            Self::Cavity => 2,
+            Self::Roughness => 3,
+            Self::SelfShadow => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Final => "Final shading",
+            Self::Normals => "Normals",
+            Self::Cavity => "Height & cavity",
+            Self::Roughness => "Roughness",
+            Self::SelfShadow => "Self-shadow",
+        }
+    }
+}
+
+/// GPU cache holding baked derived PBR material textures keyed by `derived_cache_key`.
+pub struct AutoPbrBakeCache {
+    baker: AutoPbrBaker,
+    entries: std::collections::HashMap<String, wgpu::Texture>,
+}
+
+impl AutoPbrBakeCache {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            baker: AutoPbrBaker::new(device),
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns a cached derived PBR texture or dispatches `AutoPbrBaker` to bake it once.
+    pub fn get_or_bake(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        texture_hash: u64,
+        src_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        normal_strength: f32,
+        mode: f32,
+    ) -> &wgpu::Texture {
+        let key = derived_cache_key(texture_hash);
+        self.entries.entry(key).or_insert_with(|| {
+            self.baker.encode_bake(
+                device,
+                queue,
+                encoder,
+                src_view,
+                width,
+                height,
+                normal_strength,
+                mode,
+            )
+        })
+    }
+}
+
+/// Adaptive frame-budget scaler that eases POM/relief cost during heavy scenes
+/// (e.g. crowded cities) and restores full quality when headroom returns.
+#[derive(Clone, Copy, Debug)]
+pub struct AutoPbrBudgetScaler {
+    ema_ms: f32,
+    scale: f32,
+}
+
+impl Default for AutoPbrBudgetScaler {
+    fn default() -> Self {
+        Self {
+            ema_ms: 16.6,
+            scale: 1.0,
+        }
+    }
+}
+
+impl AutoPbrBudgetScaler {
+    pub fn update(&mut self, frame_ms: f32) -> f32 {
+        let clamped = frame_ms.clamp(1.0, 200.0);
+        self.ema_ms = self.ema_ms * 0.90 + clamped * 0.10;
+        let target = if self.ema_ms > 28.0 {
+            0.55
+        } else if self.ema_ms > 20.0 {
+            1.0 - ((self.ema_ms - 20.0) / 8.0) * 0.45
+        } else {
+            1.0
+        };
+        self.scale = (self.scale * 0.92 + target * 0.08).clamp(0.55, 1.0);
+        self.scale
+    }
+
+    pub fn scale(self) -> f32 {
+        self.scale
+    }
+}
+
 /// Prepends the shared Auto PBR helper library to a WGSL module source.
 pub fn compose(shader: &str) -> String {
     let mut out = String::with_capacity(WGSL.len() + 1 + shader.len());
