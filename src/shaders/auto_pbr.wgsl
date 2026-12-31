@@ -795,6 +795,80 @@ fn apbr_soft_shoulder(c: vec3<f32>) -> vec3<f32> {
 
 // Primary sculptural Auto PBR v4 evaluator with multi-scale cavity AO and
 // directional heightfield self-shadowing.
+// Optional module-private nearest dynamic point light (pos.xyz, radius.w) and color (rgb, intensity.w).
+var<private> apbr_pt_pos: vec4<f32> = vec4<f32>(0.0);
+var<private> apbr_pt_col: vec4<f32> = vec4<f32>(0.0);
+
+// Hash for stochastic hex/triangle-lattice UV tiling breakup.
+fn apbr_hex_hash22(p: vec2<f32>) -> vec2<f32> {
+    let q = vec2<f32>(
+        dot(p, vec2<f32>(127.1, 311.7)),
+        dot(p, vec2<f32>(269.5, 183.3)),
+    );
+    return fract(sin(q) * 43758.5453);
+}
+
+// Returns a seam-safe stochastic UV offset per skewed hex/triangle cell to break up
+// visible repetition on large terrain/cliff/paving surfaces without rotating gradients.
+fn apbr_hex_cell_offset(uv: vec2<f32>, amount: f32) -> vec2<f32> {
+    let skew = vec2<f32>(uv.x + uv.y * 0.57735, uv.y * 1.1547);
+    let cell = floor(skew);
+    let f = fract(skew);
+    let h0 = apbr_hex_hash22(cell);
+    let h1 = apbr_hex_hash22(cell + vec2<f32>(1.0, 0.0));
+    let h2 = apbr_hex_hash22(cell + vec2<f32>(0.0, 1.0));
+    let h3 = apbr_hex_hash22(cell + vec2<f32>(1.0, 1.0));
+    let s = f * f * (3.0 - 2.0 * f);
+    let jitter = mix(mix(h0, h1, s.x), mix(h2, h3, s.x), s.y) - vec2<f32>(0.5);
+    return jitter * amount;
+}
+
+// Conservative relaxed cone-step ray advance for pre-baked cone ratios (0.05..1.0).
+fn apbr_cone_step_advance(cur_d: f32, cur_h: f32, cone_ratio: f32, max_step: f32) -> f32 {
+    let gap = max(cur_h - cur_d, 0.0);
+    let safe_r = clamp(cone_ratio, 0.05, 1.0);
+    return clamp(gap * safe_r, 0.0, max(max_step, 0.001));
+}
+
+// Silhouette-preserving grazing height bias (pseudo-displacement cue without HW tessellation).
+fn apbr_silhouette_relief_bias(ndv: f32, height: f32, strength: f32) -> f32 {
+    let graze = pow(1.0 - clamp(ndv, 0.0, 1.0), 2.5);
+    return clamp((height - 0.5) * graze * strength * 0.45, -0.22, 0.22);
+}
+
+// Dynamic point-light relief contrast + GGX-like specular lobe for local lamps/torches/skills.
+fn apbr_point_light_relief(
+    world_pos: vec3<f32>,
+    n_geo: vec3<f32>,
+    n_perturbed: vec3<f32>,
+    v: vec3<f32>,
+    light_pos_rad: vec4<f32>,
+    light_col_int: vec4<f32>,
+    roughness: f32,
+    spec_mul: f32,
+) -> vec3<f32> {
+    if light_pos_rad.w <= 0.001 || light_col_int.w <= 0.001 {
+        return vec3<f32>(0.0);
+    }
+    let to_l = light_pos_rad.xyz - world_pos;
+    let d2 = dot(to_l, to_l);
+    let r2 = light_pos_rad.w * light_pos_rad.w;
+    if d2 >= r2 {
+        return vec3<f32>(0.0);
+    }
+    let d = sqrt(max(d2, 1e-4));
+    let pl = to_l / d;
+    let win = clamp(1.0 - d2 / r2, 0.0, 1.0);
+    let atten = (win * win) / max(1.0 + d2 * 0.08, 1.0) * light_col_int.w;
+    let p_ndl = max(dot(n_perturbed, pl), 0.0);
+    let p_ndl_g = max(dot(n_geo, pl), 0.0);
+    let relief_boost = clamp((p_ndl - p_ndl_g) * 1.1, -0.30, 0.35);
+    let ph = normalize(pl + v);
+    let p_ndh = max(dot(n_perturbed, ph), 0.0);
+    let p_spec = pow(p_ndh, mix(24.0, 4.0, roughness)) * p_ndl * spec_mul * 0.35;
+    return light_col_int.rgb * atten * (max(p_ndl + relief_boost, 0.0) * 0.25 + p_spec);
+}
+
 fn apbr_shade_sculpt(
     base_lit: vec3<f32>,
     albedo: vec3<f32>,
@@ -954,8 +1028,9 @@ fn apbr_shade_sculpt(
         sss = albedo * sun_color * wrap_fill * max(daylight, 0.10);
     }
 
+    let dyn_pt_relief = apbr_point_light_relief(world_pos, n_geo, n, v, apbr_pt_pos, apbr_pt_col, roughness, spec_mul);
     let patina_tint = mix(vec3<f32>(1.0), patina_albedo / max(albedo, vec3<f32>(0.04)), 0.35);
-    let pbr_out = apbr_soft_shoulder((diffuse_base * patina_tint) + direct_spec + coat_spec + dual_lobe + point_spec + ibl_spec + sheen + sss);
+    let pbr_out = apbr_soft_shoulder((diffuse_base * patina_tint) + direct_spec + coat_spec + dual_lobe + point_spec + dyn_pt_relief + ibl_spec + sheen + sss);
     let final_col = clamp(mix(base_lit, pbr_out, clamp(intensity, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
     return apbr_apply_debug_view(apbr_debug_view, base_lit, final_col, n, ao, roughness, dir_shadow, world_pos);
 }

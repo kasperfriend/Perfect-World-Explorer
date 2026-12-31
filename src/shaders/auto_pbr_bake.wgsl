@@ -83,9 +83,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Multi-scale crevice AO comparing center luminance to local neighborhood
     let micro_ao = clamp(0.84 + (c_luma - avg + delight_bias) * 0.92 + 0.16 * smoothstep(0.02, 0.35, c_luma), 0.52, 1.0);
 
+    // Relaxed cone-step ratio pre-bake (when params.mode > 1.5):
+    // sweeps 8 radial directions x 4 step distances to store the conservative
+    // empty-space cone slope in the alpha channel for fast POM raymarching.
+    var alpha_out = clamp(metallic * 0.5 + micro_ao * 0.5, 0.0, 1.0);
+    if params.mode > 1.5 {
+        var cone_ratio = 1.0;
+        let inv_max = 1.0 / max(f32(max(params.size.x, params.size.y)), 1.0);
+        let dirs = array<vec2<i32>, 8>(
+            vec2<i32>( 1,  0), vec2<i32>(-1,  0), vec2<i32>( 0,  1), vec2<i32>( 0, -1),
+            vec2<i32>( 1,  1), vec2<i32>(-1,  1), vec2<i32>( 1, -1), vec2<i32>(-1, -1),
+        );
+        for (var di = 0u; di < 8u; di = di + 1u) {
+            let dvec = dirs[di];
+            let dlen = length(vec2<f32>(dvec));
+            for (var step_i = 1; step_i <= 4; step_i = step_i + 1) {
+                let rad = step_i * 2;
+                let sh = bake_sample(p + dvec * rad);
+                let dh = sh - c_luma;
+                if dh > 0.01 {
+                    let dist_uv = dlen * f32(rad) * inv_max;
+                    cone_ratio = min(cone_ratio, clamp(dist_uv / dh, 0.05, 1.0));
+                }
+            }
+        }
+        alpha_out = cone_ratio;
+    }
+
     textureStore(
         dst_material,
         p,
-        vec4<f32>(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, roughness, clamp(metallic * 0.5 + micro_ao * 0.5, 0.0, 1.0)),
+        vec4<f32>(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, roughness, alpha_out),
     );
 }

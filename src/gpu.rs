@@ -4920,6 +4920,30 @@ impl Renderer {
             )
         })
     }
+    /// Returns a cached cone-step baked Auto PBR derived texture (alpha = relaxed cone ratio).
+    #[allow(dead_code)]
+    pub fn bake_or_get_cone_step_material(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        texture_hash: u64,
+        src_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        normal_strength: f32,
+    ) -> Option<&wgpu::Texture> {
+        self.auto_pbr_bake_cache.as_mut().map(|cache| {
+            cache.get_or_bake_cone_step(
+                &self.device,
+                &self.queue,
+                encoder,
+                texture_hash,
+                src_view,
+                width,
+                height,
+                normal_strength,
+            )
+        })
+    }
     pub fn celestial_status(&self, camera: &Camera) -> String {
         let authored = camera
             .regional_light

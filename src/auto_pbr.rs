@@ -100,6 +100,95 @@ pub fn has_baked_on_disk(texture_hash: u64) -> bool {
     load_baked_from_disk(texture_hash).is_some()
 }
 
+/// Encodes a single 4x4 block of 8-bit unsigned samples into an 8-byte BC4 block
+/// (2 endpoint bytes + 16x 3-bit palette indices).
+pub fn encode_bc4_block(samples: &[u8; 16]) -> [u8; 8] {
+    let mut min_v = 255u8;
+    let mut max_v = 0u8;
+    for &s in samples {
+        min_v = min_v.min(s);
+        max_v = max_v.max(s);
+    }
+    let mut out = [0u8; 8];
+    if max_v == min_v {
+        out[0] = max_v;
+        out[1] = min_v;
+        return out;
+    }
+    // Use 8-value interpolated ramp (a0 > a1): a0, a1, (6*a0+1*a1)/7 .. (1*a0+6*a1)/7.
+    out[0] = max_v;
+    out[1] = min_v;
+    let mut pal = [0u8; 8];
+    pal[0] = max_v;
+    pal[1] = min_v;
+    let a0 = max_v as i32;
+    let a1 = min_v as i32;
+    for i in 1..=6 {
+        pal[i + 1] = (((7 - i as i32) * a0 + i as i32 * a1) / 7) as u8;
+    }
+    let mut bits = 0u64;
+    for (i, &s) in samples.iter().enumerate() {
+        let mut best_idx = 0u64;
+        let mut best_err = i32::MAX;
+        for (pi, &pv) in pal.iter().enumerate() {
+            let err = (s as i32 - pv as i32).abs();
+            if err < best_err {
+                best_err = err;
+                best_idx = pi as u64;
+            }
+        }
+        bits |= best_idx << (i * 3);
+    }
+    for b in 0..6 {
+        out[2 + b] = ((bits >> (b * 8)) & 0xff) as u8;
+    }
+    out
+}
+
+/// Encodes a single 4x4 block of unsigned normal XY channels into a 16-byte BC5 block.
+pub fn encode_bc5_block(rx: &[u8; 16], gy: &[u8; 16]) -> [u8; 16] {
+    let bx = encode_bc4_block(rx);
+    let by = encode_bc4_block(gy);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&bx);
+    out[8..].copy_from_slice(&by);
+    out
+}
+
+/// Compresses an RGBA8 baked Auto PBR map into BC5 (normal XY) and BC4 (roughness)
+/// planes whose combined byte count matches `compressed_pbr_bytes(width, height)`.
+pub fn encode_pbr_bc5_bc4(rgba8: &[u8], width: u32, height: u32) -> (Vec<u8>, Vec<u8>) {
+    let w = width.max(1) as usize;
+    let h = height.max(1) as usize;
+    let bx = w.div_ceil(4);
+    let by = h.div_ceil(4);
+    let mut bc5 = Vec::with_capacity(bx * by * 16);
+    let mut bc4 = Vec::with_capacity(bx * by * 8);
+    let mut rx = [128u8; 16];
+    let mut gy = [128u8; 16];
+    let mut rg = [220u8; 16];
+    for ty in 0..by {
+        for tx in 0..bx {
+            for py in 0..4 {
+                let sy = (ty * 4 + py).min(h - 1);
+                for px in 0..4 {
+                    let sx = (tx * 4 + px).min(w - 1);
+                    let idx = (sy * w + sx) * 4;
+                    let i = py * 4 + px;
+                    if idx + 3 < rgba8.len() {
+                        rx[i] = rgba8[idx];
+                        gy[i] = rgba8[idx + 1];
+                        rg[i] = rgba8[idx + 2];
+                    }
+                }
+            }
+            bc5.extend_from_slice(&encode_bc5_block(&rx, &gy));
+            bc4.extend_from_slice(&encode_bc4_block(&rg));
+        }
+    }
+    (bc5, bc4)
+}
+
 /// Curated presets for Auto PBR in Graphics settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AutoPbrPreset {
@@ -329,6 +418,30 @@ impl AutoPbrBaker {
         dst
     }
 
+    /// Dispatches `auto_pbr_bake.wgsl` with `mode = 2.0` to pre-bake relaxed
+    /// cone-step ratios into the alpha channel alongside normals and roughness.
+    pub fn encode_cone_step_bake(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        normal_strength: f32,
+    ) -> wgpu::Texture {
+        self.encode_bake(
+            device,
+            queue,
+            encoder,
+            src_view,
+            width,
+            height,
+            normal_strength,
+            2.0,
+        )
+    }
+
     /// Allocates a full mipmapped RGBA8 derived PBR texture and dispatches
     /// `auto_pbr_bake.wgsl` across every mip level with Toksvig variance preserved.
     pub fn encode_bake_mip_chain(
@@ -543,6 +656,70 @@ impl AutoPbrBakeCache {
         })
     }
 
+    /// Returns a cached cone-step baked PBR texture (alpha = relaxed cone ratio).
+    pub fn get_or_bake_cone_step(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        texture_hash: u64,
+        src_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        normal_strength: f32,
+    ) -> &wgpu::Texture {
+        let key = format!("{}_cone", derived_cache_key(texture_hash));
+        self.entries.entry(key).or_insert_with(|| {
+            self.baker.encode_cone_step_bake(
+                device,
+                queue,
+                encoder,
+                src_view,
+                width,
+                height,
+                normal_strength,
+            )
+        })
+    }
+
+    /// Creates a 1x1 neutral fallback baked PBR texture (flat normal, matte roughness, open AO/cone).
+    pub fn create_fallback_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Texture {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("auto_pbr_fallback_1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[128u8, 128u8, 220u8, 255u8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        tex
+    }
+
     /// Returns a cached full-mipchain derived PBR texture or dispatches
     /// `AutoPbrBaker::encode_bake_mip_chain` once per unique texture hash.
     pub fn get_or_bake_mipmapped(
@@ -666,6 +843,14 @@ mod tests {
         assert_eq!(classify_texture_name("mountain_cliff_crag.dds"), AutoPbrMaterialClass::Cliff);
         assert_eq!(classify_texture_name("pine_bark.tga"), AutoPbrMaterialClass::Bark);
         assert_eq!(mip_level_count(256, 256), 9);
+    }
+
+    #[test]
+    fn bc5_bc4_compression_matches_size_estimate() {
+        let (w, h) = (8u32, 8u32);
+        let rgba = vec![160u8; (w * h * 4) as usize];
+        let (bc5, bc4) = encode_pbr_bc5_bc4(&rgba, w, h);
+        assert_eq!((bc5.len() + bc4.len()) as u64, compressed_pbr_bytes(w, h));
     }
 
     fn assert_valid_wgsl(name: &str, src: &str) {
