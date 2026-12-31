@@ -1407,7 +1407,21 @@ fn gerstner_wave(
 
 // Non-repeating organic multi-octave warped Gerstner spectrum + rotated FBM micro-ripples.
 // Eliminates parallel line-after-line wave bands, pinstriped faces, and high-frequency aliasing.
-// Soft circular hash-scattered bubble & airborne spray particle layer (replaces triangular Voronoi webs).
+// 4-octave rotated FBM for dense billowing froth clouds on breaking wave crests.
+fn fbm4(p: vec2<f32>) -> f32 {
+    let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
+    var q = p;
+    var s = 0.0;
+    var amp = 0.5;
+    for (var i: i32 = 0; i < 4; i = i + 1) {
+        s += amp * grad_noise(q);
+        q = rot * q * 2.07 + vec2<f32>(13.7, 29.3);
+        amp *= 0.5;
+    }
+    return s * (1.0 / 0.9375);
+}
+
+// Fine circular hash-scattered airborne spray droplets spawned strictly around breaking crest fringes.
 fn bubble_particles(p: vec2<f32>, time: f32, coverage: f32) -> f32 {
     let cov = saturate(coverage);
     if (cov <= 0.005) { return 0.0; }
@@ -1419,12 +1433,11 @@ fn bubble_particles(p: vec2<f32>, time: f32, coverage: f32) -> f32 {
             let cell = ip + vec2<f32>(f32(x), f32(y));
             let rnd = hash22(cell) * 0.5 + vec2<f32>(0.5);
             let rnd2 = hash22(cell + vec2<f32>(37.2, 91.7)) * 0.5 + vec2<f32>(0.5);
-            // Only spawn a fraction of cells proportional to breaking-wave coverage.
-            let alive = smoothstep(1.0 - cov, 1.0 - cov * 0.25, rnd2.x);
+            let alive = smoothstep(1.0 - cov, 1.0 - cov * 0.30, rnd2.x);
             if (alive > 0.01) {
-                let jitter = 0.16 + 0.68 * fract(rnd + vec2<f32>(sin(time * 0.9 + rnd2.y * 6.28) * 0.08, cos(time * 0.7 + rnd2.x * 6.28) * 0.08));
+                let jitter = 0.14 + 0.72 * fract(rnd + vec2<f32>(sin(time * 0.85 + rnd2.y * 6.28) * 0.06, cos(time * 0.65 + rnd2.x * 6.28) * 0.06));
                 let diff = fp - (vec2<f32>(f32(x), f32(y)) + jitter);
-                let radius = mix(0.09, 0.28, rnd2.y) * (0.65 + 0.55 * cov);
+                let radius = mix(0.06, 0.22, rnd2.y) * (0.60 + 0.50 * cov);
                 let d2 = dot(diff, diff);
                 let r2 = max(radius * radius, 1e-4);
                 if (d2 < r2) {
@@ -1463,45 +1476,45 @@ fn eval_waves_gerstner(
     var jzz = 1.0;
     var h = 0.0;
 
-    // Calm open water: almost flat glassy swells driven by organic FBM ripples (zero diagonal checkerboard).
-    let open_swell = w_eff * (1.0 - shore_blend) * 0.14;
+    // Calm open water: organic liquid FBM swells (zero diagonal checkerboard, natural shimmer).
+    let open_swell = w_eff * (1.0 - shore_blend) * 0.22;
     if (open_swell > 0.001) {
-        let eps_o = 0.45;
-        let uv_o = p_warp * 0.085 + vec2<f32>(time * 0.09, -time * 0.06);
+        let eps_o = 0.38;
+        let uv_o = p_warp * 0.11 + vec2<f32>(time * 0.09, -time * 0.06);
         let oc = fbm2(uv_o);
         let ox = fbm2(uv_o + vec2<f32>(eps_o, 0.0));
         let oz = fbm2(uv_o + vec2<f32>(0.0, eps_o));
-        h += (oc - 0.5) * open_swell * 1.4;
-        (*slope) += vec2<f32>(ox - oc, oz - oc) * (open_swell * 0.22 / max(eps_o, 1e-4));
+        h += (oc - 0.5) * open_swell * 1.6;
+        (*slope) += vec2<f32>(ox - oc, oz - oc) * (open_swell * 0.42 / max(eps_o, 1e-4));
     }
 
-    // Breaking shore surf: asymmetric peaked/curling trochoidal crests aligned toward the shoreline.
+    // Breaking shore surf: sharp asymmetric curling trochoidal crests aligned toward the shoreline.
     if (shore_blend > 0.005) {
         let s_raw = mix(vec2<f32>(0.916, 0.401), shore_dir, min(shore_blend * 1.15, 0.96));
         let s_dir = s_raw * inverseSqrt(max(dot(s_raw, s_raw), 1e-8));
         let s_perp = vec2<f32>(-s_dir.y, s_dir.x);
-        let s_warped = p_warp + s_perp * (w2x * 6.5);
+        let s_warped = p_warp + s_perp * (w2x * 7.5);
         let s_amp = w_eff * shore_blend;
-        // Sharp peaked crest profile (pow 2.4): narrow steep ridge, wide flat trough.
-        h += trochoid_wave(s_warped, s_dir, 0.22, 1.35, 0.62 * s_amp, 2.45, time, slope);
-        h += trochoid_wave(s_warped, s_dir, 0.41, 1.78, 0.28 * s_amp, 2.15, time, slope);
-        h += gerstner_wave(s_warped, s_dir, 0.24, 1.35, 0.34 * s_amp, 0.82 * shore_blend, time, slope, &jxx, &jxz, &jzz);
+        // Steep peaked crest profile (pow 2.85): narrow curling ridge, deep wide trough.
+        h += trochoid_wave(s_warped, s_dir, 0.24, 1.35, 0.72 * s_amp, 2.85, time, slope);
+        h += trochoid_wave(s_warped, s_dir, 0.46, 1.82, 0.34 * s_amp, 2.40, time, slope);
+        h += gerstner_wave(s_warped, s_dir, 0.26, 1.35, 0.40 * s_amp, 0.95 * shore_blend, time, slope, &jxx, &jxz, &jzz);
         // Subtle oblique secondary chop prevents robotic uniform shore stripes.
         let s_diag_raw = s_dir * 0.84 + s_perp * 0.54;
         let s_diag = s_diag_raw * inverseSqrt(max(dot(s_diag_raw, s_diag_raw), 1e-8));
-        h += trochoid_wave(s_warped, s_diag, 0.33, 1.62, 0.16 * s_amp, 1.85, time, slope);
+        h += trochoid_wave(s_warped, s_diag, 0.37, 1.65, 0.20 * s_amp, 2.0, time, slope);
     }
     (*jacobian) = jxx * jzz - jxz * jxz;
 
-    // Multi-octave rotated capillary micro-ripples (calm natural texture from close-up to distant bays).
-    let cap_fade = (1.0 - smoothstep(28.0, 220.0, dist)) * (0.24 + 0.38 * shore_blend + 0.18 * min(w_amp, 1.2));
+    // Multi-octave rotated capillary micro-ripples (natural liquid texture on calm bays & surf).
+    let cap_fade = (1.0 - smoothstep(28.0, 220.0, dist)) * (0.48 + 0.42 * shore_blend);
     if (cap_fade > 0.01) {
-        let eps = 0.20;
+        let eps = 0.18;
         let rot1 = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
         let rot2 = mat2x2<f32>(vec2<f32>(0.54, 0.84), vec2<f32>(-0.84, 0.54));
-        let uv1 = p_warp * 0.36 + vec2<f32>(time * 0.19, -time * 0.14);
-        let uv2 = rot1 * (p_warp * 0.88) + vec2<f32>(-time * 0.26, time * 0.21) + vec2<f32>(13.7, 29.1);
-        let uv3 = rot2 * (p_warp * 1.95) + vec2<f32>(time * 0.32, time * 0.18) + vec2<f32>(4.2, -19.8);
+        let uv1 = p_warp * 0.42 + vec2<f32>(time * 0.19, -time * 0.14);
+        let uv2 = rot1 * (p_warp * 1.05) + vec2<f32>(-time * 0.26, time * 0.21) + vec2<f32>(13.7, 29.1);
+        let uv3 = rot2 * (p_warp * 2.25) + vec2<f32>(time * 0.32, time * 0.18) + vec2<f32>(4.2, -19.8);
         let n1c = grad_noise(uv1);
         let n1x = grad_noise(uv1 + vec2<f32>(eps, 0.0));
         let n1z = grad_noise(uv1 + vec2<f32>(0.0, eps));
@@ -1515,8 +1528,8 @@ fn eval_waves_gerstner(
         let g2 = vec2<f32>(n2x - n2c, n2z - n2c) * (1.0 / max(eps, 1e-5));
         let g3 = vec2<f32>(n3x - n3c, n3z - n3c) * (1.0 / max(eps, 1e-5));
         let fine_fade = 1.0 - smoothstep(16.0, 105.0, dist);
-        let ripple_scale = mix(0.45, 1.15, shore_blend);
-        (*slope) += (g1 * 0.042 + g2 * (0.028 * fine_fade) + g3 * (0.015 * fine_fade)) * cap_fade * ripple_scale;
+        let ripple_scale = mix(0.75, 1.35, shore_blend);
+        (*slope) += (g1 * 0.068 + g2 * (0.044 * fine_fade) + g3 * (0.022 * fine_fade)) * cap_fade * ripple_scale;
     }
     return h;
 }
@@ -2148,106 +2161,94 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         final_col = mix(final_col, refl_col, refl_w);
     }
 
-    // Particle-based breaking-wave foam & shore surf (calm open water stays clean):
-    //   1. Soft circular bubble clusters & fine spray droplets spawned on breaking crests
-    //   2. Pale seafoam-mint turquoise under-glow beneath curling lips
-    //   3. Pulsing frothy shoreline swash with receding bubble particles
+    // Lifelike breaking-wave froth & crest spray particles (matches reference breaking surf photo):
+    //   1. Dense billowing 4-octave frothy white crest core with 3D pillow shading
+    //   2. Glowing turquoise bubble boil beneath curling lips
+    //   3. Organic warped-FBM lacy whitewash trailing behind breaking waves (zero triangles)
+    //   4. Fine airborne spray droplets fanning out strictly from breaking crest fringes
     let foam_fade = 1.0 - smoothstep(140.0, 480.0, best_t);
     var lip_foam = 0.0;
+    var total_foam_out = 0.0;
+    var shore_surf_out = 0.0;
     if (u.optics.w > 0.001) {
-        let f_drift = vec2<f32>(time * 0.16, -time * 0.12);
-        let bubble_fbm = fbm2(hit_pos.xz * 1.45 + f_drift);
-        let bubble_fine = fbm2(hit_pos.xz * 3.80 - f_drift * 1.3 + vec2<f32>(11.7, 4.3));
+        let f_drift = vec2<f32>(time * 0.15, -time * 0.11);
+        let fw_x = fbm2(hit_pos.xz * 0.65 + f_drift) - 0.5;
+        let fw_y = fbm2(hit_pos.xz * 0.62 - f_drift + vec2<f32>(7.4, 13.1)) - 0.5;
+        let f_warp = vec2<f32>(fw_x, fw_y);
+        let froth_macro = fbm4(hit_pos.xz * 1.35 + f_warp * 1.9 + f_drift);
+        let froth_fine = fbm4(hit_pos.xz * 3.90 - f_warp * 1.1 - f_drift * 1.2 + vec2<f32>(11.7, 4.3));
+        let froth_cloud = saturate(froth_macro * 0.62 + froth_fine * 0.38);
 
-        // Zone 1: pulsing frothy swash right at the waterline.
-        let wash = 0.11 * sin(time * 2.05 + bubble_fbm * 4.4);
-        let meniscus_base = (1.0 - smoothstep(0.0, 0.30, water_depth + wash * 0.55))
-            * smoothstep(0.01, 0.07, water_depth);
-        // Zone 2: retreating shore surf bed populated with soft bubbly clusters.
-        let shore_surf_base = (1.0 - smoothstep(0.10, 1.65, water_depth + wash))
-            * smoothstep(0.04, 0.24, water_depth);
+        // Organic curved lacy ribbons trailing behind breaking waves (smooth warped FBM ridge).
+        let lace_src = abs(fbm2(hit_pos.xz * 2.1 + f_warp * 2.6 + f_drift * 0.5) - 0.5);
+        let lace_ribbons = 1.0 - smoothstep(0.015, 0.14, lace_src);
 
-        // Zone 3: sharp breaking-wave crests near shore with curling lip energy.
-        let crest_height = saturate(disp_y / max(w_amp, 0.18));
-        let swell_ph = dot(hit_pos.xz, shore_dir) * 0.22 + time * 1.35 + (bubble_fbm - 0.5) * 2.8;
+        let wash = 0.12 * sin(time * 2.0 + froth_macro * 4.5);
+        let meniscus_base = (1.0 - smoothstep(0.0, 0.38, water_depth + wash * 0.55))
+            * smoothstep(0.01, 0.08, water_depth);
+        let shore_surf_base = (1.0 - smoothstep(0.12, 1.9, water_depth + wash))
+            * smoothstep(0.04, 0.28, water_depth);
+
+        let crest_norm = saturate(disp_y / max(w_amp, 0.20) * 0.55 + 0.45);
+        let swell_ph = dot(hit_pos.xz, shore_dir) * 0.24 + time * 1.35 + (froth_macro - 0.5) * 2.4;
         let lp = max(0.5 + 0.5 * sin(swell_ph), 0.0);
         let lp2 = lp * lp;
-        let lip_band = lp2 * lp2 * lp2;
-        let break_energy = saturate((wave_steepness * 1.55 + crest_height * 0.65 + fold * 1.35 + lip_band * 0.55 - 0.42) * shore_prox);
+        let lip_band = (lp2 * lp2 * lp2) * sqrt(max(lp, 1e-4));
+        let break_energy = saturate((wave_steepness * 1.45 + crest_norm * 0.72 + fold * 1.25 + lip_band * 0.68 - 0.68) * shore_prox);
 
-        // Pale turquoise/seafoam-mint submerged bubble cloud glowing beneath curling lips.
-        let under_foam = smoothstep(0.06, 0.52, break_energy)
-            * (1.0 - smoothstep(0.55, 0.95, break_energy))
-            * smoothstep(0.22, 0.70, bubble_fbm * 0.65 + bubble_fine * 0.35)
-            * depth_atten * shore_prox * 0.62;
-        let seafoam_mint = vec3<f32>(0.22, 0.72, 0.66) * max(daylight, 0.18) * mix(0.85, 1.15, brightness * 0.5);
-        final_col = mix(final_col, seafoam_mint, clamp(under_foam * u.optics.w, 0.0, 0.68));
+        // Submerged glowing turquoise bubble boil beneath curling lips.
+        let under_boil = smoothstep(0.04, 0.48, break_energy)
+            * (1.0 - smoothstep(0.56, 0.96, break_energy))
+            * smoothstep(0.28, 0.72, froth_cloud)
+            * depth_atten * shore_prox * 0.65;
+        let seafoam_mint = vec3<f32>(0.24, 0.78, 0.72) * max(daylight, 0.18) * mix(0.85, 1.15, brightness * 0.5);
+        final_col = mix(final_col, seafoam_mint, clamp(under_boil * u.optics.w, 0.0, 0.68));
 
-        // Multi-scale circular bubble & spray particles (zero caustic/triangle Voronoi lines).
-        let raw_cov = saturate(meniscus_base * 0.95 + shore_surf_base * 0.72 + break_energy * 1.25 + wake_foam * 0.85);
-        var p_macro = bubble_fbm;
-        var p_fine = bubble_fine;
-        if (raw_cov > 0.02 && foam_fade > 0.01) {
-            let p_warp = vec2<f32>(bubble_fbm - 0.5, bubble_fine - 0.5) * 0.45;
-            p_macro = bubble_particles(hit_pos.xz * 2.2 + p_warp + f_drift * 0.4, time, raw_cov);
-            p_fine = bubble_particles(hit_pos.xz * 5.6 - p_warp * 0.7 - f_drift * 0.6 + vec2<f32>(19.3, 7.1), time * 1.25, raw_cov * 0.92);
-        }
-        let bubble_mix = saturate(p_macro * 0.64 + p_fine * 0.52);
-        let puff_tex = saturate(bubble_mix * 0.72 + bubble_fbm * 0.28);
-
-        let meniscus = meniscus_base * smoothstep(0.10, 0.58, bubble_mix * 0.75 + bubble_fbm * 0.25);
-        let shore_surf = shore_surf_base * smoothstep(0.16, 0.68, bubble_mix);
-
-        // Thick billowing opaque-white breaking crest + trailing bubble spray.
-        lip_foam = smoothstep(0.10, 0.58, break_energy)
-            * smoothstep(0.12, 0.58, puff_tex)
+        // Dense billowing white crest core + organic lacy shore surf.
+        lip_foam = smoothstep(0.14, 0.56, break_energy)
+            * smoothstep(0.28, 0.66, froth_cloud)
             * depth_atten;
-        let trail_phase = sin(swell_ph - 1.25);
-        let trail_band = smoothstep(-0.20, 0.75, trail_phase) * (1.0 - smoothstep(0.78, 1.0, trail_phase)) * shore_prox;
-        let trail_foam = trail_band * smoothstep(0.22, 0.72, bubble_mix) * smoothstep(0.20, 1.4, water_depth) * foam_fade * 0.65;
+        let meniscus = meniscus_base * smoothstep(0.18, 0.62, froth_cloud * 0.72 + lace_ribbons * 0.38);
+        let shore_surf = shore_surf_base * smoothstep(0.26, 0.72, froth_cloud * 0.62 + lace_ribbons * 0.48);
+        shore_surf_out = shore_surf;
 
-        // Zone 4: bubbly interactive wake foam.
-        let wake_lacy = smoothstep(0.05, 0.55, wake_foam) * smoothstep(0.18, 0.62, bubble_mix * 0.72 + bubble_fbm * 0.28);
-        let shoal_cap = (lip_foam * 1.08 + trail_foam) * mix(1.0, 1.35, shoal - 1.0);
+        let trail_phase = sin(swell_ph - 1.30 + (froth_macro - 0.5) * 1.8);
+        let trail_band = smoothstep(-0.15, 0.72, trail_phase) * (1.0 - smoothstep(0.75, 1.0, trail_phase)) * shore_prox;
+        let trail_foam = trail_band * smoothstep(0.30, 0.76, froth_cloud * 0.55 + lace_ribbons * 0.55) * smoothstep(0.22, 1.6, water_depth) * foam_fade * 0.78;
+        let wake_lacy = smoothstep(0.05, 0.55, wake_foam) * smoothstep(0.24, 0.68, froth_cloud * 0.65 + lace_ribbons * 0.45);
 
-        let total_foam = clamp((meniscus * 0.85 + shore_surf * 0.78 + shoal_cap + wake_lacy * 0.72) * u.optics.w, 0.0, 0.97);
+        let total_foam = clamp((meniscus * 0.92 + shore_surf * 0.85 + lip_foam * 1.15 + trail_foam + wake_lacy * 0.72) * u.optics.w, 0.0, 0.98);
+        total_foam_out = total_foam;
         if (total_foam > 0.01) {
-            // Crisp opaque-white sunlit froth core vs cool blue-slate shadow troughs & seafoam-mint submerged rim.
-            let foam_white = clamp(vec3<f32>(0.88, 0.91, 0.95) * (0.55 + 0.45 * max(daylight, 0.22)) + sun_col * 0.16, vec3<f32>(0.24), vec3<f32>(0.98));
-            let foam_shadow_blue = vec3<f32>(0.42, 0.56, 0.68) * max(daylight, 0.20);
-            let foam_aqua = mix(seafoam_mint * 1.15, foam_white, 0.36);
+            let foam_white = clamp(vec3<f32>(0.90, 0.93, 0.97) * (0.55 + 0.45 * max(daylight, 0.22)) + sun_col * 0.14, vec3<f32>(0.24), vec3<f32>(0.99));
+            let foam_shadow_blue = vec3<f32>(0.40, 0.55, 0.68) * max(daylight, 0.20);
+            let foam_aqua = mix(seafoam_mint * 1.15, foam_white, 0.38);
 
-            // 3D billowing pillow micro-normal gives thick crests puffy sculptural volume.
-            let foam_gx = fbm2(hit_pos.xz * 1.35 + f_drift + vec2<f32>(0.16, 0.0)) - bubble_fbm;
-            let foam_gz = fbm2(hit_pos.xz * 1.35 + f_drift + vec2<f32>(0.0, 0.16)) - bubble_fbm;
-            let fgx_fine = fbm2(hit_pos.xz * 3.40 - f_drift * 1.2 + vec2<f32>(11.79, 4.3)) - bubble_fine;
-            let fgz_fine = fbm2(hit_pos.xz * 3.40 - f_drift * 1.2 + vec2<f32>(11.7, 4.39)) - bubble_fine;
-            let fn_raw = normal + vec3<f32>(-(foam_gx * 2.2 + fgx_fine * 1.4), 0.0, -(foam_gz * 2.2 + fgz_fine * 1.4)) * total_foam;
+            // 3D billowing pillow micro-normal gives dense foam crests sculpted volume.
+            let foam_gx = fbm2(hit_pos.xz * 1.35 + f_warp * 1.9 + f_drift + vec2<f32>(0.14, 0.0)) - froth_macro;
+            let foam_gz = fbm2(hit_pos.xz * 1.35 + f_warp * 1.9 + f_drift + vec2<f32>(0.0, 0.14)) - froth_macro;
+            let fn_raw = normal + vec3<f32>(-foam_gx * 4.2, 0.0, -foam_gz * 4.2) * total_foam;
             let foam_n = fn_raw * inverseSqrt(max(dot(fn_raw, fn_raw), 1e-8));
 
             let foam_ndotl = max(dot(foam_n, sun_dir), 0.0);
-            let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
-            let puff_height = smoothstep(0.28, 0.80, puff_tex);
-            // Cool blue-slate ambient shadows inside foam crevices; bright crisp white sunlit pillow tops.
-            let lit_w = saturate(foam_ndotl * 0.72 + (foam_slope * 0.5 + 0.5) * 0.22 + puff_height * 0.24);
-            let foam_core = mix(foam_shadow_blue, foam_white, smoothstep(0.18, 0.78, lit_w));
-            let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.16, 0.54, total_foam));
+            let lit_w = saturate(foam_ndotl * 0.74 + smoothstep(0.32, 0.78, froth_cloud) * 0.34);
+            let foam_core = mix(foam_shadow_blue, foam_white, smoothstep(0.16, 0.78, lit_w));
+            let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.52, total_foam));
             final_col = mix(final_col, foam_albedo, total_foam);
         }
     }
-    // Airborne breaking-wave spray droplets & sunlit mist plume (matches breaking surf reference).
-    let splash_boost = clamp((lip_foam * 1.15 + wake_foam * 0.55 + max(fold - 0.22, 0.0) * 0.72) * max(shore_prox, 0.25), 0.0, 1.45);
-    if (splash_boost > 0.02 && foam_fade > 0.01) {
-        let plume_n1 = fbm2(hit_pos.xz * 0.95 + ray_dir.xz * 0.72 - vec2<f32>(time * 0.44, time * 0.20));
-        let droplets = bubble_particles(hit_pos.xz * 7.8 + ray_dir.xz * 2.2 - vec2<f32>(time * 0.85, -time * 0.42), time * 1.5, saturate(splash_boost * 0.85));
-        let sb_c = saturate(splash_boost);
-        let mist_w = smoothstep(0.26, 0.80, plume_n1) * 0.32;
-        let drop_w = droplets * 0.58;
-        let spray_mist = saturate((sb_c * sqrt(sqrt(max(sb_c, 1e-6)))) * (mist_w + drop_w) * u.optics.w * foam_fade);
+    // Fine airborne spray droplets fanning out strictly around breaking crest fringes (no random water snow dots).
+    let edge_fringe = smoothstep(0.06, 0.52, lip_foam + shore_surf_out * 0.45 + wake_foam * 0.35)
+        * (1.0 - smoothstep(0.65, 0.98, total_foam_out));
+    if (edge_fringe > 0.02 && foam_fade > 0.01) {
+        let mist_n = fbm2(hit_pos.xz * 1.2 + ray_dir.xz * 0.85 - vec2<f32>(time * 0.46, time * 0.22));
+        let drops_a = bubble_particles(hit_pos.xz * 6.2 + ray_dir.xz * 2.4 - vec2<f32>(time * 0.90, -time * 0.40), time * 1.4, saturate(edge_fringe * 0.78));
+        let drops_b = bubble_particles(hit_pos.xz * 11.5 - ray_dir.xz * 1.6 + vec2<f32>(15.2, -9.4), time * 1.7, saturate(edge_fringe * 0.65));
+        let spray_a = saturate(edge_fringe * (smoothstep(0.30, 0.78, mist_n) * 0.35 + drops_a * 0.62 + drops_b * 0.42) * u.optics.w * foam_fade);
         let sp = max(dot(ray_dir, sun_dir), 0.0);
-        let spray_fwd = 0.70 + 0.58 * (sp * sp * sp);
-        let spray_col = mix(vec3<f32>(0.76, 0.91, 0.92) * max(daylight, 0.18), lit_sun * 1.02 + u.ambient_color.rgb * 0.38, 0.58) * spray_fwd;
-        final_col += spray_col * spray_mist;
+        let spray_fwd = 0.72 + 0.55 * (sp * sp * sp);
+        let spray_col = mix(vec3<f32>(0.80, 0.93, 0.95) * max(daylight, 0.18), lit_sun * 1.04 + u.ambient_color.rgb * 0.36, 0.58) * spray_fwd;
+        final_col += spray_col * spray_a * 0.82;
     }
 
     // Smooth distance-aware grazing Fresnel & horizon fog blend (eliminates bright horizon shimmer lines).
