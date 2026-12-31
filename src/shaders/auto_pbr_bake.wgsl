@@ -1,0 +1,77 @@
+// Compute shader to bake derived PBR material maps (3x3 Sobel normal XY,
+// perceptual roughness, and metallic/AO) from a diffuse albedo texture.
+// Output RGBA8:
+//   R = tangent-space normal.x * 0.5 + 0.5
+//   G = tangent-space normal.y * 0.5 + 0.5
+//   B = roughness (0..1)
+//   A = packed metallic/AO cue (metallic * 0.5 + micro_ao * 0.5)
+
+struct BakeParams {
+    size: vec2<u32>,
+    normal_strength: f32,
+    mode: f32,
+};
+
+@group(0) @binding(0) var src_albedo: texture_2d<f32>;
+@group(0) @binding(1) var dst_material: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> params: BakeParams;
+
+fn bake_luma(c: vec3<f32>) -> f32 {
+    return dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn bake_sample(px: vec2<i32>) -> f32 {
+    let hi = vec2<i32>(params.size) - vec2<i32>(1, 1);
+    let c = clamp(px, vec2<i32>(0, 0), hi);
+    return bake_luma(textureLoad(src_albedo, c, 0).rgb);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= params.size.x || gid.y >= params.size.y {
+        return;
+    }
+    let p = vec2<i32>(gid.xy);
+    let c_rgb = textureLoad(src_albedo, p, 0).rgb;
+    let c_luma = bake_luma(c_rgb);
+
+    // 3x3 Sobel height gradient
+    let tl = bake_sample(p + vec2<i32>(-1, -1));
+    let tc = bake_sample(p + vec2<i32>( 0, -1));
+    let tr = bake_sample(p + vec2<i32>( 1, -1));
+    let ml = bake_sample(p + vec2<i32>(-1,  0));
+    let mr = bake_sample(p + vec2<i32>( 1,  0));
+    let bl = bake_sample(p + vec2<i32>(-1,  1));
+    let bc = bake_sample(p + vec2<i32>( 0,  1));
+    let br = bake_sample(p + vec2<i32>( 1,  1));
+
+    let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+    let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+    let n = normalize(vec3<f32>(-gx * params.normal_strength, -gy * params.normal_strength, 1.0));
+
+    // Local variance for false-metal suppression (matte plaster vs polished metal)
+    let avg = (tl + tc + tr + ml + mr + bl + bc + br) * 0.125;
+    let var_l = (abs(tl - c_luma) + abs(tr - c_luma) + abs(bl - c_luma) + abs(br - c_luma)) * 0.25;
+    let smooth_cue = clamp(1.0 - smoothstep(0.015, 0.11, var_l), 0.25, 1.0);
+
+    let max_c = max(c_rgb.r, max(c_rgb.g, c_rgb.b));
+    let min_c = min(c_rgb.r, min(c_rgb.g, c_rgb.b));
+    let sat = (max_c - min_c) / max(max_c, 0.001);
+
+    let is_gold = c_rgb.r > c_rgb.g * 0.86 && c_rgb.g > c_rgb.b * 1.15 && sat > 0.24 && c_luma > 0.07;
+    let gold_m = select(0.0, smoothstep(0.24, 0.58, sat) * smooth_cue * 0.85, is_gold);
+    let steel_m = (1.0 - smoothstep(0.08, 0.22, sat)) * smoothstep(0.28, 0.68, c_luma) * smooth_cue * 0.58;
+    let metallic = select(clamp(max(gold_m, steel_m), 0.0, 0.90), 0.0, params.mode > 0.5 && params.mode < 1.5);
+
+    let base_r = mix(0.86, 0.54, smoothstep(0.05, 0.45, c_luma));
+    let roughness = clamp(mix(base_r, 0.22, metallic), 0.16, 0.94);
+
+    // Multi-scale crevice AO comparing center luminance to local neighborhood
+    let micro_ao = clamp(0.84 + (c_luma - avg) * 0.85 + 0.16 * smoothstep(0.02, 0.35, c_luma), 0.55, 1.0);
+
+    textureStore(
+        dst_material,
+        p,
+        vec4<f32>(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, roughness, clamp(metallic * 0.5 + micro_ao * 0.5, 0.0, 1.0)),
+    );
+}

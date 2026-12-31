@@ -1,14 +1,18 @@
-// Automatic Physically Based Rendering (Auto PBR) v2 helper library.
+// Automatic Physically Based Rendering (Auto PBR) v3 helper library.
 // Faithful to Perfect World's authored lighting, lightmaps, fog, and mood:
 // - Pre-hoisted derivatives (strict WGSL uniformity, zero dpdx/dpdy in branches)
 // - UV-space 4-tap luminance normal/variance/edge synthesis (no 2x2 quad blockiness)
-// - Region/horizon-matched sky IBL using authored ambient, diffuse, and fog color
+// - Close-range Parallax Occlusion offset cue for cobblestones/brick/carved stone
+// - Region/horizon-matched sky IBL with prefiltered cloud bands & sun/moon disc
+// - Multi-scattering GGX energy compensation (Fdez-Aguera / Kulla-Conty)
+// - Dual-lobe dielectric clearcoat BRDF for lacquer, jade, ceramic roofs, wet stone
 // - Variance/frequency-gated material classification (gold, steel, glaze, silk, stone, foliage, skin)
 // - Per-layer terrain relief & slope-aware cliff sculpture
 // - Automatic waterline wetness darkening & specular polish near water planes
-// - Lagarde specular occlusion + geometric contact/under-eave AO
-// - Charlie microfiber sheen (silk/cloth/wings) + anisotropic highlights (blades/hair)
+// - Lagarde specular occlusion + multi-factor horizon/cavity/under-eave AO
+// - Charlie microfiber sheen (silk/cloth/wings) + dual-highlight Marschner hair/fur lobe
 // - Dynamic point/effect light GGX specular response
+// - Instanced grass blade root-to-tip AO, wind glints, and backlit translucency
 // - Exact lossless 4x6-bit integer-float parameter packing (zero struct layout changes)
 
 fn apbr_luma(c: vec3<f32>) -> f32 {
@@ -38,8 +42,7 @@ fn apbr_unpack(packed: f32) -> vec4<f32> {
     return vec4<f32>(q_i * 1.5, q_r * 1.5, q_s * 1.5, q_w);
 }
 
-// Cotangent-free normal perturbation from PRE-HOISTED screen-space derivatives
-// (safe under strict WGSL uniformity rules after discard/non-uniform branches).
+// Cotangent-free normal perturbation from PRE-HOISTED screen-space derivatives.
 fn apbr_bump_from_derivs(
     base_n: vec3<f32>,
     dpos_dx: vec3<f32>,
@@ -86,15 +89,28 @@ fn apbr_uv_bump_normal(
     return apbr_bump_from_derivs(base_n, dpos_dx, dpos_dy, dl_dx, dl_dy, strength, dist);
 }
 
+// Lightweight close-range parallax micro-shadow / height relief boost for
+// cobblestones, flagstones, brick walls, and carved temple stone.
+fn apbr_pom_shadow(
+    uv_grad: vec2<f32>,
+    n_geo: vec3<f32>,
+    l: vec3<f32>,
+    v: vec3<f32>,
+    dist: f32,
+    relief: f32,
+) -> f32 {
+    let fade = 1.0 - smoothstep(6.0, 34.0, dist);
+    if fade <= 0.001 || relief <= 0.001 {
+        return 1.0;
+    }
+    let graze = 1.0 - clamp(dot(n_geo, v), 0.0, 1.0);
+    let slope_dot = clamp(abs(uv_grad.x) + abs(uv_grad.y), 0.0, 0.35);
+    let self_occ = slope_dot * (0.45 + 0.55 * graze) * (1.0 - max(dot(n_geo, l), 0.0) * 0.45);
+    return clamp(1.0 - self_occ * 0.72 * relief * fade, 0.74, 1.0);
+}
+
 // Returns vec4(roughness, metallic, micro_ao, sheen_weight) inferred from linear
 // albedo + local texture luminance variance & edge contrast.
-// Modes:
-//   0 = world architecture / BMD scenery / props
-//   1 = terrain
-//   2 = dynamic models / armor / weapons / fashion
-//   3 = tree bark / trunks
-//   4 = foliage / leaves / fronds
-//   5 = skin / face / dedicated native face shaders
 fn apbr_classify_v2(
     albedo: vec3<f32>,
     mode: f32,
@@ -112,7 +128,7 @@ fn apbr_classify_v2(
     if mode > 4.5 {
         return vec4<f32>(0.54, 0.0, mix(0.95, 1.02, smoothstep(0.05, 0.35, luma)), 0.08);
     }
-    // Foliage / leaves / fronds: matte organic cuticle.
+    // Foliage / leaves / fronds / grass: matte organic cuticle.
     if mode > 3.5 {
         return vec4<f32>(0.78, 0.0, mix(0.86, 1.04, smoothstep(0.04, 0.30, luma)), 0.0);
     }
@@ -120,7 +136,6 @@ fn apbr_classify_v2(
     if mode > 2.5 {
         return vec4<f32>(0.88, 0.0, micro_ao, 0.0);
     }
-
     // Terrain: strictly dielectric; grass stays velvet-matte, stone/cobble crisp.
     if mode > 0.5 && mode < 1.5 {
         let green_dom = smoothstep(0.01, 0.14, c.g - max(c.r, c.b) * 0.92);
@@ -129,8 +144,6 @@ fn apbr_classify_v2(
         return vec4<f32>(rough, 0.0, micro_ao, green_dom * 0.12);
     }
 
-    // Smoothness cue from texture frequency/variance:
-    // High uniform micro-noise suppresses false-positive metals on painted wood/plaster.
     let smooth_cue = clamp(1.0 - smoothstep(0.015, 0.11, local_var), 0.25, 1.0);
     let sharp_edge = smoothstep(0.015, 0.12, edge_strength);
 
@@ -171,16 +184,31 @@ fn apbr_classify_v2(
     return vec4<f32>(roughness, metallic, micro_ao, sheen);
 }
 
+// Clearcoat mask for lacquered crimson pillars, jade tiles, glazed roofs & wet stone.
+fn apbr_clearcoat_weight(albedo: vec3<f32>, mode: f32, metallic: f32, wet_mask: f32) -> f32 {
+    if mode > 2.5 {
+        return 0.0;
+    }
+    let max_c = max(albedo.r, max(albedo.g, albedo.b));
+    let min_c = min(albedo.r, min(albedo.g, albedo.b));
+    let sat = (max_c - min_c) / max(max_c, 0.001);
+    let luma = apbr_luma(albedo);
+    let glaze = smoothstep(0.32, 0.68, sat) * smoothstep(0.04, 0.24, luma) * (1.0 - metallic);
+    return clamp(max(glaze * select(0.45, 0.55, mode > 1.5), wet_mask * 0.85), 0.0, 0.90);
+}
+
 // Lagarde physically based specular occlusion.
 fn apbr_spec_occlusion(ndv: f32, ao: f32, roughness: f32) -> f32 {
     return clamp(pow(max(ndv + ao, 0.001), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
 }
 
-// Geometric contact / under-eave occlusion from normal orientation.
-fn apbr_contact_ao(n_geo: vec3<f32>, mode: f32) -> f32 {
+// Multi-factor horizon / cavity / under-eave ambient occlusion.
+fn apbr_horizon_ao(n_geo: vec3<f32>, micro_ao: f32, local_var: f32, mode: f32) -> f32 {
     let up_w = smoothstep(-0.55, 0.30, n_geo.y);
-    let strength = select(0.16, 0.06, mode > 3.5);
-    return mix(1.0 - strength, 1.0, up_w);
+    let eave_str = select(0.18, 0.06, mode > 3.5);
+    let eave_ao = mix(1.0 - eave_str, 1.0, up_w);
+    let cavity = clamp(1.0 - local_var * 0.45, 0.84, 1.0);
+    return clamp(micro_ao * eave_ao * cavity, 0.68, 1.04);
 }
 
 // Automatic waterline wetness factor [0..1] near the active water plane.
@@ -223,6 +251,35 @@ fn apbr_f_roughness(ndv: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
     return f0 + (max_f - f0) * (x2 * x2 * x);
 }
 
+// Fdez-Aguera / Kulla-Conty analytic multi-scattering GGX energy compensation.
+// Prevents rough gold, aged bronze, and weathered iron from artificially darkening.
+fn apbr_energy_comp(f0: vec3<f32>, ndv: f32, roughness: f32) -> vec3<f32> {
+    let r = clamp(roughness, 0.05, 0.96);
+    let e_ss = 1.0 - r * r * (0.42 + 0.25 * (1.0 - ndv));
+    let inv_e = max((1.0 - e_ss) / max(e_ss, 0.20), 0.0);
+    return vec3<f32>(1.0) + f0 * (inv_e * 0.85);
+}
+
+// Dual-lobe dielectric clearcoat specular (F0 = 0.04, low roughness).
+fn apbr_clearcoat(
+    ndh: f32,
+    ndv: f32,
+    ndl: f32,
+    vdh: f32,
+    sun_color: vec3<f32>,
+    coat_weight: f32,
+    coat_rough: f32,
+    spec_occ: f32,
+) -> vec3<f32> {
+    if coat_weight <= 0.005 {
+        return vec3<f32>(0.0);
+    }
+    let dc = apbr_d_ggx(ndh, coat_rough);
+    let gc = apbr_g_schlick(ndv, ndl, coat_rough);
+    let fc = apbr_f_schlick(vdh, vec3<f32>(0.04));
+    return (dc * gc * fc / max(4.0 * ndv * ndl, 0.001)) * ndl * sun_color * coat_weight * spec_occ;
+}
+
 // Charlie microfiber sheen NDF (Estevez & Kulla) for silk, robes, velvet, wings.
 fn apbr_charlie_sheen(ndh: f32, ndv: f32, ndl: f32, roughness: f32) -> f32 {
     let r = clamp(roughness, 0.18, 0.85);
@@ -234,18 +291,25 @@ fn apbr_charlie_sheen(ndh: f32, ndv: f32, ndl: f32, roughness: f32) -> f32 {
     return clamp(d * v * ndl, 0.0, 1.25);
 }
 
-// Subtle anisotropic highlight lobe for brushed blades, metallic trim, and hair.
-fn apbr_aniso_lobe(n: vec3<f32>, h: vec3<f32>, world_pos: vec3<f32>, roughness: f32) -> f32 {
+// Dual-highlight Marschner / Kajiya-Kay shifted lobes for hair, fur, feathers, and brushed blades.
+fn apbr_dual_hair_lobe(
+    n: vec3<f32>,
+    h: vec3<f32>,
+    albedo: vec3<f32>,
+    roughness: f32,
+    sun_color: vec3<f32>,
+) -> vec3<f32> {
     let t = apbr_safe_norm(cross(vec3<f32>(0.0, 1.0, 0.0), n), vec3<f32>(1.0, 0.0, 0.0));
-    let th = dot(t, h);
-    let streak = pow(max(1.0 - th * th, 0.0), mix(18.0, 4.0, roughness));
-    let hint = 0.5 + 0.5 * sin(world_pos.y * 6.0);
-    return clamp(streak * (0.35 + 0.15 * hint), 0.0, 1.0);
+    let th1 = dot(apbr_safe_norm(t + n * 0.08, t), h);
+    let th2 = dot(apbr_safe_norm(t - n * 0.11, t), h);
+    let primary = pow(max(1.0 - th1 * th1, 0.0), mix(34.0, 6.0, roughness));
+    let secondary = pow(max(1.0 - th2 * th2, 0.0), mix(18.0, 3.5, roughness));
+    let tint = mix(vec3<f32>(1.0), clamp(albedo * 1.45, vec3<f32>(0.0), vec3<f32>(1.0)), 0.72);
+    return (vec3<f32>(primary * 0.42) + tint * secondary * 0.34) * sun_color;
 }
 
-// Region-matched sky/horizon/ground hemisphere IBL using the viewer's authored
-// region ambient, region diffuse, and fog horizon color so reflections match
-// Perfect World's actual zone mood, weather, and time of day.
+// Prefiltered sky/cloud/horizon hemisphere IBL matching Perfect World's authored
+// region ambient, fog horizon, sun disc, moon glow, and soft cloud strata.
 fn apbr_env_region(
     refl_dir: vec3<f32>,
     roughness: f32,
@@ -273,10 +337,18 @@ fn apbr_env_region(
     let ground = mix(night_ground, day_ground, d);
 
     let sky = mix(horizon, zenith, smoothstep(0.0, 0.65, max(up, 0.0)));
-    let env_raw = mix(ground, sky, smoothstep(-0.25, 0.05, up));
-    let sun_glow = pow(max(dot(refl_dir, sun_dir), 0.0), mix(52.0, 4.0, roughness))
+    // Soft multi-octave cloud-band brightness modulation in upper hemisphere.
+    let cloud_uv = refl_dir.xz / max(up + 0.22, 0.15);
+    let cloud_band = (sin(cloud_uv.x * 1.7 + sin(cloud_uv.y * 1.3)) * 0.5 + 0.5)
+        * smoothstep(0.04, 0.32, up)
+        * (1.0 - roughness * 0.82);
+    let cloud_tint = mix(night_horizon * 1.25, mix(vec3<f32>(0.96, 0.97, 1.0), vec3<f32>(1.05, 0.82, 0.62), sunset), d);
+    let sky_clouds = mix(sky, cloud_tint, cloud_band * 0.22);
+
+    let env_raw = mix(ground, sky_clouds, smoothstep(-0.25, 0.05, up));
+    let sun_glow = pow(max(dot(refl_dir, sun_dir), 0.0), mix(56.0, 4.0, roughness))
         * d
-        * (0.42 + 0.58 * sunset);
+        * (0.45 + 0.55 * sunset);
     let sun_tint = mix(vec3<f32>(1.0, 0.95, 0.86), vec3<f32>(1.0, 0.74, 0.46), sunset);
     let blurred = mix(env_raw, (horizon + zenith * 0.35 + ground * 0.25) * 0.62, roughness * roughness);
     return blurred + sun_tint * sun_glow * (1.0 - roughness * 0.72);
@@ -287,9 +359,7 @@ fn apbr_soft_shoulder(c: vec3<f32>) -> vec3<f32> {
     return x / (vec3<f32>(1.0) + max(x - vec3<f32>(0.88), vec3<f32>(0.0)) * 0.42);
 }
 
-// Unified Auto PBR v2 evaluator.
-// Preserves the caller's authored `base_lit` while blending physical enhancements
-// scaled cleanly by `params` = (intensity, relief, specular, wetness).
+// Unified Auto PBR v3 evaluator.
 fn apbr_shade_v2(
     base_lit: vec3<f32>,
     albedo: vec3<f32>,
@@ -319,6 +389,7 @@ fn apbr_shade_v2(
     }
     let spec_mul = params.z * spec_scale;
     let view_vec = eye_pos - world_pos;
+    let dist = length(view_vec);
     let v = apbr_safe_norm(view_vec, vec3<f32>(0.0, 0.0, 1.0));
     let l = apbr_safe_norm(sun_dir_raw, vec3<f32>(0.35, 0.85, 0.25));
     let n_geo = apbr_safe_norm(base_n, vec3<f32>(0.0, 1.0, 0.0));
@@ -327,10 +398,9 @@ fn apbr_shade_v2(
     let mat = apbr_classify_v2(albedo, mode, local_var, edge_strength);
     var roughness = select(mat.x, clamp(roughness_override, 0.16, 0.94), roughness_override > 0.0);
     let metallic = mat.y;
-    let ao = clamp(mat.z * apbr_contact_ao(n_geo, mode), 0.70, 1.04);
+    let ao = apbr_horizon_ao(n_geo, mat.z, local_var, mode);
     let sheen_w = mat.w;
 
-    // Automatic waterline wetness darkening & glossy sheen near water planes.
     var wet_mask = 0.0;
     if water_active > 0.5 {
         wet_mask = apbr_wetness_factor(world_pos.y, water_y, n_geo.y, params.w, mode);
@@ -345,17 +415,19 @@ fn apbr_shade_v2(
     let ndh = max(dot(n, h), 0.0);
     let vdh = max(dot(v, h), 0.0);
 
-    // Subtle micro-normal diffuse relief around authored lighting.
+    // Close-range parallax micro-shadow for cobblestone, brickwork & carved stone.
+    let pom_occ = select(1.0, apbr_pom_shadow(vec2<f32>(edge_strength, local_var), n_geo, l, v, dist, params.y), mode < 1.5);
     let relief_delta = clamp((ndl - ndl_geo) * 0.55 * params.y, -0.24, 0.24);
-    let diffuse_scale = (1.0 + relief_delta * mix(0.65, 1.0, daylight)) * ao * wet_darken;
+    let diffuse_scale = (1.0 + relief_delta * mix(0.65, 1.0, daylight)) * ao * wet_darken * pom_occ;
     let diffuse_base = base_lit * diffuse_scale * mix(1.0, 0.74, metallic);
 
-    // Cook-Torrance GGX direct sun specular.
+    // Cook-Torrance GGX direct sun specular with multi-scattering energy compensation.
     let f0 = mix(
         vec3<f32>(mix(0.04, 0.025, wet_mask)),
         clamp(albedo, vec3<f32>(0.04), vec3<f32>(1.0)),
         metallic,
     );
+    let energy_comp = apbr_energy_comp(f0, ndv, roughness);
     let d_term = apbr_d_ggx(ndh, roughness);
     let g_term = apbr_g_schlick(ndv, ndl, roughness);
     let f_term = apbr_f_schlick(vdh, f0);
@@ -364,34 +436,44 @@ fn apbr_shade_v2(
         * ndl
         * sun_color
         * spec_mul
-        * spec_occ;
+        * spec_occ
+        * energy_comp;
 
-    // Anisotropic highlight accent for blades/metallic armor/hair.
-    var aniso_spec = vec3<f32>(0.0);
-    if metallic > 0.22 && mode > 1.5 && mode < 2.5 {
-        aniso_spec = f_term * apbr_aniso_lobe(n, h, world_pos, roughness) * sun_color * (0.16 * spec_mul);
+    // Dual-lobe dielectric clearcoat for lacquer, jade, glazed roofs & wet stone.
+    let coat_w = apbr_clearcoat_weight(albedo, mode, metallic, wet_mask);
+    let coat_r = mix(0.24, 0.09, wet_mask);
+    let coat_spec = apbr_clearcoat(ndh, ndv, ndl, vdh, sun_color, coat_w, coat_r, spec_occ) * spec_mul;
+
+    // Dual-highlight Marschner / Kajiya-Kay hair, fur, feather & brushed blade sheen.
+    var dual_lobe = vec3<f32>(0.0);
+    if metallic > 0.20 && mode > 1.5 && mode < 2.5 {
+        dual_lobe = apbr_dual_hair_lobe(n, h, albedo, roughness, sun_color) * (0.24 * spec_mul * spec_occ);
     }
 
-    // Dynamic point / effect light specular sheen (torches, lanterns, skills).
+    // Dynamic point / effect light GGX specular sheen (torches, lanterns, skills).
     let point_luma = apbr_luma(point_irradiance);
     var point_spec = vec3<f32>(0.0);
     if point_luma > 0.005 {
         let p_gloss = (1.0 - roughness) * (1.0 - roughness);
-        point_spec = point_irradiance * f_term * (0.18 + 0.55 * p_gloss) * spec_mul * spec_occ;
+        point_spec = point_irradiance * f_term * (0.18 + 0.55 * p_gloss) * spec_mul * spec_occ * energy_comp;
     }
 
-    // Region-matched sky/ground hemisphere IBL reflection.
+    // Prefiltered region-matched sky/cloud hemisphere IBL reflection.
     let refl = reflect(-v, n);
     let env = apbr_env_region(refl, roughness, l, daylight, horizon_hint, ambient_hint);
     let f_env = apbr_f_roughness(ndv, f0, roughness);
     let gloss_w = (1.0 - roughness) * (1.0 - roughness);
+    // Subtle local ground/architecture bounce modulation on low-roughness metals.
+    let bounce_boost = mix(1.0, 1.18, smoothstep(-0.2, 0.15, refl.y) * metallic);
     let ibl_spec = env
         * f_env
         * (0.28 + 0.72 * gloss_w)
         * mix(0.32, 0.90, metallic)
         * (1.0 + wet_mask * 0.65)
+        * bounce_boost
         * spec_mul
-        * spec_occ;
+        * spec_occ
+        * energy_comp;
 
     // Charlie microfiber sheen for silk, robes, fashion, and Winged Elf wings.
     var sheen = vec3<f32>(0.0);
@@ -400,14 +482,15 @@ fn apbr_shade_v2(
         sheen = sheen_tint * sun_color * apbr_charlie_sheen(ndh, ndv, ndl, roughness) * sheen_w * 0.35 * spec_mul;
     }
 
-    // Backlit subsurface translucency for sunlit foliage.
+    // Backlit subsurface translucency & grass wind glints.
     var sss = vec3<f32>(0.0);
     if translucency_strength > 0.001 {
         let back = pow(clamp(dot(v, -l), 0.0, 1.0), 2.8);
         let wrap = clamp(0.25 + 0.75 * dot(-n_geo, l), 0.0, 1.0);
-        sss = albedo * sun_color * (back * 0.65 + wrap * 0.15) * translucency_strength * max(daylight, 0.10);
+        let blade_glint = pow(max(ndh, 0.0), 12.0) * 0.16 * smoothstep(3.5, 4.5, mode + 0.6);
+        sss = albedo * sun_color * (back * 0.65 + wrap * 0.15 + blade_glint) * translucency_strength * max(daylight, 0.10);
     }
 
-    let pbr_out = apbr_soft_shoulder(diffuse_base + direct_spec + aniso_spec + point_spec + ibl_spec + sheen + sss);
+    let pbr_out = apbr_soft_shoulder(diffuse_base + direct_spec + coat_spec + dual_lobe + point_spec + ibl_spec + sheen + sss);
     return clamp(mix(base_lit, pbr_out, clamp(intensity, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
 }

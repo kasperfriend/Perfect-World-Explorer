@@ -1,4 +1,5 @@
-//! Shared automatic PBR shader helpers and lossless parameter packing.
+//! Shared automatic PBR shader helpers, lossless parameter packing, and
+//! compute-bake shader definitions for derived PBR atlas maps.
 //!
 //! When Graphics -> Auto PBR is disabled (the default), `lod.z` / `water_fog.w`
 //! is `0.0` and every world pass executes its exact legacy lighting path.
@@ -7,6 +8,14 @@
 //! `(intensity, relief, specular, wetness)` with zero uniform layout changes.
 
 pub const WGSL: &str = include_str!("shaders/auto_pbr.wgsl");
+
+/// Compute shader baking 3x3 Sobel normal XY, roughness, and metallic/AO into RGBA8.
+pub const BAKE_WGSL: &str = include_str!("shaders/auto_pbr_bake.wgsl");
+
+/// Stable disk-cache key for a texture's derived PBR material map (for `asset_disk_cache`).
+pub fn derived_cache_key(texture_hash: u64) -> String {
+    format!("auto_pbr_v3_sobel_{texture_hash:016x}")
+}
 
 /// Curated presets for Auto PBR in Graphics settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -114,6 +123,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn derived_cache_key_is_stable_and_versioned() {
+        assert_eq!(
+            derived_cache_key(0x0123_4567_89ab_cdef),
+            "auto_pbr_v3_sobel_0123456789abcdef"
+        );
+    }
+
     fn assert_valid_wgsl(name: &str, src: &str) {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name} failed WGSL parse:\n{}", e.emit_to_string(src)));
@@ -126,8 +143,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_pbr_wgsl_parses_and_validates() {
+    fn auto_pbr_wgsl_and_bake_compute_validate() {
         assert_valid_wgsl("auto_pbr.wgsl", WGSL);
+        assert_valid_wgsl("auto_pbr_bake.wgsl", BAKE_WGSL);
     }
 
     #[test]
