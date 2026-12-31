@@ -1547,16 +1547,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let raw_alpha = clamp(1.0 - transmittance, 0.0, 1.0);
     var alpha = raw_alpha * smoothstep(0.015, 0.095, max(raw_alpha + alpha_dither, 0.0));
     let avg_dist = select(enter, weighted_dist / max(weight_sum, 1e-4), weight_sum > 1e-4);
-    let avg_dist_xz = avg_dist * length(ray_dir.xz);
+    var avg_dist_xz = 0.0;
+    if (raw_alpha > 1e-4) {
+        avg_dist_xz = avg_dist * length(ray_dir.xz);
+    }
     let horizon_fade = 1.0 - smoothstep(max_dist * 0.68, max_dist * 0.98, avg_dist);
     // Analytic thin-edge Mie sun-halo glow (peaks at translucent cloud fringes near sun_dir).
     let edge_weight = (1.0 - transmittance) * transmittance * 4.0;
     let ct_pos = max(cos_t, 0.0);
     let ct_sq = ct_pos * ct_pos;
-    let ct_q4 = ct_sq * ct_sq;
-    let ct_q8 = ct_q4 * ct_q4;
-    let ct_18 = (ct_q8 * ct_q8) * ct_sq;
-    let sun_halo = ct_18 * edge_weight * (0.42 + 0.38 * (1.0 - smoothstep(0.05, 0.42, sun_elev)));
+    var sun_halo = 0.0;
+    if (edge_weight > 1e-4) {
+        let ct_q4 = ct_sq * ct_sq;
+        let ct_q8 = ct_q4 * ct_q4;
+        let ct_18 = (ct_q8 * ct_q8) * ct_sq;
+        sun_halo = ct_18 * edge_weight * (0.42 + 0.38 * (1.0 - smoothstep(0.05, 0.42, sun_elev)));
+    }
     // Symmetric horizon fade so clouds are physically visible from below, inside, AND above!
     var elev_fade = 1.0;
     if (eye.y < bottom_y) {
@@ -1585,8 +1591,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var a_exit = max_dist * 3.2;
     var a_valid = true;
     if (abs(ray_dir.y) > 1e-4) {
-        let at0 = (alto_b - eye.y) / ray_dir.y;
-        let at1 = (alto_t - eye.y) / ray_dir.y;
+        let inv_ry = 1.0 / ray_dir.y;
+        let at0 = (alto_b - eye.y) * inv_ry;
+        let at1 = (alto_t - eye.y) * inv_ry;
         a_enter = max(min(at0, at1), 0.0);
         a_exit = min(max(at0, at1), max_dist * 3.2);
     } else if (eye.y < alto_b || eye.y > alto_t) {
@@ -1595,7 +1602,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (alpha < 0.96 && a_valid && a_exit > a_enter && a_enter < max_dist * 3.0) {
         let a_len = max(a_exit - a_enter, 0.0);
         if (a_len > 1.0) {
-            let a_step = a_len / 5.0;
+            let a_step = a_len * 0.2;
             var a_trans = 1.0;
             var a_lit = vec3<f32>(0.0);
             // Upper deck stays warmly sunlit slightly longer at sunset/sunrise.
@@ -1606,16 +1613,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let c4 = c2 * c2;
             let c8 = c4 * c4;
             let alto_silver = c8 * 0.65 + (c8 * c8 * c8 * c4) * 0.95;
+            let a_daylight = max(daylight, 0.16);
+            let a_top_base = top_fill * 0.85;
+            let a_sun_peak = alto_sun_col * 1.25;
+            let a_silver_add = alto_sun_col * (alto_silver * 0.55);
             for (var ai = 0u; ai < 5u; ai = ai + 1u) {
+                if (a_trans < 0.015) { break; }
                 let at = a_enter + (f32(ai) + jitter) * a_step;
                 let ap = eye + ray_dir * at;
                 let ad = sample_alto_density(ap, eye.xz);
                 if (ad > 0.0001) {
-                    let ah = clamp((ap.y - alto_b) / max(alto_t - alto_b, 1.0), 0.0, 1.0);
-                    let a_shade = mix(top_fill * 0.85, alto_sun_col * 1.25, smoothstep(0.15, 0.85, ah))
-                        + alto_sun_col * alto_silver * 0.55;
+                    let ah = clamp((ap.y - alto_b) * (1.0 / 360.0), 0.0, 1.0);
+                    let a_shade = mix(a_top_base, a_sun_peak, smoothstep(0.15, 0.85, ah)) + a_silver_add;
                     let a_st = exp(-ad * a_step * 0.72);
-                    a_lit += a_trans * (a_shade * max(daylight, 0.16)) * (1.0 - a_st);
+                    a_lit += a_trans * (a_shade * a_daylight) * (1.0 - a_st);
                     a_trans *= a_st;
                 }
             }
@@ -1686,7 +1697,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Check scene_depth so panning off foreground terrain/trees does not smear sky history.
     let full_dim = vec2<i32>(textureDimensions(scene_depth));
-    let depth_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let full_max = full_dim - vec2<i32>(1);
+    let depth_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_max);
     let curr_z = textureLoad(scene_depth, depth_px, 0);
     if (curr_z > 0.00001) {
         textureStore(out_history, vec2<i32>(gid.xy), curr);
@@ -1715,8 +1727,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
         }
-        let neigh = select(hist, n_sum / max(n_cnt, 1.0), n_cnt > 0.5);
-        let clamped_hist = select(hist, clamp(hist, n_min, n_max), n_cnt > 0.5);
+        var neigh = hist;
+        var clamped_hist = hist;
+        if (n_cnt > 0.5) {
+            neigh = n_sum * (1.0 / n_cnt);
+            clamped_hist = clamp(hist, n_min, n_max);
+        }
         let motion_s = length(prev_uv - uv);
         let blend_s = mix(0.82, 0.35, clamp(motion_s * 24.0, 0.0, 1.0));
         textureStore(out_history, vec2<i32>(gid.xy), mix(neigh, clamped_hist, blend_s));
@@ -1732,12 +1748,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let p = clamp(vec2<i32>(gid.xy) + vec2<i32>(x, y), vec2<i32>(0), max_px);
             let s = textureLoad(raw_clouds, p, 0);
             if (s.a < 0.0) { continue; }
-            let ycocg = vec4<f32>(
-                0.25 * s.r + 0.5 * s.g + 0.25 * s.b,
-                0.5 * s.r - 0.5 * s.b,
-                -0.25 * s.r + 0.5 * s.g - 0.25 * s.b,
-                s.a,
-            );
+            let rb_p = 0.25 * (s.r + s.b);
+            let g_h = 0.5 * s.g;
+            let ycocg = vec4<f32>(rb_p + g_h, 0.5 * (s.r - s.b), g_h - rb_p, s.a);
             m1 += ycocg;
             m2 += ycocg * ycocg;
             m_cnt += 1.0;
@@ -1750,13 +1763,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let motion = length(prev_uv - uv);
     let gamma = mix(1.65, 1.05, clamp(motion * 28.0, 0.0, 1.0));
-    let h_ycocg = vec4<f32>(
-        0.25 * hist.r + 0.5 * hist.g + 0.25 * hist.b,
-        0.5 * hist.r - 0.5 * hist.b,
-        -0.25 * hist.r + 0.5 * hist.g - 0.25 * hist.b,
-        hist.a,
-    );
-    let c_ycocg = clamp(h_ycocg, mean - stddev * gamma, mean + stddev * gamma);
+    let h_rb_p = 0.25 * (hist.r + hist.b);
+    let h_g_h = 0.5 * hist.g;
+    let h_ycocg = vec4<f32>(h_rb_p + h_g_h, 0.5 * (hist.r - hist.b), h_g_h - h_rb_p, hist.a);
+    let dev = stddev * gamma;
+    let c_ycocg = clamp(h_ycocg, mean - dev, mean + dev);
     let clamped_hist = vec4<f32>(
         max(c_ycocg.x + c_ycocg.y - c_ycocg.z, 0.0),
         max(c_ycocg.x + c_ycocg.z, 0.0),
@@ -1814,7 +1825,8 @@ struct CloudUniforms {
 @fragment
 fn fs(input: VOut) -> @location(0) vec4<f32> {
     let full = vec2<i32>(textureDimensions(scene_depth));
-    let px = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full - vec2<i32>(1));
+    let full_max = full - vec2<i32>(1);
+    let px = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full_max);
     let z = textureLoad(scene_depth, px, 0);
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (z <= 0.00001) {
@@ -1831,14 +1843,14 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let w2 = exp(-abs(s2.a - s0.a) * 14.0);
             let w3 = exp(-abs(s3.a - s0.a) * 14.0);
             let w4 = exp(-abs(s4.a - s0.a) * 14.0);
-            let w_sum = 1.0 + w1 + w2 + w3 + w4;
-            let bi_col = (s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / w_sum;
+            let inv_w_sum = 1.0 / (1.0 + w1 + w2 + w3 + w4);
+            let bi_col = (s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) * inv_w_sum;
             var peak_soft = 1.0;
             if (bi_col.a < 0.72) {
-                let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
-                let d_r = textureLoad(scene_depth, clamp(px + vec2<i32>( 2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
-                let d_u = textureLoad(scene_depth, clamp(px + vec2<i32>(0, -2), vec2<i32>(0), full - vec2<i32>(1)), 0);
-                let d_d = textureLoad(scene_depth, clamp(px + vec2<i32>(0,  2), vec2<i32>(0), full - vec2<i32>(1)), 0);
+                let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full_max), 0);
+                let d_r = textureLoad(scene_depth, clamp(px + vec2<i32>( 2, 0), vec2<i32>(0), full_max), 0);
+                let d_u = textureLoad(scene_depth, clamp(px + vec2<i32>(0, -2), vec2<i32>(0), full_max), 0);
+                let d_d = textureLoad(scene_depth, clamp(px + vec2<i32>(0,  2), vec2<i32>(0), full_max), 0);
                 let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
                 peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
             }
@@ -1858,7 +1870,8 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     let sdir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sdir_l2, 1e-8)), sdir_l2 > 1e-8);
                 let t_hit = (bottom_y - world_pos.y) / max(sdir.y, 0.08);
                 let cloud_xz = world_pos.xz + sdir.xz * min(t_hit, 7000.0);
-                let drift = vec2<f32>(u.anim.x * u.anim.y * 8.0, u.anim.x * u.anim.y * 3.5);
+                let wind_t = u.anim.x * u.anim.y;
+                let drift = vec2<f32>(wind_t * 8.0, wind_t * 3.5);
                 let w_cov = textureSampleLevel(weather_tex, linear_samp, (cloud_xz + drift) * 0.00014, 0.0).r;
                 let global_cov = clamp(u.layer.z, 0.0, 1.0);
                 let occ = smoothstep(0.32, 0.80, w_cov * (0.55 + 0.90 * global_cov));
@@ -1873,11 +1886,13 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     let sun_vis = u.sun_screen.z * u.sun_screen.w;
     if (sun_vis > 0.01) {
         let sun_uv = u.sun_screen.xy;
+        if (all(sun_uv >= vec2<f32>(-0.5)) && all(sun_uv <= vec2<f32>(1.5))) {
         let to_sun = sun_uv - input.uv;
-        let dist = length(to_sun);
-        if (dist > 0.005 && dist < 0.92 && all(sun_uv >= vec2<f32>(-0.5)) && all(sun_uv <= vec2<f32>(1.5))) {
+        let dist2 = dot(to_sun, to_sun);
+        if (dist2 > 0.000025 && dist2 < 0.8464) {
+            let dist = sqrt(dist2);
             let dither = fract(52.9829189 * fract(0.06711056 * input.pos.x + 0.00583715 * input.pos.y));
-            let step_uv = (to_sun / 12.0) * 0.78;
+            let step_uv = to_sun * (0.78 / 12.0);
             var shaft_sum = 0.0;
             var decay = 1.0;
             var cur_uv = input.uv + step_uv * dither;
@@ -1892,9 +1907,10 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             }
             let radial = (1.0 - smoothstep(0.0, 0.92, dist));
             let edge_boost = select(0.32, 0.65, z <= 0.00001);
-            let shaft_strength = (shaft_sum / 12.0) * radial * radial * sun_vis * edge_boost * 0.28;
+            let shaft_strength = (shaft_sum * (1.0 / 12.0)) * radial * radial * sun_vis * edge_boost * 0.28;
             let shaft_tint = mix(u.fog_color.rgb, clamp(u.sun_color.rgb * u.sun_color.w, vec3<f32>(0.35), vec3<f32>(1.8)), 0.72);
             out_col = vec4<f32>(out_col.rgb + shaft_tint * shaft_strength, out_col.a);
+        }
         }
     }
     return out_col;

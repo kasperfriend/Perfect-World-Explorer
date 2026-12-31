@@ -2106,7 +2106,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         vec2<u32>(rw - 1u, rh - 1u)
     );
     let depth = textureLoad(src_depth, vec2<i32>(full_pixel), 0);
-    let uv = (vec2<f32>(full_pixel) + vec2<f32>(0.5)) / vec2<f32>(f32(rw), f32(rh));
+    let inv_rw_rh = 1.0 / vec2<f32>(f32(rw), f32(rh));
+    let uv = (vec2<f32>(full_pixel) + vec2<f32>(0.5)) * inv_rw_rh;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     // Reversed-Z has its far plane at zero. A tiny positive depth avoids the
     // w=0 direction-at-infinity singularity on infinite-far projections.
@@ -2117,7 +2118,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     var max_distance = min(fog.fog.w, 4096.0);
     if depth > 0.0 {
         let world_h = fog.inv_view_projection * vec4<f32>(ndc, depth, 1.0);
-        let world = world_h.xyz / max(abs(world_h.w), 1e-5) * sign(world_h.w);
+        let world = world_h.xyz / (max(abs(world_h.w), 1e-5) * select(-1.0, 1.0, world_h.w >= 0.0));
         max_distance = min(max_distance, distance(world, fog.eye.xyz));
     }
     max_distance = max(max_distance, 0.0);
@@ -2140,21 +2141,25 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // Each map projection is affine along the view ray. Compute its origin and
     // per-unit-distance slope once, rather than repeating several dot products
     // and reconstructing the light-plane origin at every fog step.
+    let inv_map_data_x = 1.0 / fog.map_data.x;
     var sun_uv_origin = vec2<f32>(0.0);
     var sun_uv_step = vec2<f32>(0.0);
     var sun_depth_origin = 0.0;
     var sun_depth_step = 0.0;
+    var sun_phase = 0.0;
     if sun_on {
         sun_uv_origin = map_uv(fog.eye.xyz, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
-        sun_uv_step = vec2<f32>(dot(ray_dir, fog.right.xyz), dot(ray_dir, fog.up.xyz))
-            / fog.map_data.x;
+        sun_uv_step = vec2<f32>(dot(ray_dir, fog.right.xyz), dot(ray_dir, fog.up.xyz)) * inv_map_data_x;
         sun_depth_origin = dot(fog.eye.xyz - fog.sun_map_center.xyz, fog.sun_dir.xyz);
-        sun_depth_step = dot(ray_dir, fog.sun_dir.xyz);
+        let sun_dot = dot(ray_dir, fog.sun_dir.xyz);
+        sun_depth_step = sun_dot;
+        sun_phase = phase_hg(sun_dot, 0.6) * 12.5663706;
     }
     var moon_uv_origin = vec2<f32>(0.0);
     var moon_uv_step = vec2<f32>(0.0);
     var moon_depth_origin = 0.0;
     var moon_depth_step = 0.0;
+    var moon_phase = 0.0;
     if moon_on {
         moon_uv_origin = map_uv(
             fog.eye.xyz,
@@ -2162,20 +2167,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
             fog.moon_right.xyz,
             fog.moon_up.xyz,
         );
-        moon_uv_step = vec2<f32>(dot(ray_dir, fog.moon_right.xyz), dot(ray_dir, fog.moon_up.xyz))
-            / fog.map_data.x;
+        moon_uv_step = vec2<f32>(dot(ray_dir, fog.moon_right.xyz), dot(ray_dir, fog.moon_up.xyz)) * inv_map_data_x;
         moon_depth_origin = dot(fog.eye.xyz - fog.moon_map_center.xyz, fog.moon_dir.xyz);
-        moon_depth_step = dot(ray_dir, fog.moon_dir.xyz);
-    }
-    // The view/light angles are constant for every sample on this pixel's ray.
-    // Evaluate the HG phase once per pixel rather than repeating pow() per step.
-    var sun_phase = 0.0;
-    if sun_on {
-        sun_phase = phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.6) * 12.5663706;
-    }
-    var moon_phase = 0.0;
-    if moon_on {
-        moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
+        let moon_dot = dot(ray_dir, fog.moon_dir.xyz);
+        moon_depth_step = moon_dot;
+        moon_phase = phase_hg(moon_dot, 0.3) * 12.5663706;
     }
     let range = max_distance - start_distance;
     let shaft_exp = max(fog.fog.z, 0.001);

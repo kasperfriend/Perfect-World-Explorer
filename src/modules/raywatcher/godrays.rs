@@ -1480,8 +1480,12 @@ struct TemporalParams{previous_vp_times_current_inverse:mat4x4<f32>,extents:vec4
 @compute @workgroup_size(8,8,1)
 fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
+ let full_dim_f=vec2<f32>(p.extents.xy);
+ let inv_full_dim_f=1.0/full_dim_f;
+ let half_dim_f=vec2<f32>(f32(hw),f32(hh));
+ let half_max=vec2<i32>(i32(hw)-1,i32(hh)-1);
  let pixel=min(
-  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*vec2<f32>(p.extents.xy)/vec2<f32>(f32(hw),f32(hh))),
+  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*full_dim_f/half_dim_f),
   p.extents.xy-vec2<u32>(1u));
  let center=vec2<f32>(pixel)+vec2<f32>(0.5);
  let z=textureLoad(scene_depth,vec2<i32>(pixel),0);
@@ -1492,40 +1496,41 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
   if(has_object_motion){
    old_pixel=center-textureLoad(motion,vec2<i32>(pixel),0).xy;
   }else{
-   let uv=center/vec2<f32>(p.extents.xy);let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
-   // Reproject sky directions with a finite far depth; sky history is then
-   // accepted only when the previous march-resolution depth is also sky.
+   let uv=center*inv_full_dim_f;let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
    let reproject_depth=select(0.0001,z,z>0.0);
    let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,reproject_depth,1.0);
-   // A negative previous clip-W is behind the previous camera. Reject it,
-   // and reject points outside the previous reversed-Z clip-depth interval.
    if(clip.w>1e-5){
     let n=clip.xyz/clip.w;
     if(n.z>=0.0&&n.z<=1.0){
-     old_pixel=vec2<f32>((n.x*0.5+0.5)*f32(p.extents.x),(0.5-n.y*0.5)*f32(p.extents.y));
+     old_pixel=vec2<f32>((n.x*0.5+0.5)*full_dim_f.x,(0.5-n.y*0.5)*full_dim_f.y);
      expected=n.z;
     }else{valid=false;}
    }else{valid=false;}
   }
   let delta=old_pixel-center;
-  let in_bounds=all(old_pixel>=vec2<f32>(0.0))&&old_pixel.x<f32(p.extents.x)&&old_pixel.y<f32(p.extents.y);
+  let in_bounds=all(old_pixel>=vec2<f32>(0.0))&&old_pixel.x<full_dim_f.x&&old_pixel.y<full_dim_f.y;
   if(valid&&in_bounds&&dot(delta,delta)<=2304.0){
-   let old_pos=old_pixel/vec2<f32>(p.extents.xy)*vec2<f32>(p.extents.zw)-vec2<f32>(0.5);
+   let old_pos=old_pixel*inv_full_dim_f*half_dim_f-vec2<f32>(0.5);
    let old_base=vec2<i32>(floor(old_pos));let old_frac=fract(old_pos);
+   let inv_expected=1.0/max(expected,1e-5);
    var hist_sum=vec4<f32>(0.0);var hist_w=0.0;
-   for(var hy=0;hy<=1;hy=hy+1){for(var hx=0;hx<=1;hx=hx+1){
-    let tap=clamp(old_base+vec2<i32>(hx,hy),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
-    let tap_z=textureLoad(history_depth,tap,0).x;
-    let tap_match=select(tap_z<=0.0,tap_z>0.0&&expected>0.0&&abs(tap_z-expected)/max(expected,1e-5)<=0.008,z>0.0);
-    if(tap_match){
-     let bw=select(1.0-old_frac.x,old_frac.x,hx==1)*select(1.0-old_frac.y,old_frac.y,hy==1);
-     hist_sum+=textureLoad(history,tap,0)*bw;hist_w+=bw;
+   for(var hy=0;hy<=1;hy=hy+1){
+    let wy=select(1.0-old_frac.y,old_frac.y,hy==1);
+    for(var hx=0;hx<=1;hx=hx+1){
+     let bw=select(1.0-old_frac.x,old_frac.x,hx==1)*wy;
+     if(bw<=0.0){continue;}
+     let tap=clamp(old_base+vec2<i32>(hx,hy),vec2<i32>(0),half_max);
+     let tap_z=textureLoad(history_depth,tap,0).x;
+     let tap_match=select(tap_z<=0.0,tap_z>0.0&&expected>0.0&&abs(tap_z-expected)*inv_expected<=0.008,z>0.0);
+     if(tap_match){
+      hist_sum+=textureLoad(history,tap,0)*bw;hist_w+=bw;
+     }
     }
-   }}
+   }
    if(hist_w>1e-4){
     var lo=vec4<f32>(1e20);var hi=vec4<f32>(-1e20);
     for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-     let tap=clamp(vec2<i32>(id.xy)+vec2<i32>(x,y),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
+     let tap=clamp(vec2<i32>(id.xy)+vec2<i32>(x,y),vec2<i32>(0),half_max);
      let v=textureLoad(raw,tap,0);lo=min(lo,v);hi=max(hi,v);
     }}
     let old_unclamped=hist_sum/hist_w;
@@ -1560,15 +1565,22 @@ struct VOut{@builtin(position) pos:vec4<f32>};
  let pixel=clamp(vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy))*vec2<f32>(full)/vec2<f32>(dst_dim)),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
  // Full-resolution rays are already reconstructed; do not blur them.
  if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}
- let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(full)*vec2<f32>(half)-vec2<f32>(0.5);
+ let full_f=vec2<f32>(full);
+ let half_f=vec2<f32>(half);
+ let half_max=half-vec2<i32>(1);
+ let is_sky=z<=0.0;
+ let inv_z=1.0/max(z,1e-5);
+ let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))*(half_f/full_f)-vec2<f32>(0.5);
  let base=vec2<i32>(round(pos));var sum=vec3<f32>(0.0);var weight=0.0;
  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-  let tap=clamp(base+vec2<i32>(x,y),vec2<i32>(0),half-vec2<i32>(1));let tap_z=textureLoad(rays_depth,tap,0).x;
-  if((z<=0.0)!=(tap_z<=0.0)){continue;}
-  let relative_depth=abs(z-tap_z)/max(z,1e-5);
-  if(z>0.0&&relative_depth>0.008){continue;}
+  let tap=clamp(base+vec2<i32>(x,y),vec2<i32>(0),half_max);let tap_z=textureLoad(rays_depth,tap,0).x;
+  if(is_sky!=(tap_z<=0.0)){continue;}
+  let relative_depth=abs(z-tap_z)*inv_z;
+  if(!is_sky&&relative_depth>0.008){continue;}
   let offset=vec2<f32>(tap)-pos;
-  let w=exp(-0.5*dot(offset,offset)-select(0.0,relative_depth*48.0,z>0.0));
+  let exp_arg=-0.5*dot(offset,offset)-select(0.0,relative_depth*48.0,!is_sky);
+  if(exp_arg<-11.5){continue;}
+  let w=exp(exp_arg);
   sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
  }}
  let rgb=select(vec3<f32>(0.0),sum/max(weight,1e-5),weight>1e-5);

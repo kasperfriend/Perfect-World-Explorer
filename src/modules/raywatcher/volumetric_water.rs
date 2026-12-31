@@ -997,17 +997,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     vel *= u.sim.z;
     height = clamp((height + vel) * 0.995, -1.6, 1.6);
 
-    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
+    let inv_dims = 1.0 / vec2<f32>(dims);
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * inv_dims;
     let world_xz = u.region.xy + (uv - vec2<f32>(0.5)) * u.region.z;
 
     // Inject dipole bow/stern impulses for crisp rings & V-wake (no giant white blobs).
     let n_imp = min(u.counts.x, 8u);
     for (var i = 0u; i < n_imp; i = i + 1u) {
         let imp = u.impulses[i];
-        let dist = length(world_xz - imp.xy);
+        let d_vec = world_xz - imp.xy;
+        let d2 = dot(d_vec, d_vec);
         let rad = max(imp.z, 0.35);
-        if (dist < rad) {
-            let t = dist / rad;
+        if (d2 < rad * rad) {
+            let inv_rad = 1.0 / rad;
+            let t = sqrt(d2) * inv_rad;
             let falloff = cos(t * 1.5707963);
             let ring = falloff * falloff;
             vel += clamp(imp.w, -1.0, 1.0) * ring * 0.36;
@@ -1127,13 +1130,11 @@ fn grad_noise(p: vec2<f32>) -> f32 {
 fn fbm2(p: vec2<f32>) -> f32 {
     let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
     var q = p;
-    var sum = 0.0;
-    var amp = 0.54;
-    for (var i = 0; i < 3; i = i + 1) {
-        sum += grad_noise(q) * amp;
-        q = rot * q * 2.07 + vec2<f32>(5.2, 1.3);
-        amp *= 0.48;
-    }
+    var sum = grad_noise(q) * 0.54;
+    q = rot * q * 2.07 + vec2<f32>(5.2, 1.3);
+    sum += grad_noise(q) * (0.54 * 0.48);
+    q = rot * q * 2.07 + vec2<f32>(5.2, 1.3);
+    sum += grad_noise(q) * (0.54 * 0.48 * 0.48);
     return sum;
 }
 
@@ -1209,14 +1210,15 @@ fn gerstner_wave(
     let phase = dot(xz, dir) * freq + time * speed;
     let s = sin(phase);
     let c = cos(phase);
-    let q = clamp(steep / max(freq * amp * 3.0, 0.001), 0.0, 0.65);
     let wa = freq * amp;
+    let q = clamp(steep / max(wa * 3.0, 0.001), 0.0, 0.65);
+    let q_wa_s = q * wa * s;
     // Horizontal Jacobian compression triggers real curling/peaking crests.
-    (*jxx) -= q * dir.x * dir.x * wa * s;
-    (*jxz) -= q * dir.x * dir.y * wa * s;
-    (*jzz) -= q * dir.y * dir.y * wa * s;
+    (*jxx) -= dir.x * dir.x * q_wa_s;
+    (*jxz) -= dir.x * dir.y * q_wa_s;
+    (*jzz) -= dir.y * dir.y * q_wa_s;
     // Steepened vertical ridge profile.
-    (*slope) += dir * (wa * c / max(1.0 - q * wa * s, 0.45));
+    (*slope) += dir * (wa * c / max(1.0 - q_wa_s, 0.45));
     return amp * s;
 }
 
@@ -1240,10 +1242,14 @@ fn eval_waves_gerstner(
     var jzz = 1.0;
 
     // Bend primary swell toward local shallow shore contour when approaching coastlines.
-    let d1_raw = mix(vec2<f32>(0.916, 0.401), shore_dir, shore_blend * 0.72);
-    let d1 = d1_raw * inverseSqrt(max(dot(d1_raw, d1_raw), 1e-8));
-    let d2_raw = mix(vec2<f32>(-0.623, 0.782), shore_dir, shore_blend * 0.42);
-    let d2 = d2_raw * inverseSqrt(max(dot(d2_raw, d2_raw), 1e-8));
+    var d1 = vec2<f32>(0.916, 0.401);
+    var d2 = vec2<f32>(-0.623, 0.782);
+    if (shore_blend > 0.001) {
+        let d1_raw = mix(d1, shore_dir, shore_blend * 0.72);
+        d1 = d1_raw * inverseSqrt(max(dot(d1_raw, d1_raw), 1e-8));
+        let d2_raw = mix(d2, shore_dir, shore_blend * 0.42);
+        d2 = d2_raw * inverseSqrt(max(dot(d2_raw, d2_raw), 1e-8));
+    }
     let d3 = vec2<f32>(0.114, -0.993);
 
     var h = 0.0;
@@ -1466,7 +1472,7 @@ fn trace_ssr(
                 let dist_fade = 1.0 - smoothstep(max_dist * 0.55, max_dist, t);
                 let thick_fade = 1.0 - smoothstep(thick * 0.55, thick, diff);
                 // Distance-scaled vertical wave blur so near reflections stay crisp while far ones stretch naturally.
-                let blur_r = clamp((t / max_dist) * 0.0055, 0.0004, 0.0055);
+                let blur_r = clamp(t * (0.0055 / 240.0), 0.0004, 0.0055);
                 let c0 = textureSampleLevel(raster_bg, linear_samp, hit_uv, 0.0).rgb;
                 let c1 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv + vec2<f32>(0.0, blur_r), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
                 let c2 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv - vec2<f32>(0.0, blur_r), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
@@ -1837,28 +1843,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         }
-        let c_g = caustic_pattern(c_uv, time);
-        var c_rgb = vec3<f32>(c_g);
-        if (disp > 0.002) {
-            c_rgb = vec3<f32>(
-                caustic_pattern(c_uv + vec2<f32>(disp, 0.0), time),
-                c_g,
-                caustic_pattern(c_uv - vec2<f32>(disp, disp * 0.5), time),
-            );
+        if (c_fade > 0.002) {
+            let c_g = caustic_pattern(c_uv, time);
+            var c_rgb = vec3<f32>(c_g);
+            if (disp > 0.002 && c_fade > 0.005) {
+                c_rgb = vec3<f32>(
+                    caustic_pattern(c_uv + vec2<f32>(disp, 0.0), time),
+                    c_g,
+                    caustic_pattern(c_uv - vec2<f32>(disp, disp * 0.5), time),
+                );
+            }
+            water_col += lit_sun * c_rgb * c_fade * u.optics.z * 0.28 * trans;
         }
-        water_col += lit_sun * c_rgb * c_fade * u.optics.z * 0.28 * trans;
     }
 
     // Translucent emerald-cyan subsurface glow through thin rolling wave faces (backlit + soft overcast wrap).
     let crest = clamp(disp_y * 1.45 + 0.18, 0.0, 1.0);
-    let steep_face = smoothstep(0.10, 0.52, wave_steepness);
-    let sss_raw = -sun_dir + normal * 0.40;
-    let sss_dir = sss_raw * inverseSqrt(max(dot(sss_raw, sss_raw), 1e-8));
-    let sss_back = pow(max(dot(v, sss_dir), 0.0), 3.2);
-    let sss_wrap = 0.28 + 0.72 * sss_back;
-    let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-water_depth * 0.42)) * u.params.x;
-    let sss_tint = mix(vec3<f32>(0.06, 0.30, 0.24), vec3<f32>(0.03, 0.42, 0.44), blue_mix);
-    water_col += sss_tint * mix(u.ambient_color.rgb * daylight, lit_sun, 0.65) * sss * 0.58;
+    if (u.params.x > 0.001 && crest > 0.001) {
+        let steep_face = smoothstep(0.10, 0.52, wave_steepness);
+        let sss_raw = -sun_dir + normal * 0.40;
+        let sss_dir = sss_raw * inverseSqrt(max(dot(sss_raw, sss_raw), 1e-8));
+        let sss_back = pow(max(dot(v, sss_dir), 0.0), 3.2);
+        let sss_wrap = 0.28 + 0.72 * sss_back;
+        let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-water_depth * 0.42)) * u.params.x;
+        let sss_tint = mix(vec3<f32>(0.06, 0.30, 0.24), vec3<f32>(0.03, 0.42, 0.44), blue_mix);
+        water_col += sss_tint * mix(u.ambient_color.rgb * daylight, lit_sun, 0.65) * sss * 0.58;
+    }
 
     // Gentle sunlight wrap inside the shallowest surf band (water_depth < 0.65 m).
     let surf_wrap = (1.0 - smoothstep(0.08, 0.68, water_depth)) * smoothstep(0.0, 0.06, water_depth);
@@ -1871,24 +1881,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let shallow_spec_damp = mix(0.32, 1.0, smoothstep(0.0, 0.22, water_depth));
 
     // Triple-lobe GGX sun glitter track: broad swell glow, crisp mid-glint, and tight capillary shimmer pinpoints.
-    let shimmer_fade = 1.0 - smoothstep(90.0, 320.0, best_t);
-    let shimmer_p = hit_pos.xz * 3.8 + normal.xz * 2.4 + vec2<f32>(time * 1.15, -time * 0.82);
-    let shimmer_mask = 0.65 + 0.70 * smoothstep(0.35, 0.92, sin(shimmer_p.x) * sin(shimmer_p.y * 1.31 + 1.1));
-    let spec_glint = ggx_spec(normal, v, sun_dir, 0.011) * 0.34 * shimmer_mask * shimmer_fade;
-    let spec_sharp = ggx_spec(normal, v, sun_dir, 0.028) * 0.24;
-    let spec_broad = ggx_spec(normal, v, sun_dir, 0.16) * 0.06;
-    var final_col = water_col + lit_sun * (spec_glint + spec_sharp + spec_broad) * shallow_spec_damp;
+    var final_col = water_col;
+    if (shallow_spec_damp > 0.0 && dot(normal, sun_dir) > 0.0) {
+        let shimmer_fade = 1.0 - smoothstep(90.0, 320.0, best_t);
+        var spec_glint = 0.0;
+        if (shimmer_fade > 0.001) {
+            let shimmer_p = hit_pos.xz * 3.8 + normal.xz * 2.4 + vec2<f32>(time * 1.15, -time * 0.82);
+            let shimmer_mask = 0.65 + 0.70 * smoothstep(0.35, 0.92, sin(shimmer_p.x) * sin(shimmer_p.y * 1.31 + 1.1));
+            spec_glint = ggx_spec(normal, v, sun_dir, 0.011) * 0.34 * shimmer_mask * shimmer_fade;
+        }
+        let spec_sharp = ggx_spec(normal, v, sun_dir, 0.028) * 0.24;
+        let spec_broad = ggx_spec(normal, v, sun_dir, 0.16) * 0.06;
+        final_col += lit_sun * (spec_glint + spec_sharp + spec_broad) * shallow_spec_damp;
+    }
 
     // Respect Raywatcher's Reflections toggle: SSR + SkyGpu/CloudGpu cubemap atlas.
     if (reflections_enabled) {
         let refl_dir = reflect(ray_dir, normal);
         let env_raw = sample_sky_env(refl_dir);
         let env_valid = env_raw.r + env_raw.g + env_raw.b > 0.001;
-        var refl_col = select(
-            sky_fallback(refl_dir, sun_dir, lit_sun, u.ambient_color.rgb, u.fog_color.rgb),
-            env_raw,
-            env_valid,
-        );
+        var refl_col = env_raw;
+        if (!env_valid) {
+            refl_col = sky_fallback(refl_dir, sun_dir, lit_sun, u.ambient_color.rgb, u.fog_color.rgb);
+        }
         refl_col = blend_live_clouds(refl_col, hit_pos + vec3<f32>(0.0, 0.08, 0.0), refl_dir);
         if (u.flags.z != 0u) {
             let ssr = trace_ssr(hit_pos + vec3<f32>(0.0, 0.08, 0.0), refl_dir, full_dim, eye);

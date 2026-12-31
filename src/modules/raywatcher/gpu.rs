@@ -3134,26 +3134,20 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         let inv9 = 1.0 / 9.0;
+        let weight_w = params.weights.w;
         let mean = sum * inv9;
-        let stddev = sqrt(max(sum_sq * inv9 - mean * mean, vec3<f32>(0.0))) * params.weights.w;
-        // Water reflections are stochastic one-sample signals, but fully
-        // bypassing the neighbourhood clamp lets stale reflected edges smear
-        // across the moving surface. Use a wider clamp for water while keeping
-        // the tighter variance clamp for diffuse lighting.
-        let water_clamp_radius = max(stddev * 2.0, vec3<f32>(0.08));
-        let history = select(
-            clamp(prev.colour, mean - stddev, mean + stddev),
-            clamp(prev.colour, mean - water_clamp_radius, mean + water_clamp_radius),
-            is_glossy,
-        );
+        let stddev = sqrt(max(sum_sq * inv9 - mean * mean, vec3<f32>(0.0))) * weight_w;
+        var history = clamp(prev.colour, mean - stddev, mean + stddev);
+        var water_motion_alpha = 0.0;
+        if (is_glossy) {
+            let water_clamp_radius = max(stddev * 2.0, vec3<f32>(0.08));
+            history = clamp(prev.colour, mean - water_clamp_radius, mean + water_clamp_radius);
+            water_motion_alpha = clamp(length(prev.source_delta) * 0.12, 0.0, 1.0);
+        }
         let current_clamped = min(current, mean * 1.75 + vec3<f32>(0.12));
         let mean_lf = sum_lf * inv9;
-        let std_lf = sqrt(max(sum_lf_sq * inv9 - mean_lf * mean_lf, 0.0)) * params.weights.w;
+        let std_lf = sqrt(max(sum_lf_sq * inv9 - mean_lf * mean_lf, 0.0)) * weight_w;
         let history_lf = clamp(prev.light_factor, mean_lf - std_lf, mean_lf + std_lf);
-        // Increase water's current-frame contribution with reprojection
-        // distance. This approximates reflected-point motion without tracing
-        // an additional reflected world position through the previous VP.
-        let water_motion_alpha = select(0.0, clamp(length(prev.source_delta) * 0.12, 0.0, 1.0), is_glossy);
         let alpha = max(
             max(1.0 / (n + 1.0), params.extent.w),
             water_motion_alpha,
