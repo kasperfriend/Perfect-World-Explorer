@@ -1,6 +1,8 @@
 //! Retained asset -> texture retry/cache -> material -> raster/update regression.
 //! Synthetic asset, not a claim of world action scheduling or client screenshots.
 #![allow(dead_code)]
+#[path = "../auto_pbr.rs"]
+mod auto_pbr;
 #[path = "../angelica_pck.rs"]
 mod angelica_pck;
 #[path = "../animation.rs"]

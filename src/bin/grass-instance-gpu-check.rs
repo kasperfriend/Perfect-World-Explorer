@@ -1,5 +1,7 @@
 //! Render instanced grass and CPU-expanded reference through the same shader.
 #![allow(dead_code)]
+#[path = "../auto_pbr.rs"]
+mod auto_pbr;
 #[path = "../angelica_pck.rs"]
 mod angelica_pck;
 #[path = "../bmd.rs"]

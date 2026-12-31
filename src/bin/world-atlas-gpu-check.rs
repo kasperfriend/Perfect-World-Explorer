@@ -45,6 +45,10 @@ mod scenery_visibility;
 mod texture_atlas;
 #[path = "../texture_resolution.rs"]
 mod texture_resolution;
+#[path = "../auto_pbr.rs"]
+mod auto_pbr;
+#[path = "../pbr_material.rs"]
+mod pbr_material;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
@@ -90,6 +94,8 @@ fn page(right: bool, shared: bool) -> Page {
         vertices,
         indices: vec![0, 1, 2],
         atlas,
+        pbr_atlas: Vec::new(),
+        pbr_mips: Vec::new(),
         compressed_atlas: None,
         shared_atlas: shared.then_some(0),
         processed: 1,
@@ -277,6 +283,16 @@ fn main() {
                 binding: 2,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
                 count: None,
             },
         ],

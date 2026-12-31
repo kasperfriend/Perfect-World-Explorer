@@ -1527,7 +1527,8 @@ impl Receiver {
             immediate_size: 0,
         });
         let source = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
+            crate::auto_pbr::WGSL,
             crate::model_light::WGSL,
             crate::model_frame_gpu::CLUSTER_LIGHTING_WGSL,
             WGSL
@@ -2834,6 +2835,7 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  return o;
 }
 @fragment fn fs(v:Output,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
+ let m_wp_dx=dpdx(v.world);let m_wp_dy=dpdy(v.world);let m_uv_dx=dpdx(v.uv);let m_uv_dy=dpdy(v.uv);
  if p.raster.x<0.5 && front==(p.raster.y>0.5) {discard;}
  if dot(vec4<f32>(v.world,1.),p.clip_plane)<0. {discard;}
  let t=textureSampleBias(image,image_sampler,v.uv,i32(p.lod.y),p.lod.x);
@@ -2896,6 +2898,73 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  var encoded=clamp(lit_base+v.specular,vec3<f32>(0.),vec3<f32>(1.));
  if (p.alpha.y>3.5 && p.alpha.y<4.5) || p.alpha.y>5.5 {
   encoded=clamp(mix(lit_base,g.rgb,g.a),vec3<f32>(0.),vec3<f32>(1.));
+ } else if p.water_fog.w>0.5 {
+  let mp=apbr_unpack(p.water_fog.w);
+  let m_lin=pow(max(encoded,vec3<f32>(0.)),vec3<f32>(2.2));
+  let a_lin=pow(max(rgb,vec3<f32>(0.)),vec3<f32>(2.2));
+  let is_face=p.alpha.y>0.5;
+  let m_mode=select(2.,5.,is_face);
+  let m_dims=vec2<f32>(textureDimensions(image));
+  let mtx=vec2<f32>(1./max(m_dims.x,1.),0.);let mty=vec2<f32>(0.,1./max(m_dims.y,1.));
+  let m_layer=i32(p.lod.y);
+  let m_dist=length(p.eye_position.xyz-v.world);
+  var m_uv=v.uv;
+  var m_rgb=t.rgb;
+  if !is_face && m_dist<64. {
+   let mp_fade=apbr_relief_lod(m_dist).y*apbr_pom_horizon_clamp(v.normal,p.eye_position.xyz-v.world);
+   let m_ndv=abs(dot(normalize(v.normal),normalize(p.eye_position.xyz-v.world)));
+   let m_steps=apbr_pom_step_count(m_ndv,m_dist,10.,mp.y);
+   let mp_vec=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,p.eye_position.xyz-v.world,0.038*mp.y*mp_fade,vec2<f32>(0.032));
+   if dot(mp_vec,mp_vec)>1e-10 {
+    let mlh=1./f32(m_steps);let ms=mp_vec*mlh;
+    var cd=0.;var pd=0.;var cuv=v.uv;var puv=v.uv;
+    var ch=1.-apbr_height_profile(apbr_luma(t.rgb),0.);var ph=ch;
+    for (var mi=0u; mi<10u; mi=mi+1u) {
+     if mi>=m_steps || cd>=ch {break;}
+     puv=cuv;ph=ch;pd=cd;
+     cuv=cuv+ms;cd=cd+mlh;
+     ch=1.-apbr_height_profile(apbr_luma(textureSampleLevel(image,image_sampler,cuv,m_layer,0.).rgb),0.);
+    }
+    let ad=ch-cd;let bd=ph-pd;
+    m_uv=mix(cuv,puv,clamp(ad/(ad-bd+1e-5),0.,1.));
+    m_rgb=textureSampleLevel(image,image_sampler,m_uv,m_layer,0.).rgb;
+   }
+  }
+  let mtx3=mtx*3.;let mty3=mty*3.;
+  let mlp=apbr_height_curve(apbr_luma(m_rgb));
+  let ml_xp=apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,m_uv+mtx,m_layer,0.).rgb));
+  let ml_xn=apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,m_uv-mtx,m_layer,0.).rgb));
+  let ml_yp=apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,m_uv+mty,m_layer,0.).rgb));
+  let ml_yn=apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,m_uv-mty,m_layer,0.).rgb));
+  let mm_xp=apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,m_uv+mtx3,m_layer,0.).rgb));
+  let mm_xn=apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,m_uv-mtx3,m_layer,0.).rgb));
+  let mm_yp=apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,m_uv+mty3,m_layer,0.).rgb));
+  let mm_yn=apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,m_uv-mty3,m_layer,0.).rgb));
+  let m_uvg=vec2<f32>((ml_xp-ml_xn)*0.5,(ml_yp-ml_yn)*0.5)*0.65+vec2<f32>((mm_xp-mm_xn)*0.5,(mm_yp-mm_yn)*0.5)*1.05;
+  let m_cav=select(clamp(mlp-(mm_xp+mm_xn+mm_yp+mm_yn)*0.25,-0.5,0.5),0.,is_face);
+  let m_edge=length(m_uvg);
+  let m_var=(abs(ml_xp-mlp)+abs(ml_xn-mlp)+abs(ml_yp-mlp)+abs(ml_yn-mlp))*0.25;
+  let m_bump=select(0.62,0.08,is_face)*mp.y;
+  let m_n=apbr_uv_bump_normal(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,m_uvg,m_bump,m_dist);
+  var m_dsh=select(apbr_dir_self_shadow(m_uvg,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,normalize(-p.direction.xyz),m_dist,mp.y),1.,is_face);
+  if !is_face && m_dist<44. {
+   let ms_fade=1.-smoothstep(14.,44.,m_dist);
+   let ms_ray=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,-p.direction.xyz,0.032*mp.y*ms_fade,vec2<f32>(0.024));
+   let ms_bh=apbr_height_profile(apbr_luma(m_rgb),0.);
+   var ms_occ=0.;
+   for (var msi=1u; msi<=4u; msi=msi+1u) {
+    let mst=f32(msi)*0.25;
+    let msh=apbr_height_profile(apbr_luma(textureSampleLevel(image,image_sampler,m_uv-ms_ray*mst,m_layer,0.).rgb),0.);
+    let mdh=max(msh-ms_bh-mst*0.16,0.);let m_soft=mix(2.1,0.95,clamp(mdh*1.6,0.,1.));ms_occ=max(ms_occ,clamp(mdh*m_soft,0.,1.));
+   }
+   m_dsh=min(m_dsh,1.-ms_occ*0.32*ms_fade);
+  }
+  let m_spec=select(0.38,0.18,is_face);
+  let sun_c=max(p.diffuse.rgb+p.specular.rgb*0.35,vec3<f32>(0.25));
+  let dl=clamp(dot(p.diffuse.rgb,vec3<f32>(0.2126,0.7152,0.0722))*1.15,0.12,1.);
+  let p_irr=pow(max(clustered_diffuse,vec3<f32>(0.)),vec3<f32>(2.2));
+  let pbr_lin=apbr_shade_sculpt(m_lin,a_lin,v.normal,m_n,v.world,p.eye_position.xyz,-p.direction.xyz,sun_c,dl,p.fog_color.rgb,p.ambient.rgb,p_irr,m_mode,m_var,m_edge,mp,p.water_fog.x,p.water_fog.z,0.,m_spec,0.,m_cav,m_dsh);
+  encoded=clamp(pow(max(pbr_lin,vec3<f32>(0.)),vec3<f32>(1./2.2)),vec3<f32>(0.),vec3<f32>(1.));
  }
  var fog=v.fog;
  if p.fog_range.z>0.5 {
@@ -3128,7 +3197,8 @@ mod uniform_ring_tests {
         // Match Receiver::new: clustered lighting is a third required
         // source fragment, not an optional runtime-only shader declaration.
         let source = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
+            crate::auto_pbr::WGSL,
             crate::model_light::WGSL,
             crate::model_frame_gpu::CLUSTER_LIGHTING_WGSL,
             WGSL

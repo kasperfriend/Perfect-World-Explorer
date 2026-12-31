@@ -253,7 +253,7 @@ impl Gpu {
         // Retail 0x652e84: without a complete day/night pair, stage 0
         // SELECTARG1 keeps the texture RGB and stage 1 is disabled. It is not
         // an invitation to add a provisional directional-light multiplier.
-        let fallback="let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);return vec4<f32>(fogged(tex.rgb*light*camera.light.zww,i.world),1.);";
+        let fallback="let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);var lit_prop=tex.rgb*light*camera.light.zww;if pbr_on {let is_leaf=select(0.,4.,i.kind>3.5);let sss_w=select(0.,0.22,i.kind>3.5);lit_prop=apbr_shade_sculpt(lit_prop,tex.rgb,i.normal,ap_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),is_leaf,ap_var,ap_edge,ap_p,camera.clip.x,water_act,0.,select(0.22,0.12,i.kind>3.5),sss_w,ap_cav,ap_dsh);}return vec4<f32>(fogged(lit_prop,i.world),1.);";
         assert!(source.contains(fallback));
         source = source.replacen(fallback, "return vec4<f32>(fogged(tex.rgb,i.world),1.);", 1);
         if light_layout.is_some() {
@@ -276,6 +276,7 @@ impl Gpu {
             "grass_pass_fog(tex.rgb,i.world,i.grass_refraction)",
         );
         source.push_str(refraction_fog::WGSL);
+        let source = crate::auto_pbr::compose(&source);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("instanced client grass shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),

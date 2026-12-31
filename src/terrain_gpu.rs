@@ -677,8 +677,8 @@ impl MaterialBindings {
         })
     }
 }
-const SHADER: &str = r#"
-struct Camera { matrix:mat4x4<f32>, direction:vec4<f32>, clip:vec4<f32>, bounds:vec4<f32>, tree_bounds:vec4<f32>, sun:vec4<f32>, light:vec4<f32>, region_ambient:vec4<f32>, region_diffuse:vec4<f32>, region_direction:vec4<f32>, grass_eye:vec4<f32>, grass_wind:vec4<f32>, grass_history:array<vec4<f32>,80>, fog_range:vec4<f32>, fog_color:vec4<f32>, lod:vec4<f32> };
+pub(crate) const SHADER: &str = r#"
+struct Camera { matrix:mat4x4<f32>, direction:vec4<f32>, clip:vec4<f32>, bounds:vec4<f32>, tree_bounds:vec4<f32>, sun:vec4<f32>, light:vec4<f32>, region_ambient:vec4<f32>, region_diffuse:vec4<f32>, region_direction:vec4<f32>, grass_eye:vec4<f32>, grass_wind:vec4<f32>, grass_history:array<vec4<f32>,80>, fog_range:vec4<f32>, fog_color:vec4<f32>, lod:vec4<f32>, pbr_pt_pos:vec4<f32>, pbr_pt_col:vec4<f32> };
 struct Settings { params:vec4<f32>, areas:vec4<u32>, light:vec4<u32> };
 struct Area { start:u32,count:u32,pad:vec2<u32> };
 struct Layer { tex:u32,axis:u32,mask:u32,pad:u32,uv:vec2<f32>,pad2:vec2<f32> };
@@ -707,7 +707,8 @@ struct FarIn {@location(0) pos:vec3<f32>, @location(1) normal:vec4<f32>};
 struct Out {@builtin(position) pos:vec4<f32>,@location(0) world:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) @interpolate(flat) distant:f32,@location(3) refraction:vec2<f32>};
 // terrain_refract_vs: project above-plane vertices down, but use the original
 // vertex for UV generation and eye direction. oD0 is independent depth darkness.
-fn terrain_vertex(world:vec3<f32>,normal:vec3<f32>,distant:f32)->Out {
+fn terrain_vertex(world_in:vec3<f32>,normal:vec3<f32>,distant:f32)->Out {
+ var world=world_in;
  var o:Out;var projected=world;o.refraction=vec2<f32>(1.);
  if camera.clip.y<0. {
   projected.y=min(world.y,camera.clip.x);let depth=camera.clip.x-projected.y;
@@ -811,12 +812,15 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  let lightmapped=camera.sun.w>=0.;
  var color=vec3<f32>(0.);
  var baked=vec3<f32>(1.);
+ var layer_rough=0.86;
+ var layer_relief=0.35;
  if lightmapped {let id=ay*settings.areas.x+ax;let slot=id%settings.light.z;let page=id/settings.light.z;let side=f32(settings.light.x);let xy=vec2<f32>(f32(slot%settings.light.y),f32(slot/settings.light.y))*side;let loc=clamp(fract(coord)*side,vec2<f32>(0.5),vec2<f32>(side-0.5));let lmuv=(xy+loc)/vec2<f32>(textureDimensions(lightmaps));let day=textureSampleLevel(lightmaps,mask_sampler,lmuv,i32(page),0.).rgb;let night=textureSampleLevel(lightmaps,mask_sampler,lmuv,i32(page+settings.light.w),0.).rgb;
   // t2_3layer_batch_14: `lrp_sat r5, c3.a, r5, r4` with t4 = day (r4), t5 = night
   // (r5): factor 0 selects the day map and 1 the night map, then `mul_x2` doubles
   // the encoded result into the 8-bit target.
   let factor=clamp(camera.fog_range.w,0.,1.);
   baked=mix(day,night,factor)*2.;}
+ let t_tri=vec3<f32>(0.0);let t_steep=0.0;var t_seam_occ=1.0;
  for(var k=0u;k<a.count;k=k+1u){let l=layers[a.start+k];var v=vec2<f32>(i.world.x,-i.world.z);if l.axis==0u {v=vec2<f32>(i.world.z,-i.world.y);}else if l.axis==2u {v=vec2<f32>(i.world.x,-i.world.y);}
  var dx=vec2<f32>(wx.x,-wx.z);var dy=vec2<f32>(wy.x,-wy.z);
  if l.axis==0u {dx=vec2<f32>(wx.z,-wx.y);dy=vec2<f32>(wy.z,-wy.y);}else if l.axis==2u {dx=vec2<f32>(wx.x,-wx.y);dy=vec2<f32>(wy.x,-wy.y);}
@@ -835,15 +839,27 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  else {tex=textureSampleGrad(terrain_small,terrain_sampler,v*l.uv,index,dx,dy).rgb;}
  var alpha=1.;if k>0u {alpha=sample_mask(l.mask,coord);}
  if !lightmapped {tex=to_linear(tex);}
+ let l_lin=select(to_linear(clamp(tex,vec3<f32>(0.),vec3<f32>(1.))),tex,!lightmapped);
+ let l_green=smoothstep(0.01,0.14,l_lin.g-max(l_lin.r,l_lin.b)*0.92);
+ let l_luma=apbr_luma(l_lin);
+ let l_r=mix(mix(0.95,0.74,smoothstep(0.06,0.45,l_luma)),0.92,l_green);
+ let l_rel=mix(0.95,0.40,l_green);
+ layer_rough=mix(layer_rough,l_r,alpha);
+ layer_relief=mix(layer_relief,l_rel,alpha);
  color=mix(color,tex,alpha);}
  // t2_3layer_batch_14 composite: `mul r0, r0, v0` with v0 = c0.x = 1.0 and
  // `mul_x2 r0, r0, r5`. There is no ambient term, no normal term and no scene
  // light: the lightmap is the only lighting, so terrain is never lit twice.
- if lightmapped {return vec4<f32>(terrain_pass_fog(to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.))),i.world,i.refraction.x),1.);}
+ let t_albedo_lin=select(color,to_linear(clamp(color,vec3<f32>(0.),vec3<f32>(1.))),lightmapped);
+ let t_luma_dx=dpdx(apbr_luma(t_albedo_lin));
+ let t_luma_dy=dpdy(apbr_luma(t_albedo_lin));
+ let t_water_act=select(0.,1.,abs(camera.clip.y)>0.01 || camera.clip.x!=0.);
+ if lightmapped {var t_lin=to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.)));if camera.lod.z>0.5 {apbr_frag_x=i.pos.x;apbr_pt_pos=camera.pbr_pt_pos;apbr_pt_col=camera.pbr_pt_col;var tp=apbr_unpack(camera.lod.z);if camera.fog_color.w>0.001 {tp.y=camera.fog_color.w;}let slope=1.-abs(normalize(i.normal).y);let t_edge=clamp(length(vec2<f32>(t_luma_dx,t_luma_dy))*2.5,0.,0.45);let t_cav=clamp((apbr_luma(t_albedo_lin)-0.28)*0.65,-0.35,0.22);let t_dist=length(camera.grass_eye.xyz-i.world);let t_sun=normalize(camera.sun.xyz);let t_dsh=1.-clamp(-dot(vec2<f32>(t_luma_dx,t_luma_dy),vec2<f32>(dot(wx,t_sun),dot(wy,t_sun)))*2.4*tp.y*(1.-smoothstep(18.,110.,t_dist)),0.,0.30);let t_lod=apbr_relief_lod(t_dist);let t_base_n=i.normal;let t_n=apbr_bump_from_derivs(t_base_n,wx,wy,t_luma_dx,t_luma_dy,(layer_relief*1.15+slope*0.55)*tp.y*t_lod.z,t_dist);t_lin=apbr_shade_sculpt(t_lin,t_albedo_lin,i.normal,t_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),1.,t_edge*0.35,t_edge,tp,camera.clip.x,t_water_act,layer_rough,0.14,0.,t_cav,t_dsh);}return vec4<f32>(terrain_pass_fog(t_lin,i.world,i.refraction.x),1.);}
  // Viewer-only fallback for a session with no authored pair (the client's
  // fixed-function paths, which this lane has not integrated). Registered gap.
  let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
- return vec4<f32>(terrain_pass_fog(color*light*camera.light.zww,i.world,i.refraction.x),1.);
+ var tf_lin=color*light*camera.light.zww;if camera.lod.z>0.5 {apbr_frag_x=i.pos.x;apbr_pt_pos=camera.pbr_pt_pos;apbr_pt_col=camera.pbr_pt_col;var tp=apbr_unpack(camera.lod.z);if camera.fog_color.w>0.001 {tp.y=camera.fog_color.w;}let slope=1.-abs(normalize(i.normal).y);let t_edge=clamp(length(vec2<f32>(t_luma_dx,t_luma_dy))*2.5,0.,0.45);let t_cav=clamp((apbr_luma(t_albedo_lin)-0.28)*0.65,-0.35,0.22);let t_dist=length(camera.grass_eye.xyz-i.world);let t_sun=normalize(camera.sun.xyz);let t_dsh=1.-clamp(-dot(vec2<f32>(t_luma_dx,t_luma_dy),vec2<f32>(dot(wx,t_sun),dot(wy,t_sun)))*2.4*tp.y*(1.-smoothstep(18.,110.,t_dist)),0.,0.30);let t_lod=apbr_relief_lod(t_dist);let t_base_n=i.normal;let t_n=apbr_bump_from_derivs(t_base_n,wx,wy,t_luma_dx,t_luma_dy,(layer_relief*1.15+slope*0.55)*tp.y*t_lod.z,t_dist);tf_lin=apbr_shade_sculpt(tf_lin,t_albedo_lin,i.normal,t_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),1.,t_edge*0.35,t_edge,tp,camera.clip.x,t_water_act,layer_rough,0.14,0.,t_cav,t_dsh);}
+ return vec4<f32>(terrain_pass_fog(tf_lin,i.world,i.refraction.x),1.);
 }
 "#;
 impl TerrainGpu {
@@ -1346,9 +1362,10 @@ impl TerrainGpu {
         let shared = if let Some(shared) = shared_pipelines {
             shared
         } else {
+            let shader_src = crate::auto_pbr::compose(SHADER);
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("layered terrain GPU shader"),
-                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+                source: wgpu::ShaderSource::Wgsl(shader_src.into()),
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("terrain pipeline"),

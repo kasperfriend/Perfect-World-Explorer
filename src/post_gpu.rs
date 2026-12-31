@@ -98,9 +98,77 @@ fn bump_bilinear(uv:vec2<f32>)->vec2<f32> {
  // approximation of the per-vertex texcoord the client builds (0x94ef44).
  return vec4<f32>(textureSample(scene,smp,uv+normal*vec2<f32>(-0.005,0.005)).rgb,1.);
 }
+fn depth_to_z(px:vec2<i32>, size:vec2<i32>, far:f32)->f32 {
+ let d=textureLoad(depth,clamp(px,vec2<i32>(0),size-vec2<i32>(1)),0);
+ return far/max(1.+d*(far-1.),0.0001);
+}
+// Dual-radius GTAO-style contact AO with depth-reconstructed normal bias & bent-normal sky fill.
+fn depth_contact_ao_raw(px:vec2<i32>, size:vec2<i32>, z0:f32, far:f32, r:i32)->f32 {
+ let zx=depth_to_z(px+vec2<i32>(1,0),size,far)-depth_to_z(px+vec2<i32>(-1,0),size,far);
+ let zy=depth_to_z(px+vec2<i32>(0,1),size,far)-depth_to_z(px+vec2<i32>(0,-1),size,far);
+ let slope_bias=clamp(length(vec2<f32>(zx,zy))*0.35,0.03,0.18);
+ let r2=clamp(r*2,4,13);
+ var occ_near=0.;
+ var occ_wide=0.;
+ var bent_dir=vec2<f32>(0.,0.);
+ let offs=array<vec2<i32>,8>(
+   vec2<i32>( r, 0), vec2<i32>(-r, 0), vec2<i32>(0,  r), vec2<i32>(0, -r),
+   vec2<i32>( r, r), vec2<i32>(-r, r), vec2<i32>(r, -r), vec2<i32>(-r,-r)
+ );
+ let woffs=array<vec2<i32>,4>(
+   vec2<i32>(r2, 0), vec2<i32>(-r2, 0), vec2<i32>(0, r2), vec2<i32>(0, -r2)
+ );
+ for (var k=0u; k<8u; k=k+1u) {
+   let zk=depth_to_z(px+offs[k],size,far);
+   let dz=z0-zk;
+   if dz>slope_bias && dz<1.65 {
+     occ_near=occ_near+smoothstep(slope_bias,0.38,dz)*(1.-smoothstep(0.75,1.65,dz));
+   } else {
+     bent_dir=bent_dir+normalize(vec2<f32>(offs[k]));
+   }
+ }
+ for (var j=0u; j<4u; j=j+1u) {
+   let zj=depth_to_z(px+woffs[j],size,far);
+   let dz=z0-zj;
+   if dz>slope_bias*1.4 && dz<3.4 {
+     occ_wide=occ_wide+smoothstep(slope_bias*1.4,0.85,dz)*(1.-smoothstep(1.6,3.4,dz));
+   }
+ }
+ let occ=(occ_near*0.125)*0.68+(occ_wide*0.25)*0.32;
+ let sky_open=clamp((-bent_dir.y)*0.08+0.5,0.35,0.88);
+ return occ*mix(1.08,0.76,sky_open);
+}
+// Depth-aware bilateral cross-filtered contact occlusion to avoid silhouette bleed.
+fn depth_contact_ao(uv:vec2<f32>, strength:f32)->f32 {
+ let size=vec2<i32>(textureDimensions(depth));
+ let px=clamp(vec2<i32>(uv*vec2<f32>(size)),vec2<i32>(0),size-vec2<i32>(1));
+ let d0=textureLoad(depth,px,0);
+ if d0<=0.0000001 { return 1.; }
+ let far=p.screen.w;
+ let z0=far/max(1.+d0*(far-1.),0.0001);
+ let fade=1.-smoothstep(28.,140.,z0);
+ if fade<=0.001 { return 1.; }
+ let r=clamp(i32(round(4.0*clamp(24./max(z0,4.),0.5,1.6))),2,7);
+ var sum=depth_contact_ao_raw(px,size,z0,far,r)*2.0;
+ var wsum=2.0;
+ let b_offs=array<vec2<i32>,4>(vec2<i32>(1,0),vec2<i32>(-1,0),vec2<i32>(0,1),vec2<i32>(0,-1));
+ for (var j=0u; j<4u; j=j+1u) {
+   let sp=clamp(px+b_offs[j]*2,vec2<i32>(0),size-vec2<i32>(1));
+   let dj=textureLoad(depth,sp,0);
+   let zj=far/max(1.+dj*(far-1.),0.0001);
+   let w=exp(-abs(z0-zj)*2.8);
+   sum=sum+depth_contact_ao_raw(sp,size,zj,far,r)*w;
+   wsum=wsum+w;
+ }
+ let occ=sum/max(wsum,1e-4);
+ return clamp(1.-occ*strength*fade,0.68,1.);
+}
 fn composite(uv:vec2<f32>)->vec3<f32> {
  let original=textureSample(scene,smp,uv).rgb;
  var out=original;
+ if p.fog_color.w>0.001 {
+   out=out*depth_contact_ao(uv,p.fog_color.w);
+ }
  if p.effect.y>0.5 {
    // Matching vertical vertex coordinates at 0x40f04b–0x40f053.
    let dy=vec2<f32>(0.,4.0/p.screen.y);
@@ -211,6 +279,7 @@ impl CachedScene {
 }
 pub struct PostGpu {
     modulation: [f32; 4],
+    contact_ao: f32,
     sharpen: bool,
     /// Lazily allocated only when sharpen is enabled; dropped when disabled
     /// (saves 8.3 MiB at 1080p / 33 MiB at 4K VRAM).
@@ -354,6 +423,7 @@ impl PostGpu {
         };
         Self {
             modulation: [1.; 4],
+            contact_ao: 0.,
             sharpen: false,
             composite_target: std::sync::Mutex::new(None),
             encoded_finish: make("finish_encoded", format.remove_srgb_suffix()),
@@ -387,6 +457,9 @@ impl PostGpu {
                 *guard = None;
             }
         }
+    }
+    pub fn set_contact_ao(&mut self, strength: f32) {
+        self.contact_ao = strength.clamp(0., 0.65);
     }
     fn ensure_target(
         slot: &std::sync::Mutex<Option<CachedTarget>>,
@@ -565,6 +638,7 @@ impl PostGpu {
             fog_enabled: atmospheric_fog || underwater > 0.,
             display_gamma: client_gamma,
             srgb_target: self.format.is_srgb(),
+            contact_ao: self.contact_ao > 0.001,
         });
         if !plan.active() {
             // Nothing writes the frame: release any inactive intermediates.
@@ -599,7 +673,7 @@ impl PostGpu {
                     fog.density,
                     if self.format.is_srgb() { 1. } else { 0. },
                 ],
-                fog_color: [fog.color[0], fog.color[1], fog.color[2], 1.],
+                fog_color: [fog.color[0], fog.color[1], fog.color[2], self.contact_ao],
                 gamma: [
                     if client_gamma { 1. } else { 0. },
                     gamma_curve::setting(gamma_setting),

@@ -44,6 +44,10 @@ mod scenery_visibility;
 mod texture_atlas;
 #[path = "../texture_resolution.rs"]
 mod texture_resolution;
+#[path = "../auto_pbr.rs"]
+mod auto_pbr;
+#[path = "../pbr_material.rs"]
+mod pbr_material;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
