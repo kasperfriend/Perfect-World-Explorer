@@ -1454,6 +1454,23 @@ fn bubble_particles(p: vec2<f32>, time: f32, coverage: f32) -> f32 {
 // High-detail plunging 3D curling wave barrel SDF along breaking shore fronts.
 // Sweeps a thick steep back face into a rounded, tapered overhanging tongue with carved flow ribs
 // and multi-scale billowing crest lobes (no linear pipes or planar cuts).
+fn ridged3(p: vec2<f32>) -> f32 {
+    var q = p;
+    var s = 0.0;
+    var amp = 0.5;
+    var norm = 0.0;
+    let rot = mat2x2<f32>(0.80, -0.60, 0.60, 0.80);
+    for (var i: i32 = 0; i < 3; i = i + 1) {
+        let n = grad_noise(q);
+        let r = 1.0 - abs(n * 2.0 - 1.0);
+        s += amp * (r * r);
+        norm += amp;
+        q = (rot * q) * 2.13 + vec2<f32>(11.3 + f32(i) * 4.1, 23.9 + f32(i) * 2.9);
+        amp *= 0.5;
+    }
+    return s / max(norm, 1e-6);
+}
+
 fn curl_barrel_sdf(
     p: vec3<f32>,
     water_y: f32,
@@ -1490,20 +1507,24 @@ fn curl_barrel_sdf(
     let ang = atan2(dy, ds); // -pi..pi; +pi/2 = top crest, 0 = back, +-pi = front lip side
     let rad = length(vec2<f32>(ds * 0.92, dy));
 
-    // Smooth angular wall mask: thick solid rising back/base, gracefully rounded tapered plunging lip.
-    let is_lip = smoothstep(0.65, 2.35, ang);
-    let wall_t = mix(0.29, 0.085, is_lip) * h;
-    // Softly terminate the open mouth around the lower-front quadrant with a rounded cap (no knife edge).
-    let mouth_ang = smoothstep(-2.45, -1.65, ang) * smoothstep(-0.25, -1.05, ang);
-    let mouth_open = mouth_ang * h * 0.42;
+    // Smooth angular wall mask: thick solid rising emerald back/base, rounded lip thick enough to avoid holes/islands.
+    let is_lip = smoothstep(0.60, 2.30, ang);
+    let wall_t = mix(0.31, 0.14, is_lip) * h;
+    // Softly terminate the open mouth around the lower-front quadrant with a rounded cap.
+    let mouth_ang = smoothstep(-2.55, -1.75, ang) * smoothstep(-0.35, -1.15, ang);
+    let mouth_open = mouth_ang * h * 0.34;
 
-    // Deep glossy longitudinal water ribs + crashing foam lobe displacement sculpted directly in 3D.
-    let ribs = (fbm2(vec2<f32>(across * 1.95, ang * 3.1 + y_rel * 0.45)) - 0.5) * 0.115 * h;
-    let lip_lobe = (fbm4(vec2<f32>(across * 1.55 + 2.4, along * 0.62 + y_rel * 1.15)) - 0.5) * 0.28 * h * (0.35 + 0.65 * y_norm);
+    // Sculpted curved glossy water ribs + Lipschitz-safe crest lobes (no detached floating islands).
+    let ribs = (ridged3(vec2<f32>(across * 0.85, ang * 3.4 + y_rel * 0.30)) - 0.5) * 0.038 * h;
+    let lobe_w = smoothstep(0.46, 0.94, y_norm) * smoothstep(0.0, 0.8, is_lip + 0.35);
+    let lip_lobe = (fbm4(vec2<f32>(across * 0.72 + 1.4, along * 0.48 + y_rel * 0.65)) - 0.50) * 0.048 * h * lobe_w;
 
     let shell = abs(rad - r) - (wall_t + ribs + lip_lobe) + mouth_open;
-    let base_ramp = -y_rel - 0.06;
-    return max(shell, base_ramp);
+    let floor_d = y_rel + 0.04;
+    let k = 0.26 * max(h, 0.25);
+    let sh = saturate(0.5 + 0.5 * (floor_d - shell) / k);
+    let blended = mix(floor_d, shell, sh) - k * sh * (1.0 - sh);
+    return blended;
 }
 
 fn eval_waves_gerstner(
@@ -2333,15 +2354,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var hit_b = false;
         var prev_t = t_start;
         var tm = t_start;
+        var min_bd = 99.0;
+        var min_by = best_y;
         for (var bi: i32 = 0; bi < 24; bi = bi + 1) {
             let pm = eye + ray_dir * tm;
             let bd = curl_barrel_sdf(pm, best_y, shore_dir, barrel_h, time);
+            if (bd < min_bd && pm.y > best_y + barrel_h * 0.34) {
+                min_bd = bd;
+                min_by = pm.y;
+            }
             if (bd < 0.04) {
                 hit_b = true;
                 break;
             }
             prev_t = tm;
-            tm += max(bd * 0.62, min_step);
+            tm += max(bd * 0.45, min_step);
             if (tm > t_end) { break; }
         }
         if (hit_b) {
@@ -2371,44 +2398,79 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ao_dist = max(curl_barrel_sdf(b_pos + bn * (barrel_h * 0.24), best_y, shore_dir, barrel_h, time), 0.0);
             let cavity_ao = saturate(ao_dist / max(barrel_h * 0.24, 0.08));
 
-            // Rich jewel-toned body + backlit subsurface cyan-turquoise translucency through thin lip.
-            let b_rib = fbm4(vec2<f32>(b_pos.x * 2.4 + b_pos.z * 0.8, b_pos.y * 4.2));
-            let b_inner = vec3<f32>(0.003, 0.040, 0.095) * max(daylight, 0.16);
-            let b_emerald = vec3<f32>(0.008, 0.34, 0.39) * max(daylight, 0.18);
-            let b_cyan_sss = vec3<f32>(0.025, 0.72, 0.72) * max(daylight, 0.20);
-            var b_col = mix(b_inner, b_emerald, smoothstep(0.06, 0.72, b_h * 0.65 + cavity_ao * 0.35 + b_ndotl * 0.28));
+            // Glossy curved ridged flow ribs along the barrel wall + micro normal perturbation.
+            let b_s_perp = vec2<f32>(-shore_dir.y, shore_dir.x);
+            let b_across = dot(b_pos.xz, b_s_perp);
+            let b_rib_a = ridged3(vec2<f32>(b_across * 1.45, b_h * 4.8 + dot(b_pos.xz, shore_dir) * 0.65));
+            let b_rib_b = fbm4(vec2<f32>(b_across * 3.1 - b_h * 1.2, b_pos.y * 4.2 + dot(b_pos.xz, shore_dir) * 1.1));
+            let b_rib = saturate(b_rib_a * 0.58 + b_rib_b * 0.42);
+            let bn_p = normalize(bn + vec3<f32>((b_rib_a - 0.5) * 0.24, (b_rib_b - 0.5) * 0.26, (b_rib_a - 0.5) * 0.24));
+            let b_ndotl_p = max(dot(bn_p, sun_dir), 0.0);
+            let b_fresnel_p = fresnel_water(max(dot(bn_p, v), 0.001));
 
-            let back_sun = pow(max(dot(-ray_dir, sun_dir), 0.0), 2.5);
-            let sss_w = smoothstep(0.30, 0.90, b_h) * (0.45 + 0.85 * back_sun) * smoothstep(0.16, 0.84, b_rib);
-            b_col += b_cyan_sss * sss_w * 0.72;
-            b_col *= mix(0.70, 1.32, b_rib) * mix(0.55, 1.08, cavity_ao);
+            // Deep jewel-toned Beer-Lambert body + backlit subsurface cyan-turquoise translucency through thin arch.
+            let b_inner = vec3<f32>(0.004, 0.042, 0.088) * max(daylight, 0.16);
+            let b_deep = vec3<f32>(0.008, 0.22, 0.30) * max(daylight, 0.18);
+            let b_emerald = vec3<f32>(0.012, 0.42, 0.48) * max(daylight, 0.18);
+            let b_cyan_sss = vec3<f32>(0.075, 0.74, 0.75) * max(daylight, 0.20);
+            let lit_depth = saturate(b_h * 0.62 + cavity_ao * 0.32 + b_ndotl_p * 0.25);
+            var b_col = mix(b_inner, b_deep, smoothstep(0.05, 0.42, lit_depth));
+            b_col = mix(b_col, b_emerald, smoothstep(0.35, 0.80, lit_depth));
+
+            let back_sun = pow(max(dot(-ray_dir, sun_dir) * 0.5 + 0.5, 0.0), 2.1);
+            let sss_w = smoothstep(0.24, 0.86, b_h) * (0.38 + 0.95 * back_sun) * smoothstep(0.18, 0.82, b_rib);
+            b_col += b_cyan_sss * sss_w * 0.82;
+            b_col *= mix(0.42, 1.56, smoothstep(0.18, 0.82, b_rib)) * mix(0.48, 1.14, cavity_ao);
 
             // Live sky reflection + sharp GGX sun sparkle on glossy curling wall.
-            let b_sky = sky_fallback(reflect(ray_dir, bn), sun_dir, lit_sun, u.ambient_color.rgb, u.fog_color.rgb);
-            b_col = mix(b_col, b_sky, b_fresnel * 0.48);
-            b_col += lit_sun * ggx_spec(bn, v, sun_dir, 0.055) * 1.45;
+            let b_sky = sky_fallback(reflect(ray_dir, bn_p), sun_dir, lit_sun, u.ambient_color.rgb, u.fog_color.rgb);
+            b_col = mix(b_col, b_sky, b_fresnel_p * 0.44);
+            b_col += lit_sun * ggx_spec(bn_p, v, sun_dir, 0.052) * 1.45;
 
-            // Sculpted billowing 3D froth crest cap + plunge base whitewash with cool-blue ambient crevices.
-            let b_froth_m = fbm4(b_pos.xz * 2.1 + vec2<f32>(time * 0.24, -time * 0.16) + b_pos.y * 1.3);
-            let b_froth_f = fbm4(b_pos.xz * 5.4 - vec2<f32>(3.1, 0.8) + b_pos.y * 2.8);
-            let b_froth = saturate(b_froth_m * 0.58 + b_froth_f * 0.42);
-            let lip_mask = smoothstep(0.52, 0.84, b_h) * smoothstep(0.22, 0.62, b_froth) * u.optics.w;
-            let base_splash = smoothstep(0.24, 0.0, b_h) * smoothstep(0.30, 0.70, b_froth) * u.optics.w;
-            let f_ao = mix(0.68, 1.0, cavity_ao);
-            let b_foam_shadow = vec3<f32>(0.22, 0.42, 0.60) * max(daylight, 0.20) * f_ao;
-            let b_foam_white = vec3<f32>(0.98, 0.99, 1.00) * max(daylight, 0.24);
-            let b_foam_col = mix(b_foam_shadow, b_foam_white, smoothstep(0.16, 0.74, b_ndotl * 0.70 + smoothstep(0.28, 0.76, b_froth) * 0.48));
-            b_col = mix(b_col, b_foam_col, saturate(lip_mask * 1.38 + base_splash * 1.18));
+            // Warped billowing 3D froth crest cap + vertical waterfall ribbons + lacy wall tendrils (zero horizontal seam).
+            let b_warp = fbm4(vec2<f32>(b_across * 1.15, b_pos.y * 1.35 + time * 0.12));
+            let b_froth_m = fbm4(b_pos.xz * 1.85 + vec2<f32>(b_warp * 1.6, -time * 0.14) + b_pos.y * 1.45);
+            let b_froth_f = ridged3(vec2<f32>(b_across * 4.8 - b_warp * 1.1, b_pos.y * 5.2 + dot(b_pos.xz, shore_dir) * 2.4));
+            let b_froth = saturate(b_froth_m * 0.54 + b_froth_f * 0.46);
+            let front_lip = smoothstep(0.15, -0.55, dot(bn.xz, shore_dir));
+            let crest_drive = b_h * 1.10 + (b_froth - 0.44) * 0.54 + front_lip * 0.18;
+            let lip_mask = smoothstep(0.54, 0.78, crest_drive) * u.optics.w;
+            let fall_rib = ridged3(vec2<f32>(b_across * 3.8 + b_warp * 0.8, b_pos.y * 0.95 - b_froth_m * 0.5));
+            let cascade_mask = smoothstep(0.46, 0.78, front_lip * smoothstep(0.08, 0.88, b_h) * 0.85 + (fall_rib * 0.58 + b_froth * 0.42 - 0.42) * 0.85) * u.optics.w;
+            let lace_w = ridged3(vec2<f32>(b_across * 2.6 + b_warp * 1.3, b_h * 5.2 + b_froth_m * 1.1));
+            let lace_mask = smoothstep(0.06, 0.78, b_h) * smoothstep(0.68, 0.92, lace_w) * 0.76 * u.optics.w;
+            let base_lace = ridged3(b_pos.xz * 1.9 + vec2<f32>(b_warp * 1.4, -b_froth_m * 1.1));
+            let base_splash = smoothstep(0.56, 0.84, (1.0 - smoothstep(0.02, 0.16, b_h)) * (0.42 + 0.72 * base_lace)) * u.optics.w;
+            let total_b_foam = saturate(max(max(lip_mask, cascade_mask), max(lace_mask, base_splash)));
 
-            // Dual-scale bursting spray droplets + sunlit mist sheen along the crashing crest.
-            let b_drop1 = bubble_particles(b_pos.xz * 7.5 + vec2<f32>(b_pos.y * 4.0, -time * 0.9), time * 1.4, smoothstep(0.42, 0.95, b_h));
-            let b_drop2 = bubble_particles(b_pos.xz * 14.5 - vec2<f32>(b_pos.y * 2.5, time * 0.6), time * 1.8, smoothstep(0.48, 0.95, b_h));
-            let spray_burst = (b_drop1 * 0.65 + b_drop2 * 0.45) * smoothstep(0.44, 0.92, b_h) * u.optics.w;
-            b_col += (lit_sun * 0.98 + vec3<f32>(0.84, 0.96, 0.99) * max(daylight, 0.18)) * spray_burst * 0.68;
+            // Directional cool blue-slate 3D foam shadow relief -> sunlit pure white crowns.
+            let f_ao = mix(0.64, 1.04, cavity_ao);
+            let b_foam_shadow = vec3<f32>(0.34, 0.50, 0.63) * max(daylight, 0.22) * f_ao;
+            let b_foam_mid = vec3<f32>(0.74, 0.84, 0.89) * max(daylight, 0.22);
+            let b_foam_white = vec3<f32>(0.97, 0.98, 1.00) * max(daylight, 0.24);
+            let b_f_lit = saturate(0.54 + b_ndotl_p * 0.34 + (b_froth - 0.45) * 0.48);
+            let b_foam_col = mix(
+                mix(b_foam_shadow, b_foam_mid, smoothstep(0.12, 0.52, b_f_lit)),
+                b_foam_white,
+                smoothstep(0.46, 0.86, b_f_lit),
+            );
+            b_col = mix(b_col, b_foam_col, total_b_foam);
 
             // Smooth blend into underlying heightfield water so there is zero hard base seam.
-            let b_blend = smoothstep(0.10, 0.42, shore_prox) * smoothstep(0.02, 0.18, b_h) * (1.0 - smoothstep(80.0, 115.0, best_t));
+            let b_blend = smoothstep(0.10, 0.42, shore_prox) * smoothstep(0.02, 0.16, b_h) * (1.0 - smoothstep(80.0, 115.0, best_t));
             final_col = mix(final_col, b_col, b_blend * 0.96);
+        }
+
+        // True airborne crest mist & sparkling droplets radiating off the breaking lip into the sky.
+        let spray_halo = exp(-max(min_bd, 0.0) * 2.4) * smoothstep(barrel_h * 0.36, barrel_h * 0.88, min_by - best_y) * smoothstep(0.10, 0.42, shore_prox) * (1.0 - smoothstep(75.0, 110.0, best_t));
+        if (spray_halo > 0.015) {
+            let s_uv = ray_dir.xy * 18.0 + vec2<f32>(time * 0.22, -time * 0.14);
+            let s_mist = fbm4(s_uv * 0.85);
+            let s_d1 = bubble_particles(s_uv * 2.2, time * 1.2, saturate(spray_halo * 1.20));
+            let s_d2 = bubble_particles(s_uv * 4.4 - vec2<f32>(3.1, 1.7), time * 1.6, saturate(spray_halo * 1.05));
+            let s_alpha = saturate(spray_halo * (smoothstep(0.32, 0.82, s_mist) * 0.44 + s_d1 * 0.72 + s_d2 * 0.64)) * u.optics.w;
+            let s_col = mix(vec3<f32>(0.84, 0.95, 0.99), vec3<f32>(0.97, 0.99, 1.00), smoothstep(0.2, 0.8, s_alpha)) * max(daylight, 0.20);
+            final_col = mix(final_col, s_col, s_alpha * 0.86);
         }
     }
 
