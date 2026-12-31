@@ -35,7 +35,7 @@ fn memory_cache() -> &'static Mutex<MemoryCache> {
 }
 
 const MAGIC: &[u8; 8] = b"PWERSPV1";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const HEADER_BYTES: usize = 8 + 4 + 32 + 4 + 32;
 const MAX_SPIRV_BYTES: usize = 16 * 1024 * 1024;
 const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -145,7 +145,13 @@ pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
         .map_err(|error| format!("WGSL validation: {error:?}"))?;
-    let options = spv::Options::default();
+    let mut options = spv::Options::default();
+    // Cached SPIR-V is re-imported into Naga by wgpu (`ShaderSource::SpirV`)
+    // before backend translation; leaving ADJUST_COORDINATE_SPACE enabled
+    // bakes a Position.y negation into vertex shaders and flips them upside down.
+    options
+        .flags
+        .remove(spv::WriterFlags::ADJUST_COORDINATE_SPACE);
     spv::write_vec(&module, &info, &options, None)
         .map_err(|error| format!("SPIR-V emit: {error:?}"))
 }
@@ -553,5 +559,30 @@ mod tests {
     fn naga_compiles_wgsl_to_spirv() {
         let words = compile_wgsl_to_spirv("@compute @workgroup_size(1) fn main() {}").unwrap();
         assert_eq!(words.first().copied(), Some(SPIRV_MAGIC));
+    }
+
+    #[test]
+    fn spirv_cache_does_not_flip_vertex_position_y() {
+        let wgsl_src = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }";
+        let words = compile_validated_wgsl_to_spirv(wgsl_src).unwrap();
+        let module = naga::front::spv::Frontend::new(
+            words.iter().copied(),
+            &naga::front::spv::Options::default(),
+        )
+        .parse()
+        .unwrap();
+        let has_negate = module.entry_points[0].function.expressions.iter().any(|(_, expr)| {
+            matches!(
+                expr,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::Negate,
+                    ..
+                }
+            )
+        });
+        assert!(
+            !has_negate,
+            "cached SPIR-V must not negate vertex Position.y via ADJUST_COORDINATE_SPACE"
+        );
     }
 }
