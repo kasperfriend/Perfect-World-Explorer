@@ -64,7 +64,7 @@ impl AutoPbrPreset {
 }
 
 /// Packs `(intensity, relief, specular, wetness)` into a single exact integer
-/// IEEE-754 `f32` (4 x 6-bit lanes, range `1.0 ..= 16_777_215.0`).
+/// IEEE-754 `f32` (5-5-5-5-3 bit lanes, range `1.0 ..= 8_388_607.0`).
 /// Returns `0.0` when `enabled` is false or `intensity <= 0.0`.
 pub fn pack_params(
     enabled: bool,
@@ -73,14 +73,28 @@ pub fn pack_params(
     specular: f32,
     wetness: f32,
 ) -> f32 {
+    pack_params_ex(enabled, intensity, relief, specular, wetness, 0)
+}
+
+/// Packs `(intensity, relief, specular, wetness, debug_view)` losslessly into a single
+/// exact integer IEEE-754 `f32` (`debug_view` in `0..=4`, 3 bits).
+pub fn pack_params_ex(
+    enabled: bool,
+    intensity: f32,
+    relief: f32,
+    specular: f32,
+    wetness: f32,
+    debug_view: u8,
+) -> f32 {
     if !enabled || intensity <= 0.0 {
         return 0.0;
     }
-    let qi = ((intensity.clamp(0.0, 1.5) / 1.5) * 63.0).round() as u32;
-    let qr = ((relief.clamp(0.0, 1.5) / 1.5) * 63.0).round() as u32;
-    let qs = ((specular.clamp(0.0, 1.5) / 1.5) * 63.0).round() as u32;
-    let qw = (wetness.clamp(0.0, 1.0) * 63.0).round() as u32;
-    let packed = (qi.max(1) << 18) | (qr << 12) | (qs << 6) | qw;
+    let qi = ((intensity.clamp(0.0, 1.5) / 1.5) * 31.0).round() as u32;
+    let qr = ((relief.clamp(0.0, 1.5) / 1.5) * 31.0).round() as u32;
+    let qs = ((specular.clamp(0.0, 1.5) / 1.5) * 31.0).round() as u32;
+    let qw = (wetness.clamp(0.0, 1.0) * 31.0).round() as u32;
+    let qd = (debug_view.min(4)) as u32;
+    let packed = (qd << 20) | (qi.max(1) << 15) | (qr << 10) | (qs << 5) | qw;
     packed as f32
 }
 
@@ -383,10 +397,10 @@ mod tests {
 
     fn unpack_params(packed: f32) -> (f32, f32, f32, f32) {
         let p = (packed.max(0.0) + 0.5) as u32;
-        let qi = ((p >> 18) & 63) as f32 / 63.0 * 1.5;
-        let qr = ((p >> 12) & 63) as f32 / 63.0 * 1.5;
-        let qs = ((p >> 6) & 63) as f32 / 63.0 * 1.5;
-        let qw = (p & 63) as f32 / 63.0;
+        let qi = ((p >> 15) & 31) as f32 / 31.0 * 1.5;
+        let qr = ((p >> 10) & 31) as f32 / 31.0 * 1.5;
+        let qs = ((p >> 5) & 31) as f32 / 31.0 * 1.5;
+        let qw = (p & 31) as f32 / 31.0;
         (qi, qr, qs, qw)
     }
 

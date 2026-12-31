@@ -145,18 +145,127 @@ fn apbr_safe_norm(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return fallback;
 }
 
-// Decodes 4x6-bit packed exact integer f32 into:
+// Active debug view channel decoded by apbr_unpack (0=final, 1=normals, 2=cavity, 3=roughness, 4=self-shadow).
+var<private> apbr_debug_view: u32 = 0u;
+
+// Continuous distance LOD cross-fade weights:
+//   x = vertex displacement weight (0..28m)
+//   y = multi-step POM weight      (14..64m)
+//   z = normal bump relief weight  (50..420m)
+fn apbr_relief_lod(dist: f32) -> vec3<f32> {
+    let disp_w = 1.0 - smoothstep(8.0, 28.0, dist);
+    let pom_w = 1.0 - smoothstep(14.0, 64.0, dist);
+    let bump_w = 1.0 - smoothstep(50.0, 420.0, dist);
+    return vec3<f32>(disp_w, pom_w, bump_w);
+}
+
+// Curved-surface silhouette clamp: attenuates POM ray depth at grazing angles so
+// columns, boulders, and arches don't swim or show stepped silhouettes.
+fn apbr_pom_horizon_clamp(n_geo: vec3<f32>, view_dir: vec3<f32>) -> f32 {
+    let n = apbr_safe_norm(n_geo, vec3<f32>(0.0, 1.0, 0.0));
+    let v = apbr_safe_norm(view_dir, n);
+    let ndv = abs(dot(n, v));
+    return smoothstep(0.14, 0.44, ndv);
+}
+
+// Two-octave rotated world-space macro normal undulation for large cliffs, roads, and walls.
+fn apbr_macro_normal(n_geo: vec3<f32>, world_pos: vec3<f32>, dist: f32, strength: f32) -> vec3<f32> {
+    let n = apbr_safe_norm(n_geo, vec3<f32>(0.0, 1.0, 0.0));
+    let fade = 1.0 - smoothstep(90.0, 380.0, dist);
+    if fade <= 0.001 || strength <= 0.001 {
+        return n;
+    }
+    let p1 = world_pos * 0.21;
+    let p2 = vec3<f32>(
+        world_pos.x * 0.080 - world_pos.z * 0.060,
+        world_pos.y * 0.095,
+        world_pos.x * 0.060 + world_pos.z * 0.080,
+    );
+    let d1 = vec3<f32>(
+        cos(p1.x * 1.13 + sin(p1.z * 0.89)),
+        sin(p1.y * 0.77 + cos(p1.x * 0.61)),
+        sin(p1.z * 1.07 - cos(p1.y * 0.83)),
+    );
+    let d2 = vec3<f32>(
+        sin(p2.x * 1.37 + cos(p2.z * 1.19)),
+        cos(p2.y * 1.03 + sin(p2.x * 0.71)),
+        cos(p2.z * 1.29 - sin(p2.y * 0.91)),
+    );
+    let delta = (d1 * 0.55 + d2 * 0.45) * (0.14 * strength * fade);
+    // Project onto tangent plane of n_geo so normals never invert.
+    let tangent_delta = delta - n * dot(delta, n);
+    return apbr_safe_norm(n + tangent_delta, n);
+}
+
+// Geometry-driven crevice grime/soot and subtle upward-facing joint moss/dust tint
+// derived purely from normals, local variance, and cavity (no weather state).
+fn apbr_crevice_patina(albedo: vec3<f32>, n_geo: vec3<f32>, cavity: f32, local_var: f32, mode: f32) -> vec3<f32> {
+    if mode > 2.5 {
+        return albedo;
+    }
+    let recess = clamp(-cavity * 2.1 + local_var * 0.65, 0.0, 1.0);
+    let up_joint = smoothstep(0.45, 0.92, n_geo.y) * recess;
+    let under_soot = (1.0 - smoothstep(-0.35, 0.25, n_geo.y)) * recess;
+    let moss_tint = vec3<f32>(0.24, 0.28, 0.19);
+    let grime_tint = albedo * 0.72;
+    var out = mix(albedo, grime_tint, under_soot * 0.35);
+    out = mix(out, mix(albedo, moss_tint, 0.32), up_joint * 0.28);
+    return out;
+}
+
+// Silhouette-aware edge bevel / chamfer smoothing: gently rolls off harsh normal
+// breaks on sharp stone ledges, steps, and timber beams.
+fn apbr_bevel_rolloff(n: vec3<f32>, n_geo: vec3<f32>, cavity: f32, edge_strength: f32, mode: f32) -> vec3<f32> {
+    if mode > 2.5 {
+        return n;
+    }
+    let sharp = smoothstep(0.18, 0.55, edge_strength);
+    let raised = smoothstep(0.02, 0.24, cavity);
+    let soften = sharp * raised * 0.22;
+    return apbr_safe_norm(mix(n, n_geo, soften), n_geo);
+}
+
+// Applies the selected Graphics -> Auto PBR debug visualization mode.
+fn apbr_apply_debug_view(
+    debug_mode: u32,
+    final_col: vec3<f32>,
+    n: vec3<f32>,
+    ao: f32,
+    roughness: f32,
+    dir_shadow: f32,
+) -> vec3<f32> {
+    if debug_mode == 1u {
+        return clamp(n * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if debug_mode == 2u {
+        let v = clamp(ao, 0.0, 1.0);
+        return vec3<f32>(v);
+    }
+    if debug_mode == 3u {
+        let r = clamp(roughness, 0.0, 1.0);
+        return vec3<f32>(r);
+    }
+    if debug_mode == 4u {
+        let s = clamp(dir_shadow, 0.0, 1.0);
+        return vec3<f32>(s);
+    }
+    return final_col;
+}
+
+// Decodes 5-5-5-5-3 bit packed exact integer f32 into:
 //   x = intensity (0.0..=1.5)
 //   y = relief    (0.0..=1.5)
 //   z = specular  (0.0..=1.5)
 //   w = wetness   (0.0..=1.0)
+// Also updates module-scope `apbr_debug_view` (0..=4).
 // Values <= 0.5 indicate Auto PBR is disabled.
 fn apbr_unpack(packed: f32) -> vec4<f32> {
     let p = u32(max(packed, 0.0) + 0.5);
-    let q_i = f32((p >> 18u) & 63u) / 63.0;
-    let q_r = f32((p >> 12u) & 63u) / 63.0;
-    let q_s = f32((p >> 6u) & 63u) / 63.0;
-    let q_w = f32(p & 63u) / 63.0;
+    apbr_debug_view = (p >> 20u) & 7u;
+    let q_i = f32((p >> 15u) & 31u) / 31.0;
+    let q_r = f32((p >> 10u) & 31u) / 31.0;
+    let q_s = f32((p >> 5u) & 31u) / 31.0;
+    let q_w = f32(p & 31u) / 31.0;
     return vec4<f32>(q_i * 1.5, q_r * 1.5, q_s * 1.5, q_w);
 }
 
@@ -583,9 +692,12 @@ fn apbr_shade_sculpt(
     let v = apbr_safe_norm(view_vec, vec3<f32>(0.0, 0.0, 1.0));
     let l = apbr_safe_norm(sun_dir_raw, vec3<f32>(0.35, 0.85, 0.25));
     let n_geo = apbr_safe_norm(base_n, vec3<f32>(0.0, 1.0, 0.0));
-    let n = apbr_safe_norm(perturbed_n, n_geo);
+    let n_bevel = apbr_bevel_rolloff(apbr_safe_norm(perturbed_n, n_geo), n_geo, cavity, edge_strength, mode);
+    let n = select(n_bevel, apbr_macro_normal(n_bevel, world_pos, dist, params.y * 0.85), mode < 1.5);
 
-    let mat = apbr_classify_v2(albedo, mode, local_var, edge_strength);
+    let micro_g = apbr_micro_grain(world_pos, dist, mode);
+    let patina_albedo = apbr_crevice_patina(albedo, n_geo, cavity, local_var, mode);
+    let mat = apbr_classify_v2(patina_albedo, mode, local_var, edge_strength);
     let macro_v = apbr_macro_variation(world_pos);
     let base_rough_raw = select(mat.x, clamp(roughness_override, 0.22, 0.97), roughness_override > 0.0);
     let macro_mask = select(1.0, 0.25, mode > 1.5);
@@ -596,7 +708,6 @@ fn apbr_shade_sculpt(
     );
     let metallic = mat.y;
     let base_ao = apbr_horizon_ao(n_geo, mat.z, local_var, mode);
-    let micro_g = apbr_micro_grain(world_pos, dist, mode);
     let cav_ao = apbr_cavity_ao(cavity + micro_g, mode, params.y);
     let contact_ao = apbr_contact_ao(n_geo, local_var, mode, dist);
     let macro_ao = clamp(1.0 + macro_v.y * macro_mask, 0.92, 1.08);
@@ -691,8 +802,10 @@ fn apbr_shade_sculpt(
         sss = albedo * sun_color * wrap_fill * max(daylight, 0.10);
     }
 
-    let pbr_out = apbr_soft_shoulder(diffuse_base + direct_spec + coat_spec + dual_lobe + point_spec + ibl_spec + sheen + sss);
-    return clamp(mix(base_lit, pbr_out, clamp(intensity, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let patina_tint = mix(vec3<f32>(1.0), patina_albedo / max(albedo, vec3<f32>(0.04)), 0.35);
+    let pbr_out = apbr_soft_shoulder((diffuse_base * patina_tint) + direct_spec + coat_spec + dual_lobe + point_spec + ibl_spec + sheen + sss);
+    let final_col = clamp(mix(base_lit, pbr_out, clamp(intensity, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return apbr_apply_debug_view(apbr_debug_view, final_col, n, ao, roughness, dir_shadow);
 }
 
 // Backwards-compatible wrapper for callers without explicit cavity/self-shadow inputs.

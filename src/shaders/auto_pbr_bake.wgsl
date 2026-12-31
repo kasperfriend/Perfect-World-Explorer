@@ -45,8 +45,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bc = bake_sample(p + vec2<i32>( 0,  1));
     let br = bake_sample(p + vec2<i32>( 1,  1));
 
-    let gx = ((3.0 * tr + 10.0 * mr + 3.0 * br) - (3.0 * tl + 10.0 * ml + 3.0 * bl)) * 0.25;
-    let gy = ((3.0 * bl + 10.0 * bc + 3.0 * br) - (3.0 * tl + 10.0 * tc + 3.0 * tr)) * 0.25;
+    let gx1 = ((3.0 * tr + 10.0 * mr + 3.0 * br) - (3.0 * tl + 10.0 * ml + 3.0 * bl)) * 0.25;
+    let gy1 = ((3.0 * bl + 10.0 * bc + 3.0 * br) - (3.0 * tl + 10.0 * tc + 3.0 * tr)) * 0.25;
+    // 2px macro Scharr gradient for softened dual-scale bevels
+    let ml2 = bake_sample(p + vec2<i32>(-2,  0));
+    let mr2 = bake_sample(p + vec2<i32>( 2,  0));
+    let tc2 = bake_sample(p + vec2<i32>( 0, -2));
+    let bc2 = bake_sample(p + vec2<i32>( 0,  2));
+    let gx2 = (mr2 - ml2) * 0.5;
+    let gy2 = (bc2 - tc2) * 0.5;
+    let gx = gx1 * 0.68 + gx2 * 0.32;
+    let gy = gy1 * 0.68 + gy2 * 0.32;
     let n = normalize(vec3<f32>(-gx * params.normal_strength, -gy * params.normal_strength, 1.0));
 
     // Local variance for false-metal suppression (matte plaster vs polished metal)
@@ -64,7 +73,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let metallic = select(clamp(max(gold_m, steel_m), 0.0, 0.90), 0.0, params.mode > 0.5 && params.mode < 1.5);
 
     let base_r = mix(0.86, 0.54, smoothstep(0.05, 0.45, c_luma));
-    let roughness = clamp(mix(base_r, 0.22, metallic), 0.16, 0.94);
+    // Bake-time Toksvig roughness variance from dual-scale slope magnitude
+    let n_var = clamp(gx1 * gx1 + gy1 * gy1, 0.0, 0.35);
+    let r_toksvig = sqrt(clamp(base_r * base_r + n_var * 0.18, 0.04, 0.94));
+    let roughness = clamp(mix(r_toksvig, 0.22, metallic), 0.16, 0.94);
 
     // Multi-scale crevice AO comparing center luminance to local neighborhood
     let micro_ao = clamp(0.84 + (c_luma - avg) * 0.85 + 0.16 * smoothstep(0.02, 0.35, c_luma), 0.55, 1.0);

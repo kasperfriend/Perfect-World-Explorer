@@ -98,9 +98,38 @@ fn bump_bilinear(uv:vec2<f32>)->vec2<f32> {
  // approximation of the per-vertex texcoord the client builds (0x94ef44).
  return vec4<f32>(textureSample(scene,smp,uv+normal*vec2<f32>(-0.005,0.005)).rgb,1.);
 }
+fn depth_contact_ao(uv:vec2<f32>, strength:f32)->f32 {
+ let size=vec2<i32>(textureDimensions(depth));
+ let px=clamp(vec2<i32>(uv*vec2<f32>(size)),vec2<i32>(0),size-vec2<i32>(1));
+ let d0=textureLoad(depth,px,0);
+ if d0<=0.0000001 { return 1.; }
+ let far=p.screen.w;
+ let z0=far/max(1.+d0*(far-1.),0.0001);
+ let fade=1.-smoothstep(28.,140.,z0);
+ if fade<=0.001 { return 1.; }
+ var occ=0.;
+ let r=clamp(i32(round(4.0*clamp(24./max(z0,4.),0.5,1.6))),2,7);
+ let offs=array<vec2<i32>,8>(
+   vec2<i32>( r, 0), vec2<i32>(-r, 0), vec2<i32>(0,  r), vec2<i32>(0, -r),
+   vec2<i32>( r, r), vec2<i32>(-r, r), vec2<i32>(r, -r), vec2<i32>(-r,-r)
+ );
+ for (var k=0u; k<8u; k=k+1u) {
+   let sp=clamp(px+offs[k],vec2<i32>(0),size-vec2<i32>(1));
+   let dk=textureLoad(depth,sp,0);
+   let zk=far/max(1.+dk*(far-1.),0.0001);
+   let dz=z0-zk;
+   if dz>0.03 && dz<1.85 {
+     occ=occ+smoothstep(0.03,0.45,dz)*(1.-smoothstep(0.85,1.85,dz));
+   }
+ }
+ return clamp(1.-(occ*0.125)*strength*fade,0.68,1.);
+}
 fn composite(uv:vec2<f32>)->vec3<f32> {
  let original=textureSample(scene,smp,uv).rgb;
  var out=original;
+ if p.fog_color.w>0.001 {
+   out=out*depth_contact_ao(uv,p.fog_color.w);
+ }
  if p.effect.y>0.5 {
    // Matching vertical vertex coordinates at 0x40f04b–0x40f053.
    let dy=vec2<f32>(0.,4.0/p.screen.y);
@@ -211,6 +240,7 @@ impl CachedScene {
 }
 pub struct PostGpu {
     modulation: [f32; 4],
+    contact_ao: f32,
     sharpen: bool,
     /// Lazily allocated only when sharpen is enabled; dropped when disabled
     /// (saves 8.3 MiB at 1080p / 33 MiB at 4K VRAM).
@@ -354,6 +384,7 @@ impl PostGpu {
         };
         Self {
             modulation: [1.; 4],
+            contact_ao: 0.,
             sharpen: false,
             composite_target: std::sync::Mutex::new(None),
             encoded_finish: make("finish_encoded", format.remove_srgb_suffix()),
@@ -387,6 +418,9 @@ impl PostGpu {
                 *guard = None;
             }
         }
+    }
+    pub fn set_contact_ao(&mut self, strength: f32) {
+        self.contact_ao = strength.clamp(0., 0.65);
     }
     fn ensure_target(
         slot: &std::sync::Mutex<Option<CachedTarget>>,
@@ -599,7 +633,7 @@ impl PostGpu {
                     fog.density,
                     if self.format.is_srgb() { 1. } else { 0. },
                 ],
-                fog_color: [fog.color[0], fog.color[1], fog.color[2], 1.],
+                fog_color: [fog.color[0], fog.color[1], fog.color[2], self.contact_ao],
                 gamma: [
                     if client_gamma { 1. } else { 0. },
                     gamma_curve::setting(gamma_setting),

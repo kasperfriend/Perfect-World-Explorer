@@ -2910,8 +2910,8 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
   let m_dist=length(p.eye_position.xyz-v.world);
   var m_uv=v.uv;
   var m_rgb=t.rgb;
-  if !is_face && m_dist<44. {
-   let mp_fade=1.-smoothstep(14.,44.,m_dist);
+  if !is_face && m_dist<64. {
+   let mp_fade=apbr_relief_lod(m_dist).y*apbr_pom_horizon_clamp(v.normal,p.eye_position.xyz-v.world);
    let m_ndv=abs(dot(normalize(v.normal),normalize(p.eye_position.xyz-v.world)));
    let m_steps=u32(mix(10.,4.,clamp(m_ndv,0.,1.)));
    let mp_vec=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,p.eye_position.xyz-v.world,0.055*mp.y*mp_fade,vec2<f32>(0.032));
