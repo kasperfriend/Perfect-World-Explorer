@@ -1529,9 +1529,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let blue_tint = clamp(u.color.y, 0.0, 2.0);
     let blue_mix = clamp(blue_tint * 0.55, 0.0, 1.0);
 
-    // Blend between natural dark olive-slate river water and clear blue lake/ocean water.
-    let river_sigma = vec3<f32>(0.36, 0.24, 0.22);
-    let blue_sigma = vec3<f32>(0.48, 0.15, 0.06);
+    // Rich emerald / teal-turquoise ocean palette calibrated to high-clarity coastal surf.
+    let river_sigma = vec3<f32>(0.46, 0.16, 0.15);
+    let blue_sigma = vec3<f32>(0.54, 0.13, 0.10);
     let sigma = mix(river_sigma, blue_sigma, blue_mix) / clarity;
 
     let daylight = max(u.sun_dir.w, 0.16);
@@ -1539,12 +1539,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sd_l2, 1e-8)), sd_l2 > 1e-8);
     let sun_col = min(u.sun_color.rgb * u.sun_color.w, vec3<f32>(1.45)) * daylight * brightness;
 
-    let river_deep = vec3<f32>(0.022, 0.042, 0.040);
-    let blue_deep = vec3<f32>(0.012, 0.068, 0.135);
+    // Deep trough teal (#064c4f) -> vivid mid emerald-teal (#0e7573) -> translucent crest (#1ca093).
+    let river_deep = vec3<f32>(0.008, 0.068, 0.072);
+    let blue_deep = vec3<f32>(0.005, 0.078, 0.095);
     let deep_scatter = mix(river_deep, blue_deep, blue_mix) * daylight * brightness;
 
-    let river_shallow = vec3<f32>(0.048, 0.088, 0.072);
-    let blue_shallow = vec3<f32>(0.028, 0.145, 0.185);
+    let river_shallow = vec3<f32>(0.018, 0.175, 0.162);
+    let blue_shallow = vec3<f32>(0.015, 0.215, 0.205);
     let shallow_tint = mix(river_shallow, blue_shallow, blue_mix) * daylight * brightness;
 
     // Submerged camera volumetric underwater mode WITH visible rippling water surface overhead (Snell's window + TIR).
@@ -1806,8 +1807,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let optical_len = water_depth / max(ndotv, 0.35);
     let trans = exp(-sigma * min(optical_len, 45.0));
     let shallow_band = 1.0 - exp(-water_depth * 0.62);
-    let shallow_glow = mix(vec3<f32>(0.036, 0.118, 0.095), vec3<f32>(0.022, 0.185, 0.215), blue_mix) * daylight * brightness;
-    let trough_ao = mix(0.76, 1.06, smoothstep(-0.38, 0.34, disp_y / max(w_amp, 0.26)));
+    let shallow_glow = mix(vec3<f32>(0.038, 0.268, 0.240), vec3<f32>(0.032, 0.315, 0.295), blue_mix) * daylight * brightness;
+    let trough_ao = mix(0.68, 1.12, smoothstep(-0.38, 0.34, disp_y / max(w_amp, 0.26)));
     let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.55), deep_scatter, clamp(shallow_band * 0.85, 0.0, 1.0)) * trough_ao;
     var water_col = bed_col * trans + scatter_col * (1.0 - trans);
 
@@ -1870,8 +1871,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sss_back = sss_d * sss_d * sss_d;
         let sss_wrap = 0.28 + 0.72 * sss_back;
         let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-water_depth * 0.42)) * u.params.x;
-        let sss_tint = mix(vec3<f32>(0.06, 0.30, 0.24), vec3<f32>(0.03, 0.42, 0.44), blue_mix);
-        water_col += sss_tint * mix(u.ambient_color.rgb * daylight, lit_sun, 0.65) * sss * 0.58;
+        let sss_tint = mix(vec3<f32>(0.035, 0.39, 0.33), vec3<f32>(0.028, 0.44, 0.40), blue_mix);
+        water_col += sss_tint * mix(u.ambient_color.rgb * daylight, lit_sun, 0.62) * sss * 0.72;
     }
 
     // Gentle sunlight wrap inside the shallowest surf band (water_depth < 0.65 m).
@@ -1918,74 +1919,104 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         final_col = mix(final_col, refl_col, refl_w);
     }
 
-    // Physical multi-zone foam using cellular Voronoi lace + rotated FBM.
-    let foam_fade = 1.0 - smoothstep(140.0, 460.0, best_t);
+    // Physical multi-zone foam matching organic billowing surf:
+    //   1. Pale seafoam-mint under-glow beneath breaking lips (#8ad3c6)
+    //   2. Thick puffy opaque-white breaking foam crests with bubbly Voronoi micro-texture & cool-blue shadow troughs
+    //   3. Intricate swirled lacy marbled white foam veins trailing behind crests across deep emerald water
+    let foam_fade = 1.0 - smoothstep(140.0, 480.0, best_t);
     var lip_foam = 0.0;
     if (u.optics.w > 0.001) {
-        let bubble_fbm = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, -time * 0.11));
-        var foam_web = bubble_fbm;
+        let f_drift = vec2<f32>(time * 0.14, -time * 0.10);
+        let bubble_fbm = fbm2(hit_pos.xz * 1.35 + f_drift);
+        let bubble_fine = fbm2(hit_pos.xz * 3.40 - f_drift * 1.2 + vec2<f32>(11.7, 4.3));
+        var foam_web_macro = bubble_fbm;
+        var foam_web_fine = bubble_fine;
         if (foam_fade > 0.01) {
-            let foam_warp = vec2<f32>(bubble_fbm - 0.5, fbm2(hit_pos.xz * 1.1 + vec2<f32>(7.3, -4.1)) - 0.5) * 0.85;
-            foam_web = 1.0 - smoothstep(0.0, 0.34, voronoi_edge(hit_pos.xz * 2.1 + foam_warp + vec2<f32>(time * 0.10, -time * 0.08)));
+            let warp_a = fbm2(hit_pos.xz * 0.58 + vec2<f32>(time * 0.06, -time * 0.05)) - 0.5;
+            let warp_b = fbm2(hit_pos.xz * 0.52 + vec2<f32>(9.1, -6.4) + vec2<f32>(-time * 0.05, time * 0.07)) - 0.5;
+            let vein_warp = vec2<f32>(warp_a, warp_b) * 2.15;
+            // Macro swirling ribbons + fine spiderwebbed lacy veins (high-contrast white-on-emerald).
+            foam_web_macro = 1.0 - smoothstep(0.0, 0.24, voronoi_edge(hit_pos.xz * 0.85 + vein_warp + f_drift * 0.5));
+            foam_web_fine = 1.0 - smoothstep(0.0, 0.26, voronoi_edge(hit_pos.xz * 2.35 + vein_warp * 0.85 - f_drift * 0.7));
         }
-        let lace = mix(bubble_fbm, bubble_fbm * 0.50 + foam_web * 0.50, foam_fade);
+        let lace_web = clamp(foam_web_macro * 0.58 + foam_web_fine * 0.52, 0.0, 1.0);
+        let puff_tex = bubble_fbm * 0.52 + bubble_fine * 0.30 + foam_web_fine * 0.18;
 
-        // Zone 1: lacy swash rim right at the waterline pulsing with incoming wave phase (no hard white stripe).
+        // Zone 1: lacy swash rim right at the waterline pulsing with incoming wave phase.
         let wash = 0.07 * sin(time * 1.75 + bubble_fbm * 4.8);
-        let meniscus_mask = mix(0.42, 1.0, smoothstep(0.26, 0.68, lace));
+        let meniscus_mask = mix(0.45, 1.0, smoothstep(0.22, 0.64, lace_web * 0.55 + bubble_fbm * 0.45));
         let meniscus = (1.0 - smoothstep(0.0, 0.24, water_depth + wash * 0.5))
             * smoothstep(0.01, 0.06, water_depth)
             * meniscus_mask;
-        // Zone 2: retreating lacy surf web along shallow shore.
-        let shore_surf = (1.0 - smoothstep(0.10, 0.92, water_depth + wash))
-            * smoothstep(0.05, 0.22, water_depth)
-            * smoothstep(0.38, 0.72, lace);
-        // Zone 3: breaking-wave tumbling lip roller + trailing lacy marbled foam wake (analytic, zero sim cost).
+        // Zone 2: retreating lacy marbled surf web along shallow shore.
+        let shore_surf = (1.0 - smoothstep(0.08, 1.05, water_depth + wash))
+            * smoothstep(0.04, 0.20, water_depth)
+            * smoothstep(0.30, 0.70, lace_web * 0.68 + bubble_fbm * 0.32);
+
+        // Zone 3: billowing breaking-wave lip roller + glowing seafoam-mint under-glow + lacy trailing vein web.
         let wind_dir = vec2<f32>(0.916, 0.401);
         let wind_perp = vec2<f32>(-0.401, 0.916);
         let crest_height = clamp(disp_y / max(w_amp, 0.26), 0.0, 1.0);
-        // Organic patch-gated foam crests (breaks straight parallel white stripes across the lake/sea).
-        let patch_noise = fbm2(hit_pos.xz * 0.055 + vec2<f32>(time * 0.04, -time * 0.03) + vec2<f32>(19.4, -8.7));
-        let patch_gate = smoothstep(0.42, 0.74, patch_noise);
-        let swell_ph = dot(hit_pos.xz, wind_dir) * 0.113 + time * 0.89 + (bubble_fbm - 0.5) * 3.4;
+        let patch_noise = fbm2(hit_pos.xz * 0.052 + vec2<f32>(time * 0.035, -time * 0.025) + vec2<f32>(19.4, -8.7));
+        let patch_gate = smoothstep(0.34, 0.72, patch_noise);
+        let swell_ph = dot(hit_pos.xz, wind_dir) * 0.113 + time * 0.89 + (bubble_fbm - 0.5) * 3.8;
         let lp = max(0.5 + 0.5 * sin(swell_ph), 0.0);
         let lp2 = lp * lp;
         let lip_band = (lp2 * lp2 * lp2) * patch_gate;
-        let break_energy = clamp(wave_steepness * 1.35 + crest_height * 0.48 + fold * 0.95 + lip_band * 0.25 - 0.56, 0.0, 1.0);
-        // Puffy aerated white foam right on the tumbling lip.
-        lip_foam = smoothstep(0.18, 0.74, break_energy)
-            * smoothstep(0.30, 0.72, bubble_fbm * 0.62 + foam_web * 0.38)
-            * depth_atten
-            * mix(0.42, 1.0, lip_band);
-        // Irregular lacy foam wake trailing behind organic breaking patches.
-        let trail_phase = sin(swell_ph - 1.25 + (patch_noise - 0.5) * 2.2);
-        let trail_band = smoothstep(-0.25, 0.76, trail_phase) * (1.0 - smoothstep(0.75, 1.0, trail_phase)) * patch_gate;
-        let trail_lace = smoothstep(0.34, 0.78, foam_web * 0.62 + bubble_fbm * 0.38);
-        let trail_foam = trail_band * trail_lace * smoothstep(0.3, 2.2, water_depth) * foam_fade * 0.42;
-        // Zone 4: lacy interactive wake foam.
-        let wake_lacy = smoothstep(0.06, 0.62, wake_foam) * smoothstep(0.34, 0.70, lace);
-        // Zone 5: wind-aligned Langmuir foam streaks in open water.
-        var langmuir = 0.0;
-        if (water_depth > 1.2 && foam_fade > 0.01) {
-            let streak_uv = vec2<f32>(dot(hit_pos.xz, wind_dir) * 0.045 - time * 0.06, dot(hit_pos.xz, wind_perp) * 0.38);
-            langmuir = smoothstep(0.62, 0.86, fbm2(streak_uv)) * smoothstep(1.2, 5.0, water_depth) * foam_fade * 0.24 * smoothstep(0.30, 0.68, bubble_fbm);
-        }
-        let shoal_cap = (lip_foam * 0.72 + trail_foam) * mix(1.0, 1.48, shoal - 1.0);
+        let break_energy = clamp(wave_steepness * 1.40 + crest_height * 0.55 + fold * 1.10 + lip_band * 0.36 - 0.48, 0.0, 1.0);
 
-        let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + shoal_cap + wake_lacy * 0.54 + langmuir) * u.optics.w, 0.0, 0.90);
+        // Pale seafoam-mint submerged bubble cloud glowing just beneath breaking crests (#8ad3c6).
+        let under_foam = smoothstep(0.08, 0.55, break_energy)
+            * (1.0 - smoothstep(0.52, 0.92, break_energy))
+            * smoothstep(0.24, 0.72, bubble_fbm * 0.65 + bubble_fine * 0.35)
+            * depth_atten * patch_gate * 0.48;
+        let seafoam_mint = vec3<f32>(0.254, 0.651, 0.565) * max(daylight, 0.18) * mix(0.85, 1.1, brightness * 0.5);
+        final_col = mix(final_col, seafoam_mint, clamp(under_foam * u.optics.w, 0.0, 0.62));
+
+        // Thick billowing opaque-white breaking foam crest.
+        lip_foam = smoothstep(0.16, 0.62, break_energy)
+            * smoothstep(0.24, 0.62, puff_tex)
+            * depth_atten
+            * mix(0.45, 1.0, lip_band);
+        // Intricate trailing marbled foam web across dark emerald water behind crests.
+        let trail_phase = sin(swell_ph - 1.35 + (patch_noise - 0.5) * 2.6);
+        let trail_band = smoothstep(-0.35, 0.72, trail_phase) * (1.0 - smoothstep(0.76, 1.0, trail_phase)) * patch_gate;
+        let trail_veins = smoothstep(0.32, 0.72, lace_web);
+        let trail_foam = trail_band * trail_veins * smoothstep(0.25, 1.8, water_depth) * foam_fade * 0.74;
+
+        // Zone 4: lacy interactive wake foam.
+        let wake_lacy = smoothstep(0.05, 0.58, wake_foam) * smoothstep(0.26, 0.66, lace_web * 0.62 + bubble_fbm * 0.38);
+        // Zone 5: subtle wind-aligned marbled streaks in open emerald water.
+        var langmuir = 0.0;
+        if (water_depth > 1.0 && foam_fade > 0.01) {
+            let streak_uv = vec2<f32>(dot(hit_pos.xz, wind_dir) * 0.042 - time * 0.055, dot(hit_pos.xz, wind_perp) * 0.32);
+            let streak_base = fbm2(streak_uv + vec2<f32>(bubble_fbm * 0.45, 0.0));
+            langmuir = smoothstep(0.56, 0.84, streak_base) * smoothstep(1.0, 4.5, water_depth) * foam_fade * 0.34 * smoothstep(0.26, 0.68, lace_web);
+        }
+        let shoal_cap = (lip_foam * 0.96 + trail_foam) * mix(1.0, 1.42, shoal - 1.0);
+
+        let total_foam = clamp((meniscus * 0.58 + shore_surf * 0.68 + shoal_cap + wake_lacy * 0.64 + langmuir) * u.optics.w, 0.0, 0.96);
         if (total_foam > 0.01) {
-            let foam_core = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
-            let foam_aqua = mix(foam_core, mix(shallow_glow, vec3<f32>(0.55, 0.78, 0.76) * max(daylight, 0.18), 0.55), 0.45);
-            // 3D wave-slope foam shading: slightly warmer/brighter on sunlit crests, cooler/dimmer in troughs.
-            // 3D foam bump micro-normal & pillow shading make thick froth read raised above the surface.
-            let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
-            let foam_gx = fbm2(hit_pos.xz * 1.45 + vec2<f32>(0.18 + time * 0.16, -time * 0.11)) - bubble_fbm;
-            let foam_gz = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, 0.18 - time * 0.11)) - bubble_fbm;
-            let fn_raw = normal + vec3<f32>(-foam_gx, 0.0, -foam_gz) * (1.85 * total_foam);
+            // Crisp opaque-white sunlit froth core vs cool blue-slate shadow troughs & seafoam-mint submerged rim.
+            let foam_white = clamp(vec3<f32>(0.88, 0.91, 0.95) * (0.55 + 0.45 * max(daylight, 0.22)) + sun_col * 0.16, vec3<f32>(0.24), vec3<f32>(0.98));
+            let foam_shadow_blue = vec3<f32>(0.42, 0.56, 0.68) * max(daylight, 0.20);
+            let foam_aqua = mix(seafoam_mint * 1.15, foam_white, 0.36);
+
+            // 3D billowing pillow micro-normal gives thick crests puffy sculptural volume.
+            let foam_gx = fbm2(hit_pos.xz * 1.35 + f_drift + vec2<f32>(0.16, 0.0)) - bubble_fbm;
+            let foam_gz = fbm2(hit_pos.xz * 1.35 + f_drift + vec2<f32>(0.0, 0.16)) - bubble_fbm;
+            let fgx_fine = fbm2(hit_pos.xz * 3.40 - f_drift * 1.2 + vec2<f32>(11.79, 4.3)) - bubble_fine;
+            let fgz_fine = fbm2(hit_pos.xz * 3.40 - f_drift * 1.2 + vec2<f32>(11.7, 4.39)) - bubble_fine;
+            let fn_raw = normal + vec3<f32>(-(foam_gx * 2.2 + fgx_fine * 1.4), 0.0, -(foam_gz * 2.2 + fgz_fine * 1.4)) * total_foam;
             let foam_n = fn_raw * inverseSqrt(max(dot(fn_raw, fn_raw), 1e-8));
-            let foam_ndotl = 0.62 + 0.52 * max(dot(foam_n, sun_dir), 0.0);
-            let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5) * foam_ndotl;
-            let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;
+
+            let foam_ndotl = max(dot(foam_n, sun_dir), 0.0);
+            let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
+            let puff_height = smoothstep(0.28, 0.80, puff_tex);
+            // Cool blue-slate ambient shadows inside foam crevices; bright crisp white sunlit pillow tops.
+            let lit_w = clamp(foam_ndotl * 0.72 + (foam_slope * 0.5 + 0.5) * 0.22 + puff_height * 0.24, 0.0, 1.0);
+            let foam_core = mix(foam_shadow_blue, foam_white, smoothstep(0.18, 0.78, lit_w));
+            let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.16, 0.54, total_foam));
             final_col = mix(final_col, foam_albedo, total_foam);
         }
     }

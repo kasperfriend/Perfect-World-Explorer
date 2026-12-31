@@ -4764,6 +4764,7 @@ pub struct RaywatcherGpu {
     sky_env_tex: crate::mem_stats::TrackedGpuTexture,
     sky_env_view: wgpu::TextureView,
     sky_env_face_cursor: u32,
+    sky_env_frame: u32,
     sky_env_initialized: bool,
     sky_env_dirty: bool,
     sky_env_scratch: Option<(
@@ -5280,6 +5281,7 @@ impl RaywatcherGpu {
             sky_env_tex,
             sky_env_view,
             sky_env_face_cursor: 0,
+            sky_env_frame: 0,
             sky_env_initialized: false,
             sky_env_dirty: true,
             sky_env_scratch: None,
@@ -7622,11 +7624,13 @@ impl RaywatcherGpu {
             (glam::Vec3::NEG_Z, glam::Vec3::Y, 0.0, 0.0),
         ];
 
+        let env_frame = self.sky_env_frame;
+        self.sky_env_frame = self.sky_env_frame.wrapping_add(1);
         let (face_buf, face_count): ([u32; 6], usize) = if !self.sky_env_initialized {
             self.sky_env_initialized = true;
             self.sky_env_dirty = true;
             ([0, 1, 2, 3, 4, 5], 6)
-        } else if self.frames % 24 == 0 {
+        } else if env_frame % 24 == 0 {
             // Opt #25: Skip downward -Y face (face 3, occluded by terrain) & amortize to 24 frames (>50% fewer offscreen sky passes).
             const LIVE_FACES: [u32; 5] = [0, 1, 2, 4, 5];
             let f = LIVE_FACES[(self.sky_env_face_cursor as usize) % 5];
