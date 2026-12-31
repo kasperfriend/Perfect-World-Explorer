@@ -1240,9 +1240,9 @@ fn ign_dither(pixel:vec2<f32>,frame:u32)->f32{
  return fract(52.9829189*fract(dot(xy,vec2<f32>(0.06711056,0.00583715))));
 }
 fn static_tap_visibility(d:vec4<f32>,sample_depth:f32)->f32{
- if(d.y>=p.config.y){return clamp(d.x,0.0,1.0);}
+ if(d.y>=p.config.y){return saturate(d.x);}
  // Smooth 1.5-unit depth ramp avoids hard binary clipping at grazing intersections.
- return clamp(d.x,0.0,1.0)*smoothstep(d.y-0.5,d.y+1.0,sample_depth);
+ return saturate(d.x)*smoothstep(d.y-0.5,d.y+1.0,sample_depth);
 }
 fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
  if(stored_depth>=1.0){return 1.0;}
@@ -1393,7 +1393,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let inv_medium_y=1.0/max(p.medium.y,1.0);
  let soft_start=max_dist*0.15;
  let soft_end=max_dist*0.90;
- let scatter_y_clamp=clamp(p.scattering.y,0.0,1.0);
+ let scatter_y_clamp=saturate(p.scattering.y);
  let sun_active=sun_horizon>0.0&&p.quality.z!=0u;
  let moon_active=moon_horizon>0.0&&p.quality.w!=0u;
  let sun_base_col=max(p.sun_colour.rgb,vec3<f32>(0.0))*(max(sun_horizon,0.0)*0.48);
@@ -1407,13 +1407,13 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
   let world=p.eye.xyz+ray*t;
-  let altitude=clamp((world.y-p.medium.z)*inv_medium_y,0.0,1.0);
+  let altitude=saturate((world.y-p.medium.z)*inv_medium_y);
   let altitude_density=smoothstep(0.0,0.24,altitude);
   let receiver_clearance=max(max_dist-t,0.0);
   let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);
   let density=p.medium.x*altitude_density*receiver_density;
   if(density<=0.0){continue;}
-  let attenuation=exp(-clamp(density*ds,0.0,40.0));
+  let attenuation=exp2(clamp(density*ds,0.0,40.0)*-1.442695);
   var source=vec3<f32>(0.0);
   if(sun_active||moon_active){
    let distance_softening=smoothstep(soft_start,soft_end,t)*scatter_y_clamp;
@@ -1426,7 +1426,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
     if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
     let vis=static_data.x*dynamic_data.x;
     let penumbra=max(static_data.z,dynamic_data.z);
-    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
+    let softening=saturate(max(distance_softening,penumbra));
     let primary_weight=mix(0.76,0.62,softening);
     let mid_weight=mix(0.22,0.34,softening);
     let broad_weight=mix(0.02,0.04,softening);
@@ -1445,7 +1445,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
     if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
     let vis=static_data.x*dynamic_data.x;
     let penumbra=max(static_data.z,dynamic_data.z);
-    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
+    let moon_softening=saturate(max(distance_softening,penumbra));
     let moon_primary_weight=mix(0.78,0.64,moon_softening);
     let moon_mid_weight=mix(0.20,0.32,moon_softening);
     let moon_broad_weight=mix(0.02,0.04,moon_softening);
@@ -1577,7 +1577,7 @@ struct VOut{@builtin(position) pos:vec4<f32>};
   let offset=vec2<f32>(tap)-pos;
   let exp_arg=-0.5*dot(offset,offset)-select(0.0,relative_depth*48.0,!is_sky);
   if(exp_arg<-11.5){continue;}
-  let w=exp(clamp(exp_arg,-40.0,0.0));
+  let w=exp2(clamp(exp_arg,-40.0,0.0)*1.442695);
   sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
  }}
  let rgb=select(vec3<f32>(0.0),max(sum,vec3<f32>(0.0))/max(weight,1e-5),weight>1e-5);

@@ -1914,8 +1914,8 @@ fn alpha_mask_coverage(low: u32, high: u32, bary: vec2<f32>) -> f32 {
     if (low | high) == 0u { return 1.0; }
     let lo25 = (low & 0x00ffffffu) | ((low >> 7u) & 0x01000000u);
     let hi24 = (high & 0x00ffffffu) | ((high >> 7u) & 0x01000000u);
-    let s = clamp(bary.x, 0.0, 1.0);
-    let t = clamp(bary.y / max(1.0 - s, 1e-4), 0.0, 1.0);
+    let s = saturate(bary.x);
+    let t = saturate(bary.y / max(1.0 - s, 1e-4));
     // The packed source mask contains a 7x7 binary grid. Reconstruct its
     // fractional coverage bilinearly so a ray near a leaf-mask boundary does
     // not flicker between fully open and fully attenuated as map texels move.
@@ -1964,7 +1964,7 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
             continue;
         }
         let mat_index = min(u32(round(tris[hit.index].b.w)), max(u32(shaft.map.z), 1u) - 1u);
-        let material_opacity = clamp(materials[mat_index].surface.w, 0.0, 1.0);
+        let material_opacity = saturate(materials[mat_index].surface.w);
         if has_alpha_mask || material_opacity < 0.99 {
             // A packed mask is already the raster alpha-cutout decision.
             // Material opacity on these triangles is an aggregate mask-fill
@@ -1986,7 +1986,7 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
         }
     }
     if layer_budget_exhausted { transmission = 0.0; }
-    return vec4<f32>(clamp(transmission, 0.0, 1.0), first_solid, 0.0, 1.0);
+    return vec4<f32>(saturate(transmission), first_solid, 0.0, 1.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2041,7 +2041,7 @@ fn map_texel_visibility(
     if sample_depth < shaft_data.y && shaft_data.y < fog.map_data.y {
         return 0.0;
     }
-    return clamp(shaft_data.x, 0.0, 1.0);
+    return saturate(shaft_data.x);
 }
 
 fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> f32 {
@@ -2061,7 +2061,7 @@ fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) ->
     let bottom_right = map_texel_visibility(map_tex, base + vec2<i32>(1, 1), dim, sample_depth);
     let top = mix(top_left, top_right, frac.x);
     let bottom = mix(bottom_left, bottom_right, frac.x);
-    return clamp(mix(top, bottom, frac.y), 0.0, 1.0);
+    return saturate(mix(top, bottom, frac.y));
 }
 
 fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_depth: f32) -> f32 {
@@ -2087,7 +2087,7 @@ fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_dep
     let v11 = select(0.0, 1.0, d11 >= 1.0 || sample_depth >= d11 * fog.map_data.y);
     let top = mix(v00, v10, frac.x);
     let bottom = mix(v01, v11, frac.x);
-    return clamp(mix(top, bottom, frac.y), 0.0, 1.0);
+    return saturate(mix(top, bottom, frac.y));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2244,12 +2244,12 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             source += moon_phase_col * visibility;
         }
-        let attenuation = exp(-clamp(density * segment, 0.0, 40.0));
+        let attenuation = exp2(clamp(density * segment, 0.0, 40.0) * -1.442695);
         scatter += transmittance * (1.0 - attenuation) * source;
         transmittance *= attenuation;
         if transmittance < 0.01 { break; }
     }
-    textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(max(scatter, vec3<f32>(0.0)), clamp(transmittance, 0.0, 1.0)));
+    textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(max(scatter, vec3<f32>(0.0)), saturate(transmittance)));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2266,7 +2266,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
         vec2<u32>(rw - 1u, rh - 1u)
     );
     let current_depth = textureLoad(src_depth, vec2<i32>(full_pixel), 0);
-    let current = vec4<f32>(max(textureLoad(raw_fog, fog_pixel, 0).rgb, vec3<f32>(0.0)), clamp(textureLoad(raw_fog, fog_pixel, 0).a, 0.0, 1.0));
+    let current = vec4<f32>(max(textureLoad(raw_fog, fog_pixel, 0).rgb, vec3<f32>(0.0)), saturate(textureLoad(raw_fog, fog_pixel, 0).a));
     var result = current;
 
     if temporal.flags.x != 0u {
@@ -2414,7 +2414,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     // pixel instead of filtering across neighboring foliage silhouettes.
     if all(full_dim == fog_dim) {
         let value = textureLoad(fog_layer, pixel, 0);
-        return vec4<f32>(value.rgb, clamp(1.0 - value.a, 0.0, 1.0));
+        return vec4<f32>(value.rgb, saturate(1.0 - value.a));
     }
     let fog_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / max(vec2<f32>(full_dim), vec2<f32>(1.0)) * vec2<f32>(fog_dim) - vec2<f32>(0.5);
     let base = vec2<i32>(round(fog_pos));
@@ -2449,7 +2449,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             if (center_depth > 0.0) {
                 let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
                 if (relative_depth > 0.008) { continue; }
-                depth_weight = exp(-clamp(relative_depth * 48.0, 0.0, 40.0));
+                depth_weight = exp2(-clamp(relative_depth * 69.24936, 0.0, 57.707802));
             }
             let spatial_x = select(
                 select(spatial_x0, spatial_x1, dx == 0),
@@ -2472,7 +2472,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     if weight_sum <= 1e-5 { return vec4<f32>(0.0); }
     scatter /= weight_sum;
     transmittance /= weight_sum;
-    let opacity = clamp(1.0 - transmittance, 0.0, 1.0);
+    let opacity = saturate(1.0 - transmittance);
     // Premultiplied output: ONE / ONE_MINUS_SRC_ALPHA blending composes
     // scene*T + in-scatter without converting the accumulated radiance.
     return vec4<f32>(scatter, opacity);

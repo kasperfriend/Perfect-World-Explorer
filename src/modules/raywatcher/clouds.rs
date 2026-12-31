@@ -1120,7 +1120,7 @@ fn tileable_worley(uvw: vec3<f32>, freq: f32) -> f32 {
         }
     }
     // Rounded hemisphere dome profile creates genuine bulbous cumulus cauliflower lobes.
-    return sqrt(clamp(1.0 - min_d * 1.42, 0.0, 1.0));
+    return sqrt(saturate(1.0 - min_d * 1.42));
 }
 
 fn tileable_cell_hash(id: vec3<f32>, off: vec3<f32>, freq: f32) -> f32 {
@@ -1165,7 +1165,7 @@ fn bake_shape(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w3 = tileable_worley(uvw, 16.0);
     let worley_fbm = w1 * 0.625 + w2 * 0.25 + w3 * 0.125;
     // Remap Perlin through inverted Worley for crisp cauliflower cumulus lobes.
-    let perlin_worley = clamp((pf - (1.0 - worley_fbm) * 0.35) / max(1.0 - (1.0 - worley_fbm) * 0.35, 0.25), 0.0, 1.0);
+    let perlin_worley = saturate((pf - (1.0 - worley_fbm) * 0.35) / max(1.0 - (1.0 - worley_fbm) * 0.35, 0.25));
     textureStore(out_3d, vec3<i32>(gid), clamp(vec4<f32>(perlin_worley, w1, w2, w3), vec4<f32>(0.0), vec4<f32>(1.0)));
 }
 
@@ -1191,18 +1191,12 @@ fn bake_weather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let warp_x = tileable_value(p + vec3<f32>(0.31, 0.12, 0.0), 4.0) - 0.5;
     let warp_y = tileable_value(p + vec3<f32>(0.73, 0.49, 0.0), 4.0) - 0.5;
     let wp = vec3<f32>(fract(uv + vec2<f32>(warp_x, warp_y) * 0.22 + vec2<f32>(1.0)), 0.17);
-    let coverage = clamp(
-        tileable_value(wp, 3.0) * 0.52
+    let coverage = saturate(tileable_value(wp, 3.0) * 0.52
         + tileable_value(wp, 6.0) * 0.30
-        + tileable_value(wp, 12.0) * 0.18,
-        0.0, 1.0
-    );
-    let cloud_type = clamp(
-        tileable_value(vec3<f32>(fract(uv + vec2<f32>(0.41, 0.27)), 0.61), 2.0) * 0.65
-        + tileable_value(vec3<f32>(uv, 0.61), 5.0) * 0.35,
-        0.0, 1.0
-    );
-    let anvil = clamp(tileable_worley(vec3<f32>(uv, 0.33), 4.0), 0.0, 1.0);
+        + tileable_value(wp, 12.0) * 0.18);
+    let cloud_type = saturate(tileable_value(vec3<f32>(fract(uv + vec2<f32>(0.41, 0.27)), 0.61), 2.0) * 0.65
+        + tileable_value(vec3<f32>(uv, 0.61), 5.0) * 0.35);
+    let anvil = saturate(tileable_worley(vec3<f32>(uv, 0.33), 4.0));
     textureStore(out_2d, vec2<i32>(gid.xy), vec4<f32>(coverage, cloud_type, anvil, 1.0));
 }
 "#;
@@ -1260,12 +1254,12 @@ fn shell_height(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let drop = min((dx * dx + dz * dz) * (1.0 / (2.0 * EARTH_RADIUS)), 8000.0);
     let bottom_y = u.layer.x;
     let top_y = u.layer.y;
-    return clamp((pos.y + drop - bottom_y) / max(top_y - bottom_y, 1.0), 0.0, 1.0);
+    return saturate((pos.y + drop - bottom_y) / max(top_y - bottom_y, 1.0));
 }
 
 // Nubis/RDR2 vertical cloud profiles: flat dense bases, billowy towering crowns.
 fn height_gradient(h: f32, ctype: f32) -> f32 {
-    let ct = clamp(ctype, 0.0, 1.0);
+    let ct = saturate(ctype);
     let stratus = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.28, 0.48, h));
     let cumulus = smoothstep(0.0, 0.10, h) * (1.0 - smoothstep(0.58, 0.90, h));
     let cb = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(0.80, 1.0, h));
@@ -1302,14 +1296,14 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let front_boost = mix(0.84, 1.24, smoothstep(0.25, 0.78, front));
 
     // Vary local dome altitude per weather cell so clouds never sit on one flat ceiling plane.
-    let h = clamp(h_raw * mix(0.84, 1.18, weather.b) * mix(1.06, 0.92, smoothstep(0.35, 0.85, front)), 0.0, 1.0);
+    let h = saturate(h_raw * mix(0.84, 1.18, weather.b) * mix(1.06, 0.92, smoothstep(0.35, 0.85, front)));
     if (h <= 0.001 || h >= 0.999) { return 0.0; }
 
-    let global_cov = clamp(u.layer.z, 0.0, 1.0);
+    let global_cov = saturate(u.layer.z);
     let w_cov = smoothstep(0.22, 0.78, weather.r * front_boost);
-    let local_cov = clamp(mix(w_cov, 1.0, max(global_cov - 0.52, 0.0) * 1.6) * (0.45 + global_cov * 1.15), 0.0, 1.0);
+    let local_cov = saturate(mix(w_cov, 1.0, max(global_cov - 0.52, 0.0) * 1.6) * (0.45 + global_cov * 1.15));
     let anvil = smoothstep(0.58, 0.90, weather.r) * smoothstep(0.55, 0.88, h);
-    let h_grad = clamp(height_gradient(h, mix(weather.g, 0.62, 0.30)) + anvil * 0.24, 0.0, 1.0);
+    let h_grad = saturate(height_gradient(h, mix(weather.g, 0.62, 0.30)) + anvil * 0.24);
     if (h_grad <= 0.004 || local_cov <= 0.03) { return 0.0; }
 
     // Wind-sheared 3D billow coordinates tilt towering cumulus and break flat horizontal slicing.
@@ -1319,21 +1313,21 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     // Strong multi-scale spherical Worley lobes form stacked cauliflower cumulus "blobs".
     let lobes = s.g * 0.50 + s.b * 0.32 + s.a * 0.18;
     let env = local_cov * h_grad;
-    var base = clamp(env - (1.0 - lobes) * 0.54, 0.0, 1.0);
+    var base = saturate(env - (1.0 - lobes) * 0.54);
     // Subtle macro dome reinforcement keeps cloud cores thick and solid (never hollow strings).
-    base = clamp(mix(base, base * (0.72 + 0.55 * s.r), 0.45), 0.0, 1.0);
+    base = saturate(mix(base, base * (0.72 + 0.55 * s.r), 0.45));
     base = max(base - 0.036, 0.0) * (1.0 / 0.964);
     if (base <= 0.004) { return 0.0; }
 
     // Carve crisp cauliflower knuckles on outer solid contours without creating empty outlines.
-    let safe_df = clamp(detail_fade, 0.0, 1.0);
+    let safe_df = saturate(detail_fade);
     if (safe_df > 0.01 && base > 0.035) {
         let detail_uv = (pos + shear * 1.15 + vec3<f32>(drift.x * 1.35, time * wind * 1.1, drift.y * 1.35)) * 0.0026;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
         let detail_fbm = d.r * 0.52 + d.g * 0.32 + d.b * 0.16;
         let edge_protect = smoothstep(0.05, 0.38, base);
         let erode = (1.0 - detail_fbm) * 0.36 * safe_df * edge_protect * (1.0 - base * 0.32);
-        base = clamp(base - erode, 0.0, 1.0);
+        base = saturate(base - erode);
     }
 
     // Crisp opaque cumulus edge against blue sky (matches reference congestus silhouette).
@@ -1348,7 +1342,7 @@ fn sample_alto_density(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let dx = pos.x - eye_xz.x;
     let dz = pos.z - eye_xz.y;
     let drop = min((dx * dx + dz * dz) * (1.0 / (2.0 * EARTH_RADIUS)), 8000.0);
-    let h = clamp((pos.y + drop - alto_bottom) * (1.0 / 360.0), 0.0, 1.0);
+    let h = saturate((pos.y + drop - alto_bottom) * (1.0 / 360.0));
     if (h <= 0.002 || h >= 0.998) { return 0.0; }
     let time = u.anim.x;
     let wind = u.anim.y;
@@ -1357,13 +1351,13 @@ fn sample_alto_density(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let w_uv = (pos.xz + drift) * 0.00011 + vec2<f32>(0.29, 0.71);
     let w = textureSampleLevel(weather_tex, linear_samp, w_uv, 0.0);
     let h_env = smoothstep(0.0, 0.28, h) * (1.0 - smoothstep(0.55, 1.0, h));
-    let cov = smoothstep(0.30, 0.78, w.r * 0.65 + w.g * 0.35) * (0.45 + 0.55 * clamp(u.layer.z, 0.0, 1.0));
+    let cov = smoothstep(0.30, 0.78, w.r * 0.65 + w.g * 0.35) * (0.45 + 0.55 * saturate(u.layer.z));
     let max_d = cov * h_env;
     if (max_d <= 0.05) { return 0.0; }
     let s_uv = (pos + vec3<f32>(drift.x + h * 95.0, 0.0, drift.y + h * 40.0)) * vec3<f32>(0.00048, 0.0014, 0.00032);
     let s = textureSampleLevel(shape_tex, linear_samp, s_uv, 0.0);
     let puffs = s.r * 0.45 + s.g * 0.35 + s.b * 0.20;
-    let d = clamp(max_d - (1.0 - puffs) * 0.52, 0.0, 1.0);
+    let d = saturate(max_d - (1.0 - puffs) * 0.52);
     return max(d - 0.05, 0.0) * 0.011;
 }
 
@@ -1452,12 +1446,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let sd_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
     let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sd_l2, 1e-8)), sd_l2 > 1e-8);
-    let daylight = clamp(u.sun_dir.w, 0.0, 1.0);
+    let daylight = saturate(u.sun_dir.w);
     let cos_t = dot(ray_dir, sun_dir);
     let phase = dual_lobe_hg(cos_t, u.anim.z);
 
     // Rich sunlit white-cream tops vs crisp atmospheric blue-slate undersides (never muddy grey).
-    let sun_elev = clamp(sun_dir.y, 0.0, 1.0);
+    let sun_elev = saturate(sun_dir.y);
     let night_w = 1.0 - smoothstep(0.0, 0.14, max(sun_dir.y + 0.04, 0.0));
     let day_sun = vec3<f32>(1.0, 0.985, 0.95);
     let sunset_sun = vec3<f32>(1.0, 0.50, 0.24);
@@ -1547,8 +1541,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
-        let beer0 = exp(-clamp(od_sun * 0.92, 0.0, 40.0));
-        let powder = select(1.0, 1.0 - exp(-clamp(2.2 * od_sun, 0.0, 40.0)), od_sun <= 3.5);
+        let beer0 = exp2(clamp(od_sun, 0.0, 43.47826) * -1.3272794);
+        let powder = select(1.0, 1.0 - exp2(clamp(od_sun, 0.0, 18.181818) * -3.173929), od_sun <= 3.5);
         let rim = mix(0.68, 1.42, powder) * mix(0.86, 1.26, h) + golden_rim;
         let oct_rim_hi = mix(0.82, 1.12, h);
         let b1 = sqrt(max(beer0, 0.0));
@@ -1572,7 +1566,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sample_lit = (sun_rad * scatter + amb * mix(0.62, 1.15, h)) * height_tint * shadow_tint;
 
         let march_len = base_step * grow;
-        let step_trans = exp(-clamp(density * march_len, 0.0, 40.0));
+        let step_trans = exp2(clamp(density * march_len, 0.0, 40.0) * -1.442695);
         light_accum += transmittance * (sample_lit - sample_lit * step_trans);
         weighted_dist += transmittance * sample_t;
         weight_sum += transmittance;
@@ -1582,7 +1576,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Physical Beer-Lambert alpha with subtle pixel-stable dither (anti-banding) and faint-dust trim.
     let alpha_dither = (jitter - 0.5) * 0.014;
-    let raw_alpha = clamp(1.0 - transmittance, 0.0, 1.0);
+    let raw_alpha = saturate(1.0 - transmittance);
     var alpha = raw_alpha * smoothstep(0.015, 0.095, max(raw_alpha + alpha_dither, 0.0));
     let avg_dist = select(enter, weighted_dist / max(weight_sum, 1e-4), weight_sum > 1e-4);
     var avg_dist_xz = 0.0;
@@ -1645,7 +1639,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var a_trans = 1.0;
             var a_lit = vec3<f32>(0.0);
             // Upper deck stays warmly sunlit slightly longer at sunset/sunrise.
-            let alto_sun_elev = clamp(sun_elev + 0.075, 0.0, 1.0);
+            let alto_sun_elev = saturate(sun_elev + 0.075);
             let alto_sun_col = mix(sunset_sun * 1.15, day_sun, smoothstep(0.05, 0.30, alto_sun_elev));
             let c_pos = max(cos_t, 0.0);
             let c2 = c_pos * c_pos;
@@ -1662,9 +1656,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let ap = eye + ray_dir * at;
                 let ad = sample_alto_density(ap, eye.xz);
                 if (ad > 0.0001) {
-                    let ah = clamp((ap.y - alto_b) * (1.0 / 360.0), 0.0, 1.0);
+                    let ah = saturate((ap.y - alto_b) * (1.0 / 360.0));
                     let a_shade = mix(a_top_base, a_sun_peak, smoothstep(0.15, 0.85, ah)) + a_silver_add;
-                    let a_st = exp(-clamp(ad * a_step * 0.72, 0.0, 40.0));
+                    let a_st = exp2(clamp(ad * a_step, 0.0, 55.555557) * -1.0387404);
                     a_lit += a_trans * max(a_shade * a_daylight, vec3<f32>(0.0)) * (1.0 - a_st);
                     a_trans *= a_st;
                 }
@@ -1677,11 +1671,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let a_alpha = clamp((1.0 - a_trans) * 0.68 * alto_elev_fade, 0.0, 0.65);
             let behind = 1.0 - alpha;
             rgb += a_lit * 0.68 * alto_elev_fade * behind;
-            alpha = clamp(alpha + a_alpha * behind, 0.0, 1.0);
+            alpha = saturate(alpha + a_alpha * behind);
         }
     }
 
-    textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(max(rgb, vec3<f32>(0.0)), clamp(alpha, 0.0, 1.0)));
+    textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(max(rgb, vec3<f32>(0.0)), saturate(alpha)));
 }
 "#;
 
@@ -1746,7 +1740,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let depth_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_max);
     let curr_z = textureLoad(scene_depth, depth_px, 0);
     if (curr_z > 0.00001) {
-        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(clamp(curr.rgb, vec3<f32>(0.0), vec3<f32>(64.0)), clamp(curr.a, 0.0, 1.0)));
+        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(clamp(curr.rgb, vec3<f32>(0.0), vec3<f32>(64.0)), saturate(curr.a)));
         return;
     }
 
@@ -1781,9 +1775,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let md_s = prev_uv - uv;
         let md_s2 = dot(md_s, md_s);
         let motion_s = md_s2 * inverseSqrt(max(md_s2, 1e-12));
-        let blend_s = mix(0.82, 0.35, clamp(motion_s * 24.0, 0.0, 1.0));
+        let blend_s = mix(0.82, 0.35, saturate(motion_s * 24.0));
         let out_skip = mix(neigh, clamped_hist, blend_s);
-        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(max(out_skip.rgb, vec3<f32>(0.0)), clamp(out_skip.a, 0.0, 1.0)));
+        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(max(out_skip.rgb, vec3<f32>(0.0)), saturate(out_skip.a)));
         return;
     }
 
@@ -1812,7 +1806,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let md = prev_uv - uv;
     let md2 = dot(md, md);
     let motion = md2 * inverseSqrt(max(md2, 1e-12));
-    let gamma = mix(1.65, 1.05, clamp(motion * 28.0, 0.0, 1.0));
+    let gamma = mix(1.65, 1.05, saturate(motion * 28.0));
     let h_rb_p = 0.25 * (hist.r + hist.b);
     let h_g_h = 0.5 * hist.g;
     let h_ycocg = vec4<f32>(h_rb_p + h_g_h, 0.5 * (hist.r - hist.b), h_g_h - h_rb_p, hist.a);
@@ -1822,11 +1816,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         max(c_ycocg.x + c_ycocg.y - c_ycocg.z, 0.0),
         max(c_ycocg.x + c_ycocg.z, 0.0),
         max(c_ycocg.x - c_ycocg.y - c_ycocg.z, 0.0),
-        clamp(c_ycocg.w, 0.0, 1.0),
+        saturate(c_ycocg.w),
     );
     let alpha_jump = abs(hist.a - curr.a);
     let disocc_reject = smoothstep(0.28, 0.65, alpha_jump) * 0.45;
-    let hist_weight = clamp(mix(0.86, 0.22, clamp(motion * 26.0, 0.0, 1.0)) - disocc_reject, 0.12, 0.88);
+    let hist_weight = clamp(mix(0.86, 0.22, saturate(motion * 26.0)) - disocc_reject, 0.12, 0.88);
     textureStore(out_history, vec2<i32>(gid.xy), mix(curr, clamped_hist, hist_weight));
 }
 "#;
@@ -1890,10 +1884,10 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0);
             let s3 = textureSampleLevel(cloud_tex, linear_samp, min(input.uv + vec2<f32>(0.0, texel.y), uv_max), 0.0);
             let s4 = textureSampleLevel(cloud_tex, linear_samp, max(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0)), 0.0);
-            let w1 = exp(-min(abs(s1.a - s0.a) * 14.0, 40.0));
-            let w2 = exp(-min(abs(s2.a - s0.a) * 14.0, 40.0));
-            let w3 = exp(-min(abs(s3.a - s0.a) * 14.0, 40.0));
-            let w4 = exp(-min(abs(s4.a - s0.a) * 14.0, 40.0));
+            let w1 = exp2(-min(abs(s1.a - s0.a) * 20.197731, 57.707802));
+            let w2 = exp2(-min(abs(s2.a - s0.a) * 20.197731, 57.707802));
+            let w3 = exp2(-min(abs(s3.a - s0.a) * 20.197731, 57.707802));
+            let w4 = exp2(-min(abs(s4.a - s0.a) * 20.197731, 57.707802));
             let inv_w_sum = 1.0 / max(1.0 + w1 + w2 + w3 + w4, 1e-4);
             let bi_col = max((s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) * inv_w_sum, vec4<f32>(0.0));
             var peak_soft = 1.0;
@@ -1905,7 +1899,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
                 peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
             }
-            out_col = vec4<f32>(max(bi_col.rgb * peak_soft, vec3<f32>(0.0)), clamp(bi_col.a * peak_soft, 0.0, 1.0));
+            out_col = vec4<f32>(max(bi_col.rgb * peak_soft, vec3<f32>(0.0)), saturate(bi_col.a * peak_soft));
         }
     } else if (u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {
         // Unified drifting cloud shadows projected onto terrain, trees, rocks & buildings (matches water shadows).
@@ -1926,7 +1920,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 let wind_t = u.anim.x * u.anim.y;
                 let drift = vec2<f32>(wind_t * 8.0, wind_t * 3.5);
                 let w_cov = textureSampleLevel(weather_tex, linear_samp, fract((cloud_xz + drift) * 0.00014 + vec2<f32>(1.0)), 0.0).r;
-                let global_cov = clamp(u.layer.z, 0.0, 1.0);
+                let global_cov = saturate(u.layer.z);
                 let occ = smoothstep(0.32, 0.80, w_cov * (0.55 + 0.90 * global_cov));
                 let shadow_a = occ * dist_fade * smoothstep(0.06, 0.22, sdir.y) * 0.26;
                 let shadow_tint = clamp(u.ambient_color.rgb * 0.24 + vec3<f32>(0.01, 0.02, 0.05), vec3<f32>(0.0), vec3<f32>(0.18));
@@ -1945,7 +1939,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         if (dist2 > 0.000025 && dist2 < 0.8464) {
             let dist = sqrt(max(dist2, 0.0));
             let dither = fract(52.9829189 * fract(0.06711056 * input.pos.x + 0.00583715 * input.pos.y));
-            let step_uv = to_sun * (0.78 / 12.0);
+            let step_uv = to_sun * 0.065;
             var shaft_sum = 0.0;
             var decay = 1.0;
             var cur_uv = input.uv + step_uv * dither;

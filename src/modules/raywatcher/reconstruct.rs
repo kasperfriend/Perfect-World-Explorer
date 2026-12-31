@@ -287,7 +287,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
     let mv_scale = vec2<f32>(1.0, 1.0);
     var mv_px = vec2<f32>(0.0);
     let obj_mv = textureLoad(src_object_mv, dcoord, 0);
-    let obj_coverage = clamp(textureLoad(src_object_coverage, dcoord, 0).x, 0.0, 1.0);
+    let obj_coverage = saturate(textureLoad(src_object_coverage, dcoord, 0).x);
     if (obj_coverage > 0.5) {
         mv_px = obj_mv.xy * mv_scale;
     } else if (prep_u.flags.z > 0.5) {
@@ -449,7 +449,7 @@ fn depth_aware_grid_guides(
             let n8 = n4 * n4;
             let w_normal = n8 * n8;
             let spatial_delta = vec2<f32>(tap) - grid_f;
-            let weight = exp(clamp(-0.5 * dot(spatial_delta, spatial_delta) - surface_delta * inv_surface_scale, -40.0, 0.0)) * w_normal;
+            let weight = exp2(clamp((-0.5 * dot(spatial_delta, spatial_delta) - surface_delta * inv_surface_scale) * 1.442695, -57.707802, 0.0)) * w_normal;
             if (weight <= 1e-6) {
                 continue;
             }
@@ -561,7 +561,7 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     let full_albedo = clamp(raster_rgb * effective_scene_gain, vec3<f32>(0.002), vec3<f32>(0.92));
     let is_water = n.w <= 0.12;
     let modulated_gi = select(full_albedo * c.rgb, c.rgb, is_water);
-    let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
+    let base_rgb = select(c.rgb, max(raster_rgb * saturate(c.a) + modulated_gi, vec3<f32>(0.0)), layered);
     out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
     let rough = clamp(n.w, 0.02, 1.0);
     // DLSS RR consumes view-space linear depth.

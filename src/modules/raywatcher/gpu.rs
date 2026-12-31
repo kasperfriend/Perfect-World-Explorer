@@ -1093,7 +1093,7 @@ fn orthonormal_basis(n: vec3<f32>) -> mat3x3<f32> {
 }
 
 fn cosine_hemisphere(state: ptr<function, u32>, n: vec3<f32>) -> vec3<f32> {
-    let u1 = clamp(next_f32(state), 0.0, 1.0);
+    let u1 = saturate(next_f32(state));
     let r = sqrt(max(u1, 0.0));
     let phi = next_f32(state) * 2.0 * PI;
     let x = r * cos(phi);
@@ -1259,8 +1259,8 @@ fn accept_opacity(tri_index: u32, bary: vec2<f32>, seed: u32) -> bool {
     if ((raw_lo | raw_hi) != 0u) {
         let lo25 = (raw_lo & 0x00ffffffu) | ((raw_lo >> 7u) & 0x01000000u);
         let hi24 = (raw_hi & 0x00ffffffu) | ((raw_hi >> 7u) & 0x01000000u);
-        let s = clamp(bary.x, 0.0, 1.0);
-        let t = clamp(bary.y / max(1.0 - s, 1e-4), 0.0, 1.0);
+        let s = saturate(bary.x);
+        let t = saturate(bary.y / max(1.0 - s, 1e-4));
         let ix = min(u32(s * 7.0), 6u);
         let iy = min(u32(t * 7.0), 6u);
         let bit = iy * 7u + ix;
@@ -1502,8 +1502,8 @@ fn sample_terrain_albedo(world_pos: vec3<f32>, fallback: vec3<f32>) -> vec3<f32>
         return fallback;
     }
     let dim = max(textureDimensions(src_terrain_map), vec2<u32>(1u));
-    let fx = clamp(u, 0.0, 1.0) * f32(dim.x - 1u);
-    let fy = clamp(v, 0.0, 1.0) * f32(dim.y - 1u);
+    let fx = saturate(u) * f32(dim.x - 1u);
+    let fy = saturate(v) * f32(dim.y - 1u);
     let x0 = clamp(i32(floor(fx)), 0, i32(dim.x) - 1);
     let y0 = clamp(i32(floor(fy)), 0, i32(dim.y) - 1);
     let x1 = clamp(x0 + 1, 0, i32(dim.x) - 1);
@@ -1579,7 +1579,7 @@ fn detail_offscreen_albedo(hit_pos: vec3<f32>, hit_normal: vec3<f32>, base_albed
         let fc = vec3<i32>(floor(hit_pos * 1.4));
         var h = bitcast<u32>(fc.x) * 374761393u ^ bitcast<u32>(fc.y) * 668265263u ^ bitcast<u32>(fc.z) * 2147483647u;
         h = h ^ (h >> 15u);
-        let v = 0.85 + 0.30 * (f32(h & 0xffu) / 255.0);
+        let v = 0.85 + f32(h & 0xffu) * 0.0011764706;
         return clamp(base_albedo * v, vec3<f32>(0.02), vec3<f32>(0.95));
     }
     if (an.y < 0.55) {
@@ -1592,7 +1592,7 @@ fn detail_offscreen_albedo(hit_pos: vec3<f32>, hit_normal: vec3<f32>, base_albed
         let mortar = select(1.0, 0.82, local_uv.x < 0.06 || local_uv.y < 0.08);
         var bh = bitcast<u32>(i32(col)) * 73856093u ^ bitcast<u32>(i32(row)) * 19349663u;
         bh = bh ^ (bh >> 13u);
-        let tone = 0.88 + 0.24 * (f32(bh & 0xffu) / 255.0);
+        let tone = 0.88 + f32(bh & 0xffu) * 0.00094117647;
         return clamp(base_albedo * (mortar * tone), vec3<f32>(0.02), vec3<f32>(0.95));
     }
     if (an.y < 0.94) {
@@ -1602,7 +1602,7 @@ fn detail_offscreen_albedo(hit_pos: vec3<f32>, hit_normal: vec3<f32>, base_albed
     let sc = vec2<i32>(floor(hit_pos.xz * 0.5));
     var sh = bitcast<u32>(sc.x) * 73856093u ^ bitcast<u32>(sc.y) * 83492791u;
     sh = sh ^ (sh >> 14u);
-    let slab = 0.91 + 0.18 * (f32(sh & 0xffu) / 255.0);
+    let slab = 0.91 + f32(sh & 0xffu) * 0.00070588235;
     return clamp(base_albedo * slab, vec3<f32>(0.02), vec3<f32>(0.95));
 }
 
@@ -1659,9 +1659,9 @@ fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32,
                     if (ci.w < 0.05) {
                         continue;
                     }
-                    let u = clamp(d2 / max(r2_out, 0.1), 0.0, 1.0);
+                    let u = saturate(d2 / max(r2_out, 0.1));
                     let win = 1.0 - u;
-                    let orb = (win * win * win) * exp(-clamp(u, 0.0, 12.0) * 3.5) / (1.0 + max(t_proj, 0.0) * 0.014);
+                    let orb = (win * win * win) * exp2(clamp(u, 0.0, 12.0) * -5.0494326) / (1.0 + max(t_proj, 0.0) * 0.014);
                     glow_sum = glow_sum + ci.rgb * (ci.w * orb * 0.28);
                 }
             }
@@ -1684,11 +1684,11 @@ fn trace_contact_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>, cam_dist: f32,
     if (cam_dist > 42.0) {
         return 1.0;
     }
-    let max_reach = mix(1.35, 0.55, clamp(cam_dist / 42.0, 0.0, 1.0));
+    let max_reach = mix(1.35, 0.55, saturate(cam_dist / 42.0));
     var occ = 0.0;
     let gdim = vec2<i32>(i32(params.extents.x), i32(params.extents.y));
     for (var ci = 0u; ci < 4u; ci = ci + 1u) {
-        let t_c = ((f32(ci) + 0.35 + 0.55 * jitter) / 4.0) * max_reach;
+        let t_c = (f32(ci) + 0.35 + 0.55 * jitter) * (0.25 * max_reach);
         let p_c = world_pos + sun_dir * t_c;
         let clip = params.vp * vec4<f32>(p_c, 1.0);
         if (clip.w <= 1e-4) {
@@ -1751,14 +1751,14 @@ fn adaptive_ray_samples(pixel: vec2<i32>, dist: f32, normal: vec3<f32>, roughnes
     }
     var complexity = max(normal_edge * 2.0, max(depth_edge * 5.0, colour_edge * 2.0));
     complexity = max(complexity, (1.0 - smoothstep(0.0, 320.0, dist)) * 0.20);
-    complexity = max(complexity, clamp((0.36 - roughness) / 0.36, 0.0, 1.0) * 0.20);
+    complexity = max(complexity, saturate((0.36 - roughness) / 0.36) * 0.20);
     let gi_enabled = (u32(round(params.effects.y)) & 16u) != 0u
         && params.frame.z >= 1.0
         && params.tuning.w > 0.0;
     if (gi_enabled) {
         complexity = max(complexity, (1.0 - smoothstep(40.0, 220.0, dist)) * 0.50);
     }
-    let extra = u32(ceil(clamp(complexity, 0.0, 1.0) * f32(maximum - base)));
+    let extra = u32(ceil(saturate(complexity) * f32(maximum - base)));
     return clamp(base + extra, base, maximum);
 }
 
@@ -1953,11 +1953,11 @@ fn dlss_material_guide(
             base_albedo = sample_terrain_albedo(point, base_albedo);
         }
         base_albedo = clamp(base_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
-        let metallic = clamp(material.surface.y, 0.0, 1.0);
+        let metallic = saturate(material.surface.y);
         let diffuse = base_albedo * (1.0 - metallic);
         let f0 = mix(vec3<f32>(0.04), base_albedo, metallic);
         let specular_f0 = dot(f0, vec3<f32>(0.2126, 0.7152, 0.0722));
-        return vec4<f32>(diffuse, clamp(specular_f0, 0.0, 1.0));
+        return vec4<f32>(diffuse, saturate(specular_f0));
     }
     return vec4<f32>(0.5, 0.5, 0.5, 0.04);
 }
@@ -2031,7 +2031,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let steepness = select(1.0 - clamp(normal.y, 0.0, 1.0), 0.0, is_water);
+    let steepness = select(1.0 - saturate(normal.y), 0.0, is_water);
     let slope_bias = steepness * (0.75 + dist * 0.0065);
     let bias = max(params.effects.z, max(0.18, dist * 0.0035)) + slope_bias;
     let ray_origin = point + normal * bias + vec3<f32>(0.0, 1.0, 0.0) * (steepness * 0.55) - view_dir * (bias * 0.35);
@@ -2047,7 +2047,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (fog_end > fog_start && fog_start >= 0.0) {
         let vp_w_row = vec4<f32>(params.vp[0].w, params.vp[1].w, params.vp[2].w, params.vp[3].w);
         let fog_view_z = max(dot(vp_w_row, vec4<f32>(point, 1.0)), 0.0);
-        fog_t = clamp((fog_view_z - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+        fog_t = saturate((fog_view_z - fog_start) / (fog_end - fog_start));
     }
 
     let debug_mode_early = u32(round(params.counts.w));
@@ -2081,7 +2081,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let ao_radius = clamp(params.fog.z, 2.0, 6.0);
     let ao_samples = select(select(1u, 2u, dist < 140.0), 3u, dist < 48.0);
-    let ao_fade = 1.0 - clamp((dist - 200.0) / 40.0, 0.0, 1.0);
+    let ao_fade = 1.0 - saturate((dist - 200.0) / 40.0);
     let ign_v = ign(id.xy, u32(params.frame.x));
     let rot_angle = ign_v * (2.0 * PI);
     let onb = orthonormal_basis(normal);
@@ -2092,7 +2092,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let spread_tan = select(0.0, tan(params.lens.z), params.lens.z > 1e-4);
     let sun_luma = luminance(params.sun_colour.xyz);
     let sun_strength = smoothstep(0.28, 0.48, sun_luma);
-    let gi_fade = 1.0 - clamp((dist - 220.0) / 180.0, 0.0, 1.0);
+    let gi_fade = 1.0 - saturate((dist - 220.0) / 180.0);
 
     for (var s = 0u; s < samples; s = s + 1u) {
         // Feature #7 (Contact-Hardening Soft Shadows / PCSS) + Feature #4 (Foliage Transmission)
@@ -2116,7 +2116,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             if (hit0) {
                 let m0 = material_of(h0.index);
                 if (m0.surface.w < 0.96) {
-                    let tr = clamp((1.0 - m0.surface.w) * 0.42 + 0.10, 0.0, 1.0);
+                    let tr = saturate((1.0 - m0.surface.w) * 0.42 + 0.10);
                     trans_tint = trans_tint + clamp(m0.albedo.rgb, vec3<f32>(0.10), vec3<f32>(0.95)) * tr;
                 }
             }
@@ -2159,21 +2159,21 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             var bent = vec3<f32>(0.0);
             let inv_ao_r = 1.0 / max(ao_radius, 0.5);
             for (var i = 0u; i < ao_samples; i = i + 1u) {
-                let u1 = clamp((f32(i) + next_f32(&state)) / max(f32(ao_samples), 1.0), 0.0, 1.0);
+                let u1 = saturate((f32(i) + next_f32(&state)) / max(f32(ao_samples), 1.0));
                 let phi = f32(i) * 2.39996323 + rot_angle + f32(s) * 0.7548776;
                 let r = sqrt(max(u1, 0.0));
                 let d = onb * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
                 let ao_hit = closest_hit(ray_origin, d, ao_t_min, ao_radius);
                 if (ao_hit.index != 0xffffffffu) {
-                    let t_norm = clamp(ao_hit.t * inv_ao_r, 0.0, 1.0);
+                    let t_norm = saturate(ao_hit.t * inv_ao_r);
                     let w_close = 1.0 - t_norm;
                     let contact_boost = select(1.0, 1.18, ao_hit.t < 1.8);
-                    occ_sum = occ_sum + clamp(w_close * sqrt(max(w_close, 0.0)) * contact_boost, 0.0, 1.0);
+                    occ_sum = occ_sum + saturate(w_close * sqrt(max(w_close, 0.0)) * contact_boost);
                 } else {
                     bent = bent + d;
                 }
             }
-            open = mix(1.0, 1.0 - clamp(occ_sum / f32(ao_samples), 0.0, 1.0), ao_fade);
+            open = mix(1.0, 1.0 - saturate(occ_sum / f32(ao_samples)), ao_fade);
             let bent2 = dot(bent, bent);
             accum_bent_n = accum_bent_n + select(normal, bent * inverseSqrt(max(bent2, 1e-4)), bent2 > 1e-4);
         } else {
@@ -2191,7 +2191,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let reflect_dir = reflect(view_dir, h);
             // Air/water dielectric normal-incidence reflectance (IOR 1.333).
             let f0 = select(0.04, 0.0204, is_water);
-            let m = 1.0 - clamp(dot(-view_dir, h), 0.0, 1.0);
+            let m = 1.0 - saturate(dot(-view_dir, h));
             let m2 = m * m;
             let native_min_reflect = clamp(
                 0.23 * max(params.eye.y - point.y, 0.0) * (1.0 / max(params.fog.w, 1e-6)),
@@ -2213,7 +2213,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             if (rhit.index != 0xffffffffu) {
                 let hit_pos = ray_origin + reflect_dir * rhit.t;
                 let screen_col = sample_screen_radiance(hit_pos, rhit.t);
-                let screen_w = clamp(screen_col.a, 0.0, 1.0);
+                let screen_w = saturate(screen_col.a);
                 var lit = screen_col.rgb;
                 if (screen_w < 0.99) {
                     let rmaterial = material_of(rhit.index);
@@ -2270,7 +2270,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             gi_total_rays = gi_total_rays + 1.0;
 
             for (var bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                let u1 = clamp(next_f32(&state), 0.0, 1.0);
+                let u1 = saturate(next_f32(&state));
                 let phi = rot_angle + 1.0471975 + f32(s) * 2.39996323
                     + f32(bounce) * 1.9132 + next_f32(&state) * 0.65;
                 let r = sqrt(max(u1, 0.0));
@@ -2338,7 +2338,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     var incoming = off_in;
                     if (bounce == 0u && bhit.t < 28.0 && b_ndl > 0.04) {
                         let b_screen = sample_screen_radiance(bhit_world, bhit.t);
-                        let b_w = clamp(b_screen.a, 0.0, 1.0);
+                        let b_w = saturate(b_screen.a);
                         let on_in = b_screen.rgb * (b_ndl * b_shadow * 1.45 * sun_strength + 0.18 * day_gi_scale);
                         incoming = mix(off_in, on_in, b_w);
                     }
@@ -2412,7 +2412,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         if (dot(avg_trans, vec3<f32>(1.0)) > 1e-4) {
             sss_light = sss_light + avg_trans * params.sun_colour.xyz * (n_dot_l * 0.55 * (1.0 - fog_t));
         }
-        let back_dot = clamp(dot(view_dir, params.sun_dir.xyz), 0.0, 1.0);
+        let back_dot = saturate(dot(view_dir, params.sun_dir.xyz));
         let is_foliage_col = (raster_rgb.g > raster_rgb.b * 1.10 && raster_rgb.g > 0.10)
             || (raster_rgb.r > raster_rgb.g * 1.15 && raster_rgb.b > raster_rgb.g * 1.02);
         if (is_foliage_col && back_dot > 0.35 && n_dot_l < 0.35) {
@@ -2595,7 +2595,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     if (raw_cos <= -0.28) {
                         continue;
                     }
-                    let pl_ndl = clamp((raw_cos + 0.32) / 1.32, 0.0, 1.0);
+                    let pl_ndl = saturate((raw_cos + 0.32) / 1.32);
                     if (pl_ndl <= 0.001) {
                         continue;
                     }
@@ -2766,8 +2766,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let walker_ground_receiver = point.y < walker_center_y && normal.y > 0.55;
     if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && (!is_walker_surface(point) || walker_ground_receiver)) {
         let night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
-        let sky_up = clamp(bent_normal.y * 0.65 + 0.35, 0.0, 1.0);
-        let moon_align = clamp(dot(bent_normal, params.sun_dir.xyz), 0.0, 1.0) * 0.55 + 0.45;
+        let sky_up = saturate(bent_normal.y * 0.65 + 0.35);
+        let moon_align = saturate(dot(bent_normal, params.sun_dir.xyz)) * 0.55 + 0.45;
         let night_sky = min(sample_sky_env(bent_normal), vec3<f32>(0.45, 0.55, 0.75));
         let moon_bounce = mix(vec3<f32>(0.035, 0.055, 0.105), night_sky * 0.35 + vec3<f32>(0.03, 0.05, 0.09), 0.5);
         let open_gate = avg_open * avg_open;
@@ -2780,7 +2780,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         if (precip_luma > 0.45 && abs(normal.y) < 0.75) {
             let p_vis = select(1.0, avg_shadow, bits_shadows);
             let pl_glow = point_lighting * 0.45;
-            avg_gi = avg_gi + (params.sun_colour.xyz * (p_vis * sun_strength * 0.14) + pl_glow) * (1.0 - clamp(dist / 80.0, 0.0, 1.0));
+            avg_gi = avg_gi + (params.sun_colour.xyz * (p_vis * sun_strength * 0.14) + pl_glow) * (1.0 - saturate(dist / 80.0));
         }
     }
 
@@ -2789,14 +2789,14 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (layered) {
         let sun_e = max(luminance(params.sun_colour.xyz), 0.0) * n_dot_l;
         let amb_e = max(luminance(params.ambient.xyz) * params.tuning.z, 0.005);
-        let sun_f = clamp(sun_e / max(sun_e + amb_e, 1e-4), 0.0, 1.0);
+        let sun_f = saturate(sun_e / max(sun_e + amb_e, 1e-4));
         let amb_f = 1.0 - sun_f;
         let amb_base = max(amb_f, mix(0.32, 0.42, sun_strength));
         let sun_base = 1.0 - amb_base;
         let v_sun = select(1.0, avg_shadow, bits_shadows);
         // Enhancement #7 & #16: Bent-normal sky alignment + deep interior sky-portal falloff.
         let sky_portal_vis = select(1.0, mix(0.76, 1.0, gi_sky_hits / max(gi_total_rays, 1.0)), gi_total_rays > 0.5);
-        let bent_sky = mix(0.92, 1.0, clamp(bent_normal.y * 0.5 + 0.5, 0.0, 1.0));
+        let bent_sky = mix(0.92, 1.0, saturate(bent_normal.y * 0.5 + 0.5));
         let v_ao = select(1.0, avg_open * bent_sky * sky_portal_vis, bits_ao);
         let gi_active = bits_gi && !is_water && max_bounces >= 1u && params.tuning.w > 0.0 && gi_fade > 0.01;
         let amb_keep = select(1.0, mix(1.0, 0.30, gi_fade), gi_active);
@@ -2840,7 +2840,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         out_lf = 1.0;
         store_refl = vec3<f32>(0.0);
     } else if (debug_mode == 6u) {
-        out_rgb = pl_debug_lit * 2.0 + vec3<f32>(0.55, 0.04, 0.14) * clamp(pl_debug_shadow * 2.5, 0.0, 1.0);
+        out_rgb = pl_debug_lit * 2.0 + vec3<f32>(0.55, 0.04, 0.14) * saturate(pl_debug_shadow * 2.5);
         out_lf = 1.0;
         store_refl = vec3<f32>(0.0);
     } else if (debug_mode == 7u) {
@@ -2871,7 +2871,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     } else if (debug_mode == 9u) {
         let sun_e = max(luminance(params.sun_colour.xyz), 0.0) * n_dot_l;
         let amb_e = max(luminance(params.ambient.xyz) * params.tuning.z, 0.05);
-        let sun_f = clamp(sun_e / max(sun_e + amb_e, 1e-4), 0.0, 1.0);
+        let sun_f = saturate(sun_e / max(sun_e + amb_e, 1e-4));
         out_rgb = vec3<f32>(sun_f, avg_shadow, sun_f * avg_shadow);
         out_lf = 1.0;
         store_refl = vec3<f32>(0.0);
@@ -2892,7 +2892,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let lo25 = (raw_lo & 0x00ffffffu) | ((raw_lo >> 7u) & 0x01000000u);
                 let hi24 = (raw_hi & 0x00ffffffu) | ((raw_hi >> 7u) & 0x01000000u);
                 let total_bits = countOneBits(lo25) + countOneBits(hi24 & 0x00ffffffu);
-                primary_leaf = clamp(f32(total_bits) / 49.0, 0.0, 1.0);
+                primary_leaf = saturate(f32(total_bits) / 49.0);
             }
         }
 
@@ -3122,7 +3122,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let current_lf = cur_raw.a;
     let depth = textureLoad(src_depth, pixel, 0);
     if (depth <= 1e-6) {
-        textureStore(out_colour, pixel, vec4<f32>(max(current, vec3<f32>(0.0)), clamp(current_lf, 0.0, 1.0)));
+        textureStore(out_colour, pixel, vec4<f32>(max(current, vec3<f32>(0.0)), saturate(current_lf)));
         textureStore(out_moments, pixel, vec4<f32>(0.0, 0.0, depth, 1.0));
         return;
     }
@@ -3171,7 +3171,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         if (is_glossy) {
             let water_clamp_radius = max(stddev * 2.0, vec3<f32>(0.08));
             history = clamp(prev.colour, mean - water_clamp_radius, mean + water_clamp_radius);
-            water_motion_alpha = clamp(length(prev.source_delta) * 0.12, 0.0, 1.0);
+            water_motion_alpha = saturate(length(prev.source_delta) * 0.12);
         }
         let current_clamped = min(current, mean * 1.75 + vec3<f32>(0.12));
         let mean_lf = sum_lf * inv9;
@@ -3182,7 +3182,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             water_motion_alpha,
         );
         blended = mix(history, current_clamped, alpha);
-        blended_lf = clamp(mix(history_lf, current_lf, alpha), 0.0, 1.0);
+        blended_lf = saturate(mix(history_lf, current_lf, alpha));
         history_length = min(n + 1.0, history_cap);
         let lum = luminance(blended);
         m1 = mix(prev.moments.x, lum, alpha);
@@ -3281,7 +3281,7 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     // disoccluded (`history_len < 4`), relax luminance & light-factor edge weights
     // within strict depth/normal bounds to eliminate rotation noise, then snap
     // razor-sharp as soon as temporal history converges.
-    let disocc = 1.0 - clamp((centre_moments.w - 1.0) / 3.0, 0.0, 1.0);
+    let disocc = 1.0 - saturate((centre_moments.w - 1.0) * 0.33333334);
     let inv_sigma = (1.0 / max(params.weights.x * sqrt(max(centre_variance, 0.0)), 1e-6)) * mix(0.35, 0.18, disocc);
     let lf_edge_k = mix(4.5, 2.5, disocc);
     let inv_centre_depth = 1.0 / max(centre_depth, 1e-3);
@@ -3573,7 +3573,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let rt_fallback = textureLoad(src_rt, clamp(rt_base, vec2<i32>(0), rt_dim_max), 0);
         rt = select(rt_fallback, rt_sum * (1.0 / max(w_sum, 1e-5)), w_sum > 1e-5);
     }
-    let light_factor = clamp(rt.a, 0.0, 1.0);
+    let light_factor = saturate(rt.a);
     // Water (`roughness <= 0.12`) carries additive mirror reflections in `rt.rgb`.
     // Land, buildings, and trees carry demodulated pure GI + point-light irradiance
     // in `rt.rgb`, modulated here by the crisp full-resolution original raster texture
@@ -3601,7 +3601,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let add_refl = textureLoad(src_reflection, refl_coord, 0).rgb;
         layered = max(raster.rgb * light_factor + full_albedo * rt.rgb + add_refl, vec3<f32>(0.0));
     }
-    return vec4<f32>(max(layered, vec3<f32>(0.0)), clamp(raster.a, 0.0, 1.0));
+    return vec4<f32>(max(layered, vec3<f32>(0.0)), saturate(raster.a));
 }
 "#;
 
