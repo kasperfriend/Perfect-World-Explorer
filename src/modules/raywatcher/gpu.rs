@@ -123,7 +123,7 @@ fn lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> 
             || !b.is_finite()
             || (a.length_squared() > 1e-8
                 && b.length_squared() > 1e-8
-                && a.normalize().dot(b.normalize()).clamp(-1.0, 1.0) < 0.9999905)
+                && a.normalize_or_zero().dot(b.normalize_or_zero()).clamp(-1.0, 1.0) < 0.9999905)
     };
     let colour_changed = |offset: usize| {
         let a =
@@ -159,7 +159,7 @@ fn major_lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19
             || !b.is_finite()
             || (a.length_squared() > 1e-8
                 && b.length_squared() > 1e-8
-                && a.normalize().dot(b.normalize()).clamp(-1.0, 1.0) < 0.996)
+                && a.normalize_or_zero().dot(b.normalize_or_zero()).clamp(-1.0, 1.0) < 0.996)
     };
     let colour_changed = |offset: usize| {
         let a =
@@ -283,7 +283,7 @@ mod lighting_history_tests {
         let mut current = previous;
         current[3] *= 1.002;
         current[0] = 0.0005;
-        current[1] = (1.0f32 - current[0] * current[0]).sqrt();
+        current[1] = (1.0f32 - current[0] * current[0]).max(0.0).sqrt();
         current[7] = current[0];
         current[8] = current[1];
         assert!(!lighting_history_changed(Some(previous), current));
@@ -927,7 +927,7 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
         let raw_n = cross(dpdy, dpdx);
         let len2 = dot(raw_n, raw_n);
         if (len2 > 1e-12) {
-            n = raw_n * inverseSqrt(len2);
+            n = raw_n * inverseSqrt(max(len2, 1e-12));
             if (dot(n, view_dir) > 0.0) {
                 n = -n;
             }
@@ -1095,7 +1095,7 @@ fn orthonormal_basis(n: vec3<f32>) -> mat3x3<f32> {
 
 fn cosine_hemisphere(state: ptr<function, u32>, n: vec3<f32>) -> vec3<f32> {
     let u1 = clamp(next_f32(state), 0.0, 1.0);
-    let r = sqrt(u1);
+    let r = sqrt(max(u1, 0.0));
     let phi = next_f32(state) * 2.0 * PI;
     let x = r * cos(phi);
     let y = r * sin(phi);
@@ -1431,7 +1431,7 @@ fn sample_screen_radiance(world_pos: vec3<f32>, ray_t: f32) -> vec4<f32> {
     if (gpos.w > 0.0) {
         let tolerance = max(2.5, ray_t * 0.08);
         if (dot(separation, separation) < tolerance * tolerance) {
-        let screen_dim = vec2<i32>(textureDimensions(src_screen_raster));
+        let screen_dim = max(vec2<i32>(textureDimensions(src_screen_raster)), vec2<i32>(1));
         let screen_px = clamp(
             vec2<i32>(uv * vec2<f32>(screen_dim)),
             vec2<i32>(0),
@@ -1466,20 +1466,20 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
         else            { face = 5u; uc = -d.x; vc = -d.y; }
     }
     let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
-    let dim = vec2<f32>(textureDimensions(src_sky_env));
-    let fw = dim.x * (1.0 / 3.0);
-    let fh = dim.y * 0.5;
+    let dim = max(vec2<f32>(textureDimensions(src_sky_env)), vec2<f32>(1.0));
+    let fw = max(dim.x * (1.0 / 3.0), 1.0);
+    let fh = max(dim.y * 0.5, 1.0);
     let col = face % 3u;
     let row = face / 3u;
-    let fx = f32(col) * fw + fuv.x * (fw - 1.0);
-    let fy = f32(row) * fh + fuv.y * (fh - 1.0);
+    let fx = f32(col) * fw + fuv.x * max(fw - 1.0, 0.0);
+    let fy = f32(row) * fh + fuv.y * max(fh - 1.0, 0.0);
     let x_max = max(min(i32(f32(col + 1u) * fw) - 1, i32(dim.x) - 1), 0);
     let y_max = max(min(i32(f32(row + 1u) * fh) - 1, i32(dim.y) - 1), 0);
     let x0 = clamp(i32(floor(fx)), 0, x_max);
     let y0 = clamp(i32(floor(fy)), 0, y_max);
     let x1 = clamp(x0 + 1, 0, x_max);
     let y1 = clamp(y0 + 1, 0, y_max);
-    let frac_xy = vec2<f32>(fx - f32(x0), fy - f32(y0));
+    let frac_xy = clamp(vec2<f32>(fx - f32(x0), fy - f32(y0)), vec2<f32>(0.0), vec2<f32>(1.0));
     let c00 = textureLoad(src_sky_env, vec2<i32>(x0, y0), 0).rgb;
     let c10 = textureLoad(src_sky_env, vec2<i32>(x1, y0), 0).rgb;
     let c01 = textureLoad(src_sky_env, vec2<i32>(x0, y1), 0).rgb;
@@ -1509,7 +1509,7 @@ fn sample_terrain_albedo(world_pos: vec3<f32>, fallback: vec3<f32>) -> vec3<f32>
     let y0 = clamp(i32(floor(fy)), 0, i32(dim.y) - 1);
     let x1 = clamp(x0 + 1, 0, i32(dim.x) - 1);
     let y1 = clamp(y0 + 1, 0, i32(dim.y) - 1);
-    let fr = vec2<f32>(fx - f32(x0), fy - f32(y0));
+    let fr = clamp(vec2<f32>(fx - f32(x0), fy - f32(y0)), vec2<f32>(0.0), vec2<f32>(1.0));
     let c00 = textureLoad(src_terrain_map, vec2<i32>(x0, y0), 0).rgb;
     let c10 = textureLoad(src_terrain_map, vec2<i32>(x1, y0), 0).rgb;
     let c01 = textureLoad(src_terrain_map, vec2<i32>(x0, y1), 0).rgb;
@@ -1700,7 +1700,7 @@ fn trace_contact_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>, cam_dist: f32,
         if (uv.x < 0.005 || uv.x > 0.995 || uv.y < 0.005 || uv.y > 0.995) {
             continue;
         }
-        let hp = clamp(vec2<i32>(uv * params.extents.xy), vec2<i32>(0), gdim - vec2<i32>(1));
+        let hp = clamp(vec2<i32>(uv * params.extents.xy), vec2<i32>(0), max(gdim - vec2<i32>(1), vec2<i32>(0)));
         let gpos = textureLoad(src_gbuf_pos, hp, 0);
         if (gpos.w <= 0.0) {
             continue;
@@ -1726,7 +1726,7 @@ fn kind_colour(kind: f32) -> vec3<f32> {
 fn adaptive_ray_samples(pixel: vec2<i32>, dist: f32, normal: vec3<f32>, roughness: f32, is_water: bool, base: u32) -> u32 {
     let maximum = clamp(u32(params.restir.y), base, 8u);
     if (maximum <= base || is_water) { return base; }
-    let dimensions = vec2<i32>(textureDimensions(src_gbuf_pos));
+    let dimensions = max(vec2<i32>(textureDimensions(src_gbuf_pos)), vec2<i32>(1));
     let centre_luma = luminance(textureLoad(src_gbuf_raster, pixel, 0).rgb);
     var normal_edge = 0.0;
     var depth_edge = 0.0;
@@ -1736,7 +1736,7 @@ fn adaptive_ray_samples(pixel: vec2<i32>, dist: f32, normal: vec3<f32>, roughnes
         if (i == 1u) { offset = vec2<i32>(-1, 0); }
         if (i == 2u) { offset = vec2<i32>(0, 1); }
         if (i == 3u) { offset = vec2<i32>(0, -1); }
-        let q = clamp(pixel + offset, vec2<i32>(0), dimensions - vec2<i32>(1));
+        let q = clamp(pixel + offset, vec2<i32>(0), max(dimensions - vec2<i32>(1), vec2<i32>(0)));
         let neighbour_pos = textureLoad(src_gbuf_pos, q, 0);
         if (neighbour_pos.w <= 0.0) {
             depth_edge = max(depth_edge, 1.0);
@@ -1828,7 +1828,7 @@ fn restir_reuse_one(
     let sn = source.receiver_normal_flags.xyz;
     let sn2 = dot(sn, sn);
     if (sn2 <= 1e-8) { return; }
-    let normal_match = dot(sn * inverseSqrt(sn2), receiver_normal);
+    let normal_match = dot(sn * inverseSqrt(max(sn2, 1e-8)), receiver_normal);
     if (normal_match < 0.90 || plane_error > max_plane || dot(lateral_vec, lateral_vec) > max_lateral * max_lateral) { return; }
 
     let is_sky = source.receiver_normal_flags.w < 0.0;
@@ -1837,12 +1837,12 @@ fn restir_reuse_one(
     if (is_sky) {
         let sd2 = dot(source.sample_pos_weight.xyz, source.sample_pos_weight.xyz);
         if (sd2 <= 1e-8) { return; }
-        direction = source.sample_pos_weight.xyz * inverseSqrt(sd2);
+        direction = source.sample_pos_weight.xyz * inverseSqrt(max(sd2, 1e-8));
     } else {
         let to_sample = source.sample_pos_weight.xyz - receiver_pos;
         let td2 = dot(to_sample, to_sample);
         if (td2 <= bias * bias) { return; }
-        let inv_td = inverseSqrt(td2);
+        let inv_td = inverseSqrt(max(td2, 1e-8));
         sample_distance = td2 * inv_td;
         direction = to_sample * inv_td;
     }
@@ -2162,7 +2162,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             for (var i = 0u; i < ao_samples; i = i + 1u) {
                 let u1 = clamp((f32(i) + next_f32(&state)) / max(f32(ao_samples), 1.0), 0.0, 1.0);
                 let phi = f32(i) * 2.39996323 + rot_angle + f32(s) * 0.7548776;
-                let r = sqrt(u1);
+                let r = sqrt(max(u1, 0.0));
                 let d = onb * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
                 let ao_hit = closest_hit(ray_origin, d, ao_t_min, ao_radius);
                 if (ao_hit.index != 0xffffffffu) {
@@ -2274,7 +2274,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let u1 = clamp(next_f32(&state), 0.0, 1.0);
                 let phi = rot_angle + 1.0471975 + f32(s) * 2.39996323
                     + f32(bounce) * 1.9132 + next_f32(&state) * 0.65;
-                let r = sqrt(u1);
+                let r = sqrt(max(u1, 0.0));
                 let d = cur_onb * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
                 if (bounce == 0u) { gi_first_direction = d; }
                 let bhit = closest_hit(cur_origin, d, cur_bias, bounce_max_t);
@@ -2324,7 +2324,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                             if (d2 <= 1e-4 || d2 >= r2) {
                                 continue;
                             }
-                            let inv_d = inverseSqrt(d2);
+                            let inv_d = inverseSqrt(max(d2, 1e-4));
                             let d_l = d2 * inv_d;
                             let att = point_light_falloff(d_l, pr.w);
                             let ci = params.point_lights_col_int[pli];
@@ -2498,7 +2498,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         var nn = textureLoad(src_gbuf_norm, npx, 0).xyz;
                         let nn_l2 = dot(nn, nn);
                         if (nn_l2 > 1e-8) {
-                            nn = nn * inverseSqrt(nn_l2);
+                            nn = nn * inverseSqrt(max(nn_l2, 1e-8));
                             if (dot(normal, nn) > 0.36) {
                                 n_acc = n_acc + nn;
                             }
@@ -2507,7 +2507,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 let acc_l2 = dot(n_acc, n_acc);
                 if (acc_l2 > 1e-8) {
-                    pl_normal = n_acc * inverseSqrt(acc_l2);
+                    pl_normal = n_acc * inverseSqrt(max(acc_l2, 1e-8));
                 }
             } else {
                 let d_thresh = max(0.80, dist * 0.026);
@@ -2523,7 +2523,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         var nn = textureLoad(src_gbuf_norm, npx, 0).xyz;
                         let nn_l2 = dot(nn, nn);
                         if (nn_l2 > 1e-8) {
-                            nn = nn * inverseSqrt(nn_l2);
+                            nn = nn * inverseSqrt(max(nn_l2, 1e-8));
                             if (dot(normal, nn) > 0.56) {
                                 n_acc = n_acc + nn;
                             }
@@ -2532,7 +2532,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 let acc_l2 = dot(n_acc, n_acc);
                 if (acc_l2 > 1e-8) {
-                    pl_normal = n_acc * inverseSqrt(acc_l2);
+                    pl_normal = n_acc * inverseSqrt(max(acc_l2, 1e-8));
                 }
             }
         }
@@ -2589,7 +2589,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     if (pl_d2 <= 1e-6 || pl_d2 >= pl_pr.w * pl_pr.w) {
                         continue;
                     }
-                    let inv_pl_d = inverseSqrt(pl_d2);
+                    let inv_pl_d = inverseSqrt(max(pl_d2, 1e-6));
                     let pl_dist = pl_d2 * inv_pl_d;
                     let l_dir = to_l * inv_pl_d;
                     let raw_cos = dot(pl_normal, l_dir);
@@ -3110,7 +3110,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= u32(size.x) || id.y >= u32(size.y)) {
         return;
     }
-    let gdim = textureDimensions(src_colour);
+    let gdim = max(textureDimensions(src_colour), vec2<u32>(1u));
     let gmax = max(vec2<i32>(i32(gdim.x) - 1, i32(gdim.y) - 1), vec2<i32>(0));
     let gp = grid_coord(pixel, size, gdim);
     let cur_raw = textureLoad(src_colour, gp, 0);
@@ -3243,8 +3243,8 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= u32(size.x) || id.y >= u32(size.y)) {
         return;
     }
-    let ndim = vec2<f32>(textureDimensions(src_normals));
-    let grid_scale = ndim / vec2<f32>(size);
+    let ndim = max(vec2<f32>(textureDimensions(src_normals)), vec2<f32>(1.0));
+    let grid_scale = ndim / max(vec2<f32>(size), vec2<f32>(1.0));
     let gmax = ndim - vec2<f32>(1.0);
     let centre_depth = textureLoad(src_depth, pixel, 0);
     if (centre_depth <= 1e-6) {
@@ -3436,10 +3436,10 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
-    let rdim = vec2<i32>(textureDimensions(src_raster));
-    let ddim = vec2<i32>(textureDimensions(src_depth));
-    let rt_dim = vec2<i32>(textureDimensions(src_rt));
-    let ndim = vec2<i32>(textureDimensions(src_normals));
+    let rdim = max(vec2<i32>(textureDimensions(src_raster)), vec2<i32>(1));
+    let ddim = max(vec2<i32>(textureDimensions(src_depth)), vec2<i32>(1));
+    let rt_dim = max(vec2<i32>(textureDimensions(src_rt)), vec2<i32>(1));
+    let ndim = max(vec2<i32>(textureDimensions(src_normals)), vec2<i32>(1));
 
     // Destination may be the render-extent target or the display-extent present
     // target when DLSS RR is the upscaler. Map the destination pixel back to the
@@ -3454,7 +3454,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     );
     let px = select(
         raster_px,
-        clamp(out_px, vec2<i32>(0), rt_dim - vec2<i32>(1)),
+        clamp(out_px, vec2<i32>(0), max(rt_dim - vec2<i32>(1), vec2<i32>(0))),
         comp_extent.z > 0.5,
     );
     let raster = textureLoad(src_raster, raster_px, 0);
@@ -3462,7 +3462,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let dpx = clamp(
         vec2<i32>(i.uv * vec2<f32>(ddim)),
         vec2<i32>(0),
-        ddim - vec2<i32>(1),
+        max(ddim - vec2<i32>(1), vec2<i32>(0)),
     );
     let z_center = textureLoad(src_depth, dpx, 0);
     // Sky is already passed through by the reconstruction prep stage. Keep
@@ -3474,7 +3474,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let n_center_coord = clamp(
         vec2<i32>(i.uv * vec2<f32>(ndim)),
         vec2<i32>(0),
-        ndim - vec2<i32>(1),
+        max(ndim - vec2<i32>(1), vec2<i32>(0)),
     );
     let norm_raw = textureLoad(src_normals, n_center_coord, 0);
     let n_len2 = dot(norm_raw.xyz, norm_raw.xyz);
@@ -3509,11 +3509,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         var rt_sum = vec4<f32>(0.0);
         var w_sum = 0.0;
         let inv_rt_dim = vec2<f32>(1.0) / max(vec2<f32>(rt_dim), vec2<f32>(1.0));
-        let rt_dim_max = rt_dim - vec2<i32>(1);
+        let rt_dim_max = max(rt_dim - vec2<i32>(1), vec2<i32>(0));
         let ddim_f = vec2<f32>(ddim);
-        let ddim_max = ddim - vec2<i32>(1);
+        let ddim_max = max(ddim - vec2<i32>(1), vec2<i32>(0));
         let ndim_f = vec2<f32>(ndim);
-        let ndim_max = ndim - vec2<i32>(1);
+        let ndim_max = max(ndim - vec2<i32>(1), vec2<i32>(0));
         let inv_z_center = 1.0 / max(z_center, 1e-4);
         let inv_depth_scale = 1.0 / max(0.02 * max(z_center, 1e-4), 1e-5);
 
@@ -3593,7 +3593,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let full_albedo = clamp(raster.rgb * eff_gain, vec3<f32>(0.002), vec3<f32>(0.92));
         // Add volumetric god rays (#1) & subtle calibrated glossy trim reflections (#3)
         // directly without multiplying by wall albedo.
-        let refl_dim = vec2<i32>(textureDimensions(src_reflection));
+        let refl_dim = max(vec2<i32>(textureDimensions(src_reflection)), vec2<i32>(1));
         let refl_coord = clamp(
             vec2<i32>(i.uv * vec2<f32>(refl_dim)),
             vec2<i32>(0),
@@ -3656,7 +3656,7 @@ const SCREEN_RASTER_COPY_SHADER: &str = r#"
 @compute @workgroup_size(8, 8, 1)
 fn copy_fullres(@builtin(global_invocation_id) id: vec3<u32>) {
     let dim = textureDimensions(src_raster);
-    if (id.x >= dim.x || id.y >= dim.y) {
+    if (dim.x == 0u || dim.y == 0u || id.x >= dim.x || id.y >= dim.y) {
         return;
     }
     let pixel = vec2<i32>(id.xy);

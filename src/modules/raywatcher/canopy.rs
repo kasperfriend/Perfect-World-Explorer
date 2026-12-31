@@ -230,9 +230,9 @@ pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
 /// Normalized Henyey-Greenstein phase function (integrates to one over 4π).
 pub fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     let g = g.clamp(-0.95, 0.95);
-    let c = cos_theta.clamp(-1.0, 1.0);
+    let c = if cos_theta.is_finite() { cos_theta.clamp(-1.0, 1.0) } else { 0.0 };
     let base = (1.0 + g * g - 2.0 * g * c).max(1e-5);
-    let denom = base * base.sqrt();
+    let denom = (base * base.sqrt()).max(1e-6);
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denom)
 }
 
@@ -2018,7 +2018,7 @@ fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     let gg = clamp(g, -0.95, 0.95);
     let c = clamp(cos_theta, -1.0, 1.0);
     let b = max(1.0 + gg * gg - 2.0 * gg * c, 1e-5);
-    let d = b * sqrt(b);
+    let d = max(b * sqrt(max(b, 1e-6)), 1e-6);
     return (1.0 - gg * gg) / (4.0 * 3.14159265 * d);
 }
 
@@ -2026,7 +2026,7 @@ fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) 
     let rel = world - center;
     return vec2<f32>(
         dot(rel, right) / max(fog.map_data.x, 1e-4) + 0.5,
-        dot(rel, up) / fog.map_data.x + 0.5
+        dot(rel, up) / max(fog.map_data.x, 1e-4) + 0.5
     );
 }
 
@@ -2073,11 +2073,11 @@ fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_dep
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
         return 1.0;
     }
-    let dim = vec2<i32>(textureDimensions(map_tex));
+    let dim = max(vec2<i32>(textureDimensions(map_tex)), vec2<i32>(1));
     let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
-    let frac = fract(sample_pos);
-    let last = dim - vec2<i32>(1);
+    let frac = clamp(fract(sample_pos), vec2<f32>(0.0), vec2<f32>(1.0));
+    let last = max(dim - vec2<i32>(1), vec2<i32>(0));
     let c00 = clamp(base, vec2<i32>(0), last);
     let c10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last);
     let c01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last);
@@ -2143,7 +2143,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // Each map projection is affine along the view ray. Compute its origin and
     // per-unit-distance slope once, rather than repeating several dot products
     // and reconstructing the light-plane origin at every fog step.
-    let inv_map_data_x = 1.0 / fog.map_data.x;
+    let inv_map_data_x = 1.0 / max(fog.map_data.x, 1e-4);
     var sun_uv_origin = vec2<f32>(0.0);
     var sun_uv_step = vec2<f32>(0.0);
     var sun_depth_origin = 0.0;
@@ -2405,14 +2405,14 @@ fn vs(@builtin(vertex_index) index: u32) -> VOut {
 
 @fragment
 fn fs(input: VOut) -> @location(0) vec4<f32> {
-    let full_dim = vec2<i32>(textureDimensions(src_depth));
-    let fog_dim = vec2<i32>(textureDimensions(fog_layer));
+    let full_dim = max(vec2<i32>(textureDimensions(src_depth)), vec2<i32>(1));
+    let fog_dim = max(vec2<i32>(textureDimensions(fog_layer)), vec2<i32>(1));
     // Destination may be display resolution when DLSS RR presents directly.
     let dst_dim = max(vec2<i32>(vec2<u32>(comp_extent.xy)), vec2<i32>(1));
     let pixel = clamp(
-        vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy)) * vec2<f32>(full_dim) / vec2<f32>(dst_dim)),
+        vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy)) * vec2<f32>(full_dim) / max(vec2<f32>(dst_dim), vec2<f32>(1.0))),
         vec2<i32>(0),
-        full_dim - vec2<i32>(1),
+        max(full_dim - vec2<i32>(1), vec2<i32>(0)),
     );
     let center_depth = textureLoad(src_depth, pixel, 0);
     // Full resolution has a one-to-one fog/depth mapping; sample the exact
@@ -2421,7 +2421,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         let value = textureLoad(fog_layer, pixel, 0);
         return vec4<f32>(value.rgb, clamp(1.0 - value.a, 0.0, 1.0));
     }
-    let fog_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(full_dim) * vec2<f32>(fog_dim) - vec2<f32>(0.5);
+    let fog_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / max(vec2<f32>(full_dim), vec2<f32>(1.0)) * vec2<f32>(fog_dim) - vec2<f32>(0.5);
     let base = vec2<i32>(round(fog_pos));
     // The bilateral footprint is separable: exp(-0.5*(dx²+dy²)) equals
     // exp(-0.5*dx²) * exp(-0.5*dy²). Precompute three weights per axis so
@@ -2445,7 +2445,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     var weight_sum = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
+            let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), max(fog_dim - vec2<i32>(1), vec2<i32>(0)));
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
             if ((center_depth > 0.0) != (tap_depth > 0.0)) {
                 continue;

@@ -641,7 +641,7 @@ pub fn tracked_celestial_light(
         let base_tint = low_sun.lerp(high_sun, smooth_noon);
         let energy = (0.32 + 1.08 * elev_norm.clamp(0.0, 1.0).powf(0.62)) * elev_fade;
         let sun_col = base_tint * energy;
-        let intensity = ((0.28 + 0.72 * elev_norm.powf(0.55)) * elev_fade).clamp(0.0, 1.0);
+        let intensity = ((0.28 + 0.72 * elev_norm.clamp(0.0, 1.0).powf(0.55)) * elev_fade).clamp(0.0, 1.0);
         if dir.length_squared() > 0.5 {
             return (dir, sun_col, intensity, false);
         }

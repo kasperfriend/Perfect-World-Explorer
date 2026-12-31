@@ -574,10 +574,10 @@ fn variance_field(
         let m1 = moment1.data[i];
         let m2 = moment2.data[i];
         let n = length.data[i];
-        let variance = (m2 - m1 * m1).max(0.);
+        let variance = if m1.is_finite() && m2.is_finite() { (m2 - m1 * m1).max(0.) } else { 0. };
         // Few samples weigh more: an unconverged pixel's variance estimate is
         // itself noisy, so bias it upward.
-        let bias = if n > 0. { 1. / n.sqrt().max(0.25) } else { 1. };
+        let bias = if n.is_finite() && n > 0. { 1. / n.sqrt().max(0.25) } else { 1. };
         (variance * bias).max(config.variance_floor)
     })
 }

@@ -119,9 +119,9 @@ impl TransportConfig {
     /// that no amount of bounce count fixes.
     pub fn cosine_hemisphere(&self, normal: Vec3, u1: f32, u2: f32) -> Vec3 {
         // Malley's method: sample the unit disk, lift to the hemisphere.
-        let u1c = u1.clamp(0., 1.);
+        let u1c = if u1.is_finite() { u1.clamp(0., 1.) } else { 0. };
         let r = u1c.sqrt();
-        let phi = std::f32::consts::TAU * u2;
+        let phi = std::f32::consts::TAU * if u2.is_finite() { u2 } else { 0. };
         let (sin, cos) = phi.sin_cos();
         let local = Vec3::new(r * cos, r * sin, (1. - u1c).max(0.).sqrt());
         let (tangent, bitangent) = orthonormal_basis(normal);

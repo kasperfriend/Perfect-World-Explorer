@@ -1229,7 +1229,7 @@ struct MarchParams {
 @group(0) @binding(6) var out_rays:texture_storage_2d<rgba16float,write>;
 
 fn map_uv(world:vec3<f32>,center:vec3<f32>,right:vec3<f32>,up:vec3<f32>)->vec2<f32>{
- let rel=world-center;return vec2<f32>(dot(rel,right),dot(rel,up))/p.config.x+vec2<f32>(0.5);
+ let rel=world-center;return vec2<f32>(dot(rel,right),dot(rel,up))/max(p.config.x,1e-4)+vec2<f32>(0.5);
 }
 fn footprint_fade(uv:vec2<f32>,dim:vec2<i32>)->f32{
  // Fade only inside the traced footprint. Outside it, visibility remains zero;
@@ -1255,10 +1255,10 @@ fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
 }
 fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32,need_penumbra:bool)->vec2<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
- let dim=vec2<i32>(textureDimensions(map_tex));
+ let dim=max(vec2<i32>(textureDimensions(map_tex)),vec2<i32>(1));
  let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);
- let pen_scale=select(0.0,angular_radius*f32(dim.x)/p.config.x,need_penumbra);
+ let base=vec2<i32>(floor(pos));let f=clamp(fract(pos),vec2<f32>(0.0),vec2<f32>(1.0));
+ let pen_scale=select(0.0,angular_radius*f32(dim.x)/max(p.config.x,1e-4),need_penumbra);
  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
  for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
   let raw_coord=base+vec2<i32>(x,y);
@@ -1277,8 +1277,8 @@ fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
- let dim=vec2<i32>(textureDimensions(map_tex));
- let texel=vec2<f32>(1.0)/vec2<f32>(dim);
+ let dim=max(vec2<i32>(textureDimensions(map_tex)),vec2<i32>(1));
+ let texel=vec2<f32>(1.0)/max(vec2<f32>(dim),vec2<f32>(1.0));
  let center=static_bilinear(map_tex,uv,depth,angular_radius,true);
  let radius=clamp(center.y,0.55,2.25);
  let d0=vec2<f32>(0.70710678,0.70710678)*texel*radius;
@@ -1294,7 +1294,7 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
 }
 fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32,need_penumbra:bool)->vec2<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
- let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
+ let dim=max(vec2<i32>(textureDimensions(tex)),vec2<i32>(1));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);
  let pen_scale=select(0.0,angular_radius*f32(dim.x)/p.config.x,need_penumbra);
  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
@@ -1315,8 +1315,8 @@ fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
- let dim=vec2<i32>(textureDimensions(tex));
- let texel=vec2<f32>(1.0)/vec2<f32>(dim);
+ let dim=max(vec2<i32>(textureDimensions(tex)),vec2<i32>(1));
+ let texel=vec2<f32>(1.0)/max(vec2<f32>(dim),vec2<f32>(1.0));
  let center=dynamic_bilinear(tex,uv,depth,angular_radius,true);
  let radius=clamp(center.y,0.55,2.25);
  let d0=vec2<f32>(0.70710678,0.70710678)*texel*radius;
@@ -1348,7 +1348,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  var max_dist=min(p.config.z,4096.0);
  if(depth>0.0){
   let h=p.inv_view_projection*vec4<f32>(ndc,depth,1.0);
-  let world=h.xyz/max(abs(h.w),1e-5)*sign(h.w);
+  let world=h.xyz/max(abs(h.w),1e-5)*select(-1.0,1.0,h.w>=0.0);
   surface_world=world;
   let surface_distance=distance(world,p.eye.xyz);
   // Reserve a receiver gap large enough to cover depth reconstruction and
@@ -1384,7 +1384,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  var moon_depth_origin=0.0;var moon_depth_step=0.0;
  if(p.quality.w!=0u){
   moon_uv_origin=map_uv(p.eye.xyz,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
-  moon_uv_step=vec2<f32>(dot(ray,p.moon_right.xyz),dot(ray,p.moon_up.xyz))/p.config.x;
+  moon_uv_step=vec2<f32>(dot(ray,p.moon_right.xyz),dot(ray,p.moon_up.xyz))/max(p.config.x,1e-4);
   moon_depth_origin=dot(p.eye.xyz-p.moon_center.xyz,p.moon_dir.xyz);
   moon_depth_step=dot(ray,p.moon_dir.xyz);
  }
@@ -1481,13 +1481,13 @@ struct TemporalParams{previous_vp_times_current_inverse:mat4x4<f32>,extents:vec4
 @compute @workgroup_size(8,8,1)
 fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
- let full_dim_f=vec2<f32>(p.extents.xy);
+ let full_dim_f=max(vec2<f32>(p.extents.xy),vec2<f32>(1.0));
  let inv_full_dim_f=1.0/full_dim_f;
  let half_dim_f=vec2<f32>(f32(hw),f32(hh));
- let half_max=vec2<i32>(i32(hw)-1,i32(hh)-1);
+ let half_max=max(vec2<i32>(i32(hw)-1,i32(hh)-1),vec2<i32>(0));
  let pixel=min(
   vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*full_dim_f/half_dim_f),
-  p.extents.xy-vec2<u32>(1u));
+  max(p.extents.xy,vec2<u32>(1u))-vec2<u32>(1u));
  let center=vec2<f32>(pixel)+vec2<f32>(0.5);
  let z=textureLoad(scene_depth,vec2<i32>(pixel),0);
  let current=max(textureLoad(raw,vec2<i32>(id.xy),0),vec4<f32>(0.0));var result=current;
@@ -1561,9 +1561,9 @@ struct VOut{@builtin(position) pos:vec4<f32>};
  var o:VOut;o.pos=vec4<f32>(p,0.0,1.0);return o;
 }
 @fragment fn fs(input:VOut)->@location(0) vec4<f32>{
- let full=vec2<i32>(textureDimensions(scene_depth));let half=vec2<i32>(textureDimensions(rays));
+ let full=max(vec2<i32>(textureDimensions(scene_depth)),vec2<i32>(1));let half=max(vec2<i32>(textureDimensions(rays)),vec2<i32>(1));
  let dst_dim=max(vec2<i32>(vec2<u32>(comp_extent.xy)),vec2<i32>(1));
- let pixel=clamp(vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy))*vec2<f32>(full)/vec2<f32>(dst_dim)),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
+ let pixel=clamp(vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy))*vec2<f32>(full)/max(vec2<f32>(dst_dim),vec2<f32>(1.0))),vec2<i32>(0),max(full-vec2<i32>(1),vec2<i32>(0)));let z=textureLoad(scene_depth,pixel,0);
  // Full-resolution rays are already reconstructed; do not blur them.
  if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}
  let full_f=vec2<f32>(full);

@@ -363,7 +363,7 @@ fn depth_aware_grid_guides(
     let grid_dim_u = textureDimensions(src_grid_position);
     let render_dim_u = textureDimensions(src_depth);
     let grid_dim = vec2<i32>(grid_dim_u);
-    let grid_max = grid_dim - vec2<i32>(1);
+    let grid_max = max(grid_dim - vec2<i32>(1), vec2<i32>(0));
 
     // At native ray-grid resolution there is no upsample to perform. Keep
     // exact texel correspondence instead of filtering neighbouring pixels.
@@ -396,7 +396,7 @@ fn depth_aware_grid_guides(
             let candidate_normal_raw = textureLoad(src_normals, tap, 0).xyz;
             let cn2 = dot(candidate_normal_raw, candidate_normal_raw);
             if (candidate.w > 0.0 && cn2 > 1e-8 && cn2 < 1e8) {
-                let candidate_normal = candidate_normal_raw * inverseSqrt(cn2);
+                let candidate_normal = candidate_normal_raw * inverseSqrt(max(cn2, 1e-8));
                 let plane_delta = abs(dot(target_position - candidate.xyz, candidate_normal));
                 if (plane_delta < best_plane_delta) {
                     best_plane_delta = plane_delta;
@@ -435,7 +435,7 @@ fn depth_aware_grid_guides(
             if (tn2 <= 1e-8 || tn2 > 1e8) {
                 continue;
             }
-            let tap_normal = tap_normal_raw.xyz * inverseSqrt(tn2);
+            let tap_normal = tap_normal_raw.xyz * inverseSqrt(max(tn2, 1e-8));
             let surface_delta = abs(dot(target_position - candidate.xyz, tap_normal));
             if (surface_delta > tolerance) {
                 continue;
@@ -493,12 +493,12 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     // DLSS RR runs at the render extent (input == output), not at the lower
     // ray-grid extent: the color input carries the full-resolution raster plus
     // a depth-matched ray-grid sample, and depth is in render pixels.
-    let depth_dim = vec2<f32>(textureDimensions(src_depth));
-    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
+    let depth_dim = max(vec2<f32>(textureDimensions(src_depth)), vec2<f32>(1.0));
+    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), max(depth_dim - vec2<f32>(1.0), vec2<f32>(0.0))));
     let d = textureLoad(src_depth, dcoord, 0);
 
-    let rdim = vec2<f32>(textureDimensions(src_raster));
-    let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), rdim - vec2<f32>(1.0)));
+    let rdim = max(vec2<f32>(textureDimensions(src_raster)), vec2<f32>(1.0));
+    let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), max(rdim - vec2<f32>(1.0), vec2<f32>(0.0))));
     let raster_rgb = textureLoad(src_raster, rcoord, 0).rgb;
 
     // Sky pixels pass through 100% untouched so clouds never ghost and rooftop
@@ -596,11 +596,11 @@ fn fs_primary(i: VOut) -> FOutPrimary {
 // feed the primary color output.
 @fragment
 fn fs_secondary(i: VOut) -> FOutSecondary {
-    let depth_dim = vec2<f32>(textureDimensions(src_depth));
+    let depth_dim = max(vec2<f32>(textureDimensions(src_depth)), vec2<f32>(1.0));
     let input_dim = depth_dim;
-    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
+    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), max(depth_dim - vec2<f32>(1.0), vec2<f32>(0.0))));
     let d = textureLoad(src_depth, dcoord, 0);
-    let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / max(depth_dim, vec2<f32>(1.0));
     let mv_px = pixel_motion(uv_c, d, dcoord, input_dim);
     var out: FOutSecondary;
     out.motion = vec4<f32>(mv_px, 0.0, 0.0);
@@ -2461,7 +2461,7 @@ mod dlss_rr {
                     (0..EXTENT).map(move |x| {
                         let ndc_x = ((x as f32 + 0.5) / EXTENT as f32) * 2.0 - 1.0;
                         let ndc_y = 1.0 - ((y as f32 + 0.5) / EXTENT as f32) * 2.0;
-                        let distance = (ndc_x * ndc_x + ndc_y * ndc_y + 0.25).sqrt();
+                        let distance = (ndc_x * ndc_x + ndc_y * ndc_y + 0.25).max(0.0).sqrt();
                         [0.0, 0.0, 0.0, distance]
                     })
                 })

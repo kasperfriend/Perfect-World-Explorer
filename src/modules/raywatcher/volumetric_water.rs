@@ -963,7 +963,7 @@ fn hash21(p: vec2<f32>) -> f32 {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let dims = vec2<i32>(textureDimensions(prev_sim));
+    let dims = max(vec2<i32>(textureDimensions(prev_sim)), vec2<i32>(1));
     let px = vec2<i32>(gid.xy);
     if (any(px >= dims)) { return; }
 
@@ -1004,7 +1004,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     vel *= u.sim.z;
     height = clamp((height + vel) * 0.995, -1.6, 1.6);
 
-    let inv_dims = 1.0 / vec2<f32>(dims);
+    let inv_dims = 1.0 / max(vec2<f32>(dims), vec2<f32>(1.0));
     let uv = (vec2<f32>(px) + 0.5) * inv_dims;
     let world_xz = u.region.xy + (uv - vec2<f32>(0.5)) * u.region.z;
 
@@ -1019,11 +1019,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (d2 < rad * rad) {
             let inv_rad = 1.0 / rad;
             let t = sqrt(max(d2, 0.0)) * inv_rad;
-            let falloff = 1.0 - t * t;
+            let falloff = max(1.0 - t * t, 0.0);
             let ring = falloff * falloff;
             vel += clamp(imp.w, -1.0, 1.0) * ring * 0.36;
             // Foam forms only around the thin crest edge, never a solid filled disk.
-            let edge_ring = smoothstep(0.35, 0.78, t) * (1.0 - smoothstep(0.78, 1.0, t));
+            let edge_ring = clamp(smoothstep(0.35, 0.78, t) * (1.0 - smoothstep(0.78, 1.0, t)), 0.0, 1.0);
             let spawn = abs(imp.w) * edge_ring * 0.62;
             if (spawn > 0.04) {
                 foam = clamp(foam + spawn, 0.0, 1.0);
@@ -1051,7 +1051,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Smooth border fade prevents seam reflections along the moving sim window.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let border = select(smoothstep(0.0, 0.09, edge), 1.0, edge >= 0.09);
+    let border = clamp(select(smoothstep(0.0, 0.09, max(edge, 0.0)), 1.0, edge >= 0.09), 0.0, 1.0);
     let safe_out = vec4<f32>(clamp(height, -1.6, 1.6), clamp(vel, -1.5, 1.5), clamp(foam, 0.0, 1.0), clamp(foam_age, 0.0, 1.0));
     textureStore(next_sim, px, safe_out * border);
 }
@@ -1186,7 +1186,7 @@ fn trochoid_wave(
     let c = cos(phase);
     let shape = 0.5 + 0.5 * s;
     let safe_shape = max(shape, 0.0001);
-    let p_m1 = pow(safe_shape, max(sharp - 1.0, 0.01));
+    let p_m1 = pow(max(safe_shape, 1e-6), max(sharp - 1.0, 0.01));
     let p = p_m1 * safe_shape;
     let h = amp * (p * 2.0 - 1.0);
     let dh_dp = amp * sharp * p_m1 * c;
@@ -1374,25 +1374,25 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
         else            { face = 5u; uc = -d.x; vc = -d.y; }
     }
     let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
-    let dim = vec2<f32>(textureDimensions(src_sky_env));
-    let fw = dim.x / 3.0;
-    let fh = dim.y / 2.0;
+    let dim = max(vec2<f32>(textureDimensions(src_sky_env)), vec2<f32>(1.0));
+    let fw = max(dim.x / 3.0, 1.0);
+    let fh = max(dim.y / 2.0, 1.0);
     let col = face % 3u;
     let row = face / 3u;
-    let fx = f32(col) * fw + fuv.x * (fw - 1.0);
-    let fy = f32(row) * fh + fuv.y * (fh - 1.0);
+    let fx = f32(col) * fw + fuv.x * max(fw - 1.0, 0.0);
+    let fy = f32(row) * fh + fuv.y * max(fh - 1.0, 0.0);
     let x_max = max(min(i32(f32(col + 1u) * fw) - 1, i32(dim.x) - 1), 0);
     let y_max = max(min(i32(f32(row + 1u) * fh) - 1, i32(dim.y) - 1), 0);
     let x0 = clamp(i32(floor(fx)), 0, x_max);
     let y0 = clamp(i32(floor(fy)), 0, y_max);
     let x1 = clamp(x0 + 1, 0, x_max);
     let y1 = clamp(y0 + 1, 0, y_max);
-    let frac_xy = vec2<f32>(fx - f32(x0), fy - f32(y0));
+    let frac_xy = clamp(vec2<f32>(fx - f32(x0), fy - f32(y0)), vec2<f32>(0.0), vec2<f32>(1.0));
     let c00 = textureLoad(src_sky_env, vec2<i32>(x0, y0), 0).rgb;
     let c10 = textureLoad(src_sky_env, vec2<i32>(x1, y0), 0).rgb;
     let c01 = textureLoad(src_sky_env, vec2<i32>(x0, y1), 0).rgb;
     let c11 = textureLoad(src_sky_env, vec2<i32>(x1, y1), 0).rgb;
-    return max(mix(mix(c00, c10, frac_xy.x), mix(c01, c11, frac_xy.x), frac_xy.y), vec3<f32>(0.0));
+    return clamp(mix(mix(c00, c10, frac_xy.x), mix(c01, c11, frac_xy.x), frac_xy.y), vec3<f32>(0.0), vec3<f32>(64.0));
 }
 
 fn sky_fallback(dir: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, amb: vec3<f32>, fog: vec3<f32>) -> vec3<f32> {
@@ -1422,7 +1422,7 @@ fn trace_ssr(
     let max_dist = 240.0;
     let full_dim_f = vec2<f32>(full_dim);
     let inv_full_dim_f = 1.0 / max(full_dim_f, vec2<f32>(1.0));
-    let full_dim_max = full_dim - vec2<i32>(1);
+    let full_dim_max = max(full_dim - vec2<i32>(1), vec2<i32>(0));
     var t = 1.6;
     var prev_t = 0.0;
     var step_len = 1.8;
@@ -1504,9 +1504,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let th = u.extents.w;
     if (gid.x >= tw || gid.y >= th) { return; }
 
-    let inv_t = 1.0 / vec2<f32>(f32(tw), f32(th));
+    let inv_t = 1.0 / max(vec2<f32>(f32(tw), f32(th)), vec2<f32>(1.0));
     let uv = (vec2<f32>(gid.xy) + 0.5) * inv_t;
-    let full_dim = vec2<i32>(textureDimensions(scene_depth));
+    let full_dim = max(vec2<i32>(textureDimensions(scene_depth)), vec2<i32>(1));
     let full_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
     let depth = textureLoad(scene_depth, full_px, 0);
 
@@ -1728,8 +1728,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let zr = textureLoad(scene_depth, px_r, 0);
         let zd = textureLoad(scene_depth, px_d, 0);
         if (zr > 0.00001 && zd > 0.00001) {
-            let uv_r = (vec2<f32>(px_r) + vec2<f32>(0.5)) / vec2<f32>(full_dim);
-            let uv_d = (vec2<f32>(px_d) + vec2<f32>(0.5)) / vec2<f32>(full_dim);
+            let uv_r = (vec2<f32>(px_r) + vec2<f32>(0.5)) / max(vec2<f32>(full_dim), vec2<f32>(1.0));
+            let uv_d = (vec2<f32>(px_d) + vec2<f32>(0.5)) / max(vec2<f32>(full_dim), vec2<f32>(1.0));
             let wr = u.inv_view_projection * vec4<f32>(uv_r.x * 2.0 - 1.0, 1.0 - uv_r.y * 2.0, zr, 1.0);
             let wd = u.inv_view_projection * vec4<f32>(uv_d.x * 2.0 - 1.0, 1.0 - uv_d.y * 2.0, zd, 1.0);
             if (wr.w > 1e-4 && wd.w > 1e-4) {
@@ -1739,7 +1739,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let grad = vec2<f32>(water_depth - dr, water_depth - dd);
             let glen2 = dot(grad, grad);
             if (glen2 > 0.0016) {
-                let inv_g = inverseSqrt(glen2);
+                let inv_g = inverseSqrt(max(glen2, 1e-6));
                 let glen = glen2 * inv_g;
                 shore_dir = grad * inv_g;
                 shore_blend = (1.0 - smoothstep(1.2, 11.0, water_depth)) * smoothstep(0.04, 0.45, glen);
@@ -1850,7 +1850,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let cn = cross(pr_h.xyz / pr_h.w - scene_world, pd_h.xyz / pd_h.w - scene_world);
             let cn2 = dot(cn, cn);
             if (cn2 > 1e-8) {
-                let bed_n = cn * inverseSqrt(cn2);
+                let bed_n = cn * inverseSqrt(max(cn2, 1e-8));
                 let w_tri = abs(bed_n);
                 c_uv = select(
                     select(scene_world.xy, scene_world.zy, w_tri.x > w_tri.z),
@@ -2041,7 +2041,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let plume_n1 = fbm2(hit_pos.xz * 0.85 + ray_dir.xz * 0.65 - vec2<f32>(time * 0.42, time * 0.18));
         let plume_n2 = fbm2(hit_pos.xz * 1.65 + ray_dir.xz * 1.25 - vec2<f32>(time * 0.65, -time * 0.24));
         let sb_c = clamp(splash_boost, 0.0, 1.0);
-        let spray_mist = (sb_c * sqrt(sqrt(max(sb_c, 1e-6)))) * smoothstep(0.28, 0.82, plume_n1 * 0.58 + plume_n2 * 0.42) * u.optics.w * 0.36 * foam_fade;
+        let spray_mist = clamp((sb_c * sqrt(sqrt(max(sb_c, 1e-6)))) * smoothstep(0.28, 0.82, plume_n1 * 0.58 + plume_n2 * 0.42) * u.optics.w * 0.36 * foam_fade, 0.0, 1.0);
         let sp = max(dot(ray_dir, sun_dir), 0.0);
         let spray_fwd = 0.65 + 0.55 * (sp * sp * sp);
         let spray_col = mix(vec3<f32>(0.70, 0.88, 0.88) * max(daylight, 0.16), lit_sun * 0.96 + u.ambient_color.rgb * 0.35, 0.55) * spray_fwd;

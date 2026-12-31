@@ -101,7 +101,7 @@ pub fn dual_lobe_hg(cos_theta: f32, g_forward: f32, g_back: f32, blend: f32) -> 
         let denom = (1.0 + g2 - 2.0 * g * c).max(1e-4);
         let g_c = g.clamp(-0.95, 0.95);
     let g2_c = g_c * g_c;
-    let denom_c = (1.0 + g2_c - 2.0 * g_c * cos_theta.clamp(-1.0, 1.0)).max(1e-4);
+    let denom_c = (1.0 + g2_c - 2.0 * g_c * if cos_theta.is_finite() { cos_theta.clamp(-1.0, 1.0) } else { 0.0 }).max(1e-4);
     let _ = (g2, denom);
     (1.0 - g2_c) / (4.0 * std::f32::consts::PI * denom_c * denom_c.sqrt())
     };
@@ -1151,7 +1151,7 @@ fn perlin_fbm(uvw: vec3<f32>) -> f32 {
 fn bake_shape(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(out_3d);
     if (any(gid >= dims)) { return; }
-    let uvw = (vec3<f32>(gid) + vec3<f32>(0.5)) / vec3<f32>(dims);
+    let uvw = (vec3<f32>(gid) + vec3<f32>(0.5)) / max(vec3<f32>(dims), vec3<f32>(1.0));
     let pf = perlin_fbm(uvw);
     let w1 = tileable_worley(uvw, 4.0);
     let w2 = tileable_worley(uvw, 8.0);
@@ -1159,18 +1159,18 @@ fn bake_shape(@builtin(global_invocation_id) gid: vec3<u32>) {
     let worley_fbm = w1 * 0.625 + w2 * 0.25 + w3 * 0.125;
     // Remap Perlin through inverted Worley for crisp cauliflower cumulus lobes.
     let perlin_worley = clamp((pf - (1.0 - worley_fbm) * 0.35) / max(1.0 - (1.0 - worley_fbm) * 0.35, 0.25), 0.0, 1.0);
-    textureStore(out_3d, vec3<i32>(gid), vec4<f32>(perlin_worley, w1, w2, w3));
+    textureStore(out_3d, vec3<i32>(gid), clamp(vec4<f32>(perlin_worley, w1, w2, w3), vec4<f32>(0.0), vec4<f32>(1.0)));
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn bake_detail(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(out_3d);
     if (any(gid >= dims)) { return; }
-    let uvw = (vec3<f32>(gid) + vec3<f32>(0.5)) / vec3<f32>(dims);
+    let uvw = (vec3<f32>(gid) + vec3<f32>(0.5)) / max(vec3<f32>(dims), vec3<f32>(1.0));
     let w1 = tileable_worley(uvw, 4.0);
     let w2 = tileable_worley(uvw, 8.0);
     let w3 = tileable_worley(uvw, 16.0);
-    textureStore(out_3d, vec3<i32>(gid), vec4<f32>(w1, w2, w3, 1.0));
+    textureStore(out_3d, vec3<i32>(gid), clamp(vec4<f32>(w1, w2, w3, 1.0), vec4<f32>(0.0), vec4<f32>(1.0)));
 }
 
 @group(0) @binding(0) var out_2d: texture_storage_2d<rgba8unorm, write>;
@@ -1179,7 +1179,7 @@ fn bake_detail(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn bake_weather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(out_2d);
     if (any(gid.xy >= dims)) { return; }
-    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(dims);
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / max(vec2<f32>(dims), vec2<f32>(1.0));
     let p = vec3<f32>(uv, 0.17);
     let warp_x = tileable_value(p + vec3<f32>(0.31, 0.12, 0.0), 4.0) - 0.5;
     let warp_y = tileable_value(p + vec3<f32>(0.73, 0.49, 0.0), 4.0) - 0.5;
@@ -1388,10 +1388,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let inv_c = 1.0 / vec2<f32>(f32(cw), f32(ch));
+    let inv_c = 1.0 / max(vec2<f32>(f32(cw), f32(ch)), vec2<f32>(1.0));
     let uv = (vec2<f32>(gid.xy) + 0.5) * inv_c;
-    let full_dim = vec2<i32>(textureDimensions(scene_depth));
-    let full_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let full_dim = max(vec2<i32>(textureDimensions(scene_depth)), vec2<i32>(1));
+    let full_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
     let depth = textureLoad(scene_depth, full_px, 0);
 
     // Reversed-Z: depth > 0.0 means solid geometry sits in front of the sky.
@@ -1713,7 +1713,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let inv_c = 1.0 / vec2<f32>(f32(cw), f32(ch));
+    let inv_c = 1.0 / max(vec2<f32>(f32(cw), f32(ch)), vec2<f32>(1.0));
     let uv = (vec2<f32>(gid.xy) + 0.5) * inv_c;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let prev_clip = u.prev_vp_times_curr_inv * vec4<f32>(ndc, 0.0001, 1.0);
@@ -1734,12 +1734,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Check scene_depth so panning off foreground terrain/trees does not smear sky history.
-    let full_dim = vec2<i32>(textureDimensions(scene_depth));
+    let full_dim = max(vec2<i32>(textureDimensions(scene_depth)), vec2<i32>(1));
     let full_max = max(full_dim - vec2<i32>(1), vec2<i32>(0));
     let depth_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_max);
     let curr_z = textureLoad(scene_depth, depth_px, 0);
     if (curr_z > 0.00001) {
-        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(max(curr.rgb, vec3<f32>(0.0)), clamp(curr.a, 0.0, 1.0)));
+        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(clamp(curr.rgb, vec3<f32>(0.0), vec3<f32>(64.0)), clamp(curr.a, 0.0, 1.0)));
         return;
     }
 
@@ -1867,20 +1867,20 @@ struct CloudUniforms {
 
 @fragment
 fn fs(input: VOut) -> @location(0) vec4<f32> {
-    let full = vec2<i32>(textureDimensions(scene_depth));
-    let full_max = full - vec2<i32>(1);
+    let full = max(vec2<i32>(textureDimensions(scene_depth)), vec2<i32>(1));
+    let full_max = max(full - vec2<i32>(1), vec2<i32>(0));
     let px = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full_max);
     let z = textureLoad(scene_depth, px, 0);
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (z <= 0.00001) {
-        let s0 = max(textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0), vec4<f32>(0.0));
+        let s0 = clamp(textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0), vec4<f32>(0.0), vec4<f32>(64.0));
         if (s0.a > 0.002) {
             // 4-tap edge-aware bilateral upsample only on actual cloud pixels (skips 8 taps on clear sky).
-            let cdim = vec2<f32>(textureDimensions(cloud_tex));
+            let cdim = max(vec2<f32>(textureDimensions(cloud_tex)), vec2<f32>(1.0));
             let texel = 1.0 / max(cdim, vec2<f32>(1.0));
             let uv_max = vec2<f32>(1.0);
-            let s1 = textureSampleLevel(cloud_tex, linear_samp, min(input.uv + vec2<f32>(texel.x, 0.0), uv_max), 0.0);
-            let s2 = textureSampleLevel(cloud_tex, linear_samp, max(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0)), 0.0);
+            let s1 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0);
+            let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0);
             let s3 = textureSampleLevel(cloud_tex, linear_samp, min(input.uv + vec2<f32>(0.0, texel.y), uv_max), 0.0);
             let s4 = textureSampleLevel(cloud_tex, linear_samp, max(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0)), 0.0);
             let w1 = exp(-abs(s1.a - s0.a) * 14.0);

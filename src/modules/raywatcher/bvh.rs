@@ -225,9 +225,9 @@ impl RaySlabs {
 
     fn new(dir: Vec3) -> Self {
         let parallel = [
-            dir.x.abs() < Self::PARALLEL_EPSILON,
-            dir.y.abs() < Self::PARALLEL_EPSILON,
-            dir.z.abs() < Self::PARALLEL_EPSILON,
+            !dir.x.is_finite() || dir.x.abs() < Self::PARALLEL_EPSILON,
+            !dir.y.is_finite() || dir.y.abs() < Self::PARALLEL_EPSILON,
+            !dir.z.is_finite() || dir.z.abs() < Self::PARALLEL_EPSILON,
         ];
         Self {
             inv_dir: Vec3::new(
