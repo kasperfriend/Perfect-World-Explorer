@@ -797,6 +797,13 @@ impl Raywatcher {
                 .text("Water blue tint")
                 .step_by(0.02),
             );
+            ui.checkbox(
+                &mut settings.volumetric_water_curl_waves,
+                "3D curling wave barrels",
+            )
+            .on_hover_text(
+                "Raymarched 3D overhanging curling wave tubes with foam and spray along breaking shorelines. Disable for lower GPU cost.",
+            );
         });
         ui.heading("Canopy-transmittance volumetric fog");
         ui.checkbox(
@@ -1264,6 +1271,12 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
+            "volumetric_water_curl_waves={}",
+            u8::from(self.settings.volumetric_water_curl_waves)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
             "canopy_fog_enabled={}",
             u8::from(self.settings.canopy_fog_enabled)
         )
@@ -1502,6 +1515,9 @@ impl Raywatcher {
         }
         if let Some(v) = get("volumetric_water_blue_tint").and_then(|v| v.parse().ok()) {
             s.volumetric_water_blue_tint = v;
+        }
+        if let Some(v) = get("volumetric_water_curl_waves").and_then(|v| v.parse::<u8>().ok()) {
+            s.volumetric_water_curl_waves = v != 0;
         }
         if let Some(v) = get("canopy_fog_enabled").and_then(parse_flag) {
             s.canopy_fog_enabled = v;

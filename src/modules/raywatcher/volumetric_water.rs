@@ -910,7 +910,8 @@ mod gpu {
                     count as u32,
                     quality.detail_level(),
                     u32::from(raster_copy_view.is_some()),
-                    u32::from(settings.effects.reflections),
+                    u32::from(settings.effects.reflections)
+                        | (u32::from(settings.volumetric_water_curl_waves) << 1),
                 ],
                 water_planes,
                 water_heights,
@@ -1450,6 +1451,41 @@ fn bubble_particles(p: vec2<f32>, time: f32, coverage: f32) -> f32 {
     return saturate(acc);
 }
 
+// True 3D overhanging curling wave barrel SDF evaluated along breaking shore fronts.
+// Returns signed distance to a plunging hollow crescent arch curving shoreward above water_y.
+fn curl_barrel_sdf(
+    p: vec3<f32>,
+    water_y: f32,
+    shore_dir: vec2<f32>,
+    barrel_h: f32,
+    time: f32,
+) -> f32 {
+    let s_perp = vec2<f32>(-shore_dir.y, shore_dir.x);
+    let across = dot(p.xz, s_perp);
+    // Organic lateral break modulation so waves form finite plunging sections, not infinite straight pipes.
+    let section = fbm2(vec2<f32>(across * 0.085, time * 0.045));
+    let section_mask = smoothstep(0.32, 0.72, section);
+    if (section_mask <= 0.01) { return 4.0; }
+    let h = max(barrel_h * section_mask, 0.05);
+    let warp_s = (grad_noise(vec2<f32>(across * 0.19, time * 0.12)) - 0.5) * 2.8;
+    // Repeating shore-aligned barrel front spacing.
+    let along = dot(p.xz, shore_dir) + time * 5.2 + warp_s;
+    let period = 18.0;
+    let u_phase = fract(along / period) * period - period * 0.5;
+    let y_rel = p.y - water_y;
+
+    // Arch center curves shoreward as height rises, forming a real overhanging circular lip & hollow tunnel.
+    let arch_r = h * 0.62;
+    let tube_center = vec2<f32>(0.0, arch_r * 0.92);
+    let rel = vec2<f32>(u_phase, y_rel) - tube_center;
+    let ang = atan2(rel.y, rel.x);
+    // Keep only the plunging crescent arc (curving over toward shore, open hollow underneath).
+    let dist_ring = abs(length(rel) - arch_r) - h * 0.24;
+    let arc_cut = max(rel.y + arch_r * 0.52, -rel.x - arch_r * 0.95);
+    let arch_trim = smoothstep(-0.35, 0.55, sin(ang * 0.5 + 0.55)) * h * 0.28;
+    return max(dist_ring + arch_trim * 0.15, -arc_cut);
+}
+
 fn eval_waves_gerstner(
     xz: vec2<f32>,
     w_amp: f32,
@@ -1765,7 +1801,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let water_count = min(u.flags.x, 16u);
-    let reflections_enabled = u.flags.w != 0u;
+    let reflections_enabled = (u.flags.w & 1u) != 0u;
+    let curl_waves_enabled = (u.flags.w & 2u) != 0u;
     let time = u.params.y;
     let clarity = max(u.optics.y, 0.1);
     let brightness = clamp(u.color.x, 0.1, 2.0);
@@ -2257,6 +2294,56 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let spray_fwd = 0.74 + 0.58 * (sp * sp * sp);
         let spray_col = mix(vec3<f32>(0.82, 0.94, 0.96) * max(daylight, 0.18), lit_sun * 1.05 + u.ambient_color.rgb * 0.36, 0.60) * spray_fwd;
         final_col += spray_col * spray_a * 0.92;
+    }
+
+    // Optional 3D raymarched overhanging curling wave barrels along breaking shore fronts.
+    if (curl_waves_enabled && shore_prox > 0.12 && best_t < 110.0 && water_depth > 0.35 && water_depth < 14.0 && wave_h > 0.08) {
+        let barrel_h = clamp(wave_h * (1.25 + 1.15 * shore_prox), 0.35, 2.85);
+        let t_start = max(best_t - barrel_h * 3.8, 0.15);
+        let t_end = best_t + barrel_h * 0.35;
+        let march_dt = (t_end - t_start) / 14.0;
+        var hit_b = false;
+        var b_pos = hit_pos;
+        var tm = t_start;
+        for (var bi: i32 = 0; bi < 14; bi = bi + 1) {
+            let pm = eye + ray_dir * tm;
+            let bd = curl_barrel_sdf(pm, best_y, shore_dir, barrel_h, time);
+            if (bd < 0.06) {
+                b_pos = pm;
+                hit_b = true;
+                break;
+            }
+            tm += max(bd * 0.72, march_dt);
+            if (tm > t_end) { break; }
+        }
+        if (hit_b) {
+            let eps_b = 0.08;
+            let d_c = curl_barrel_sdf(b_pos, best_y, shore_dir, barrel_h, time);
+            let bn_raw = vec3<f32>(
+                curl_barrel_sdf(b_pos + vec3<f32>(eps_b, 0.0, 0.0), best_y, shore_dir, barrel_h, time) - d_c,
+                curl_barrel_sdf(b_pos + vec3<f32>(0.0, eps_b, 0.0), best_y, shore_dir, barrel_h, time) - d_c,
+                curl_barrel_sdf(b_pos + vec3<f32>(0.0, 0.0, eps_b), best_y, shore_dir, barrel_h, time) - d_c,
+            );
+            let bn = bn_raw * inverseSqrt(max(dot(bn_raw, bn_raw), 1e-8));
+            let b_h = saturate((b_pos.y - best_y) / max(barrel_h, 0.1));
+            let b_ndotl = max(dot(bn, sun_dir), 0.0);
+            let b_fresnel = fresnel_water(max(dot(bn, v), 0.001));
+            // Shadowed deep sapphire barrel interior vs luminous backlit turquoise curling face.
+            let b_inner = vec3<f32>(0.008, 0.085, 0.165) * max(daylight, 0.16);
+            let b_glow = vec3<f32>(0.03, 0.56, 0.58) * max(daylight, 0.18) * (0.45 + 0.85 * b_h);
+            var b_col = mix(b_inner, b_glow, smoothstep(0.18, 0.88, b_h * 0.72 + b_ndotl * 0.45));
+            let b_sky = sky_fallback(reflect(ray_dir, bn), sun_dir, lit_sun, u.ambient_color.rgb, u.fog_color.rgb);
+            b_col = mix(b_col, b_sky, b_fresnel * 0.52);
+            // Sculpted frothy crest cap + bursting spray droplets along the top curling lip.
+            let b_froth = fbm4(b_pos.xz * 2.1 + vec2<f32>(time * 0.25, -time * 0.18) + b_pos.y * 1.4);
+            let lip_mask = smoothstep(0.56, 0.90, b_h) * smoothstep(0.26, 0.70, b_froth) * u.optics.w;
+            let b_foam_col = mix(vec3<f32>(0.32, 0.50, 0.66) * max(daylight, 0.20), vec3<f32>(0.96, 0.98, 1.0) * max(daylight, 0.24), smoothstep(0.15, 0.78, b_ndotl * 0.75 + b_froth * 0.35));
+            b_col = mix(b_col, b_foam_col, saturate(lip_mask * 1.25));
+            let b_drops = bubble_particles(b_pos.xz * 8.5 + vec2<f32>(b_pos.y * 4.2, -time * 0.9), time * 1.4, smoothstep(0.45, 0.95, b_h));
+            b_col += (lit_sun * 0.95 + vec3<f32>(0.82, 0.95, 0.98) * max(daylight, 0.18)) * b_drops * smoothstep(0.48, 0.92, b_h) * 0.55 * u.optics.w;
+            let b_blend = smoothstep(0.12, 0.45, shore_prox) * (1.0 - smoothstep(75.0, 110.0, best_t));
+            final_col = mix(final_col, b_col, b_blend * 0.92);
+        }
     }
 
     // Smooth distance-aware grazing Fresnel & horizon fog blend (eliminates bright horizon shimmer lines).

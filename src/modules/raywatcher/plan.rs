@@ -457,6 +457,7 @@ pub struct Settings {
     pub volumetric_water_brightness: f32,
     /// Blueness/tint balance (0 = natural olive-slate river, 1 = balanced, 2 = vivid blue).
     pub volumetric_water_blue_tint: f32,
+    pub volumetric_water_curl_waves: bool,
 }
 
 /// Convert a camera-light warmness slider value (`-1.0` hot red .. `0.0` white .. `+1.0` cold blue)
@@ -539,6 +540,7 @@ impl Default for Settings {
             volumetric_water_sss: 0.9,
             volumetric_water_brightness: 0.78,
             volumetric_water_blue_tint: 0.62,
+            volumetric_water_curl_waves: true,
         }
     }
 }
