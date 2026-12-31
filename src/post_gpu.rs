@@ -100,6 +100,7 @@ fn bump_bilinear(uv:vec2<f32>)->vec2<f32> {
 }
 fn depth_contact_ao_raw(px:vec2<i32>, size:vec2<i32>, z0:f32, far:f32, r:i32)->f32 {
  var occ=0.;
+ var bent_dir=vec2<f32>(0.,0.);
  let offs=array<vec2<i32>,8>(
    vec2<i32>( r, 0), vec2<i32>(-r, 0), vec2<i32>(0,  r), vec2<i32>(0, -r),
    vec2<i32>( r, r), vec2<i32>(-r, r), vec2<i32>(r, -r), vec2<i32>(-r,-r)
@@ -111,9 +112,14 @@ fn depth_contact_ao_raw(px:vec2<i32>, size:vec2<i32>, z0:f32, far:f32, r:i32)->f
    let dz=z0-zk;
    if dz>0.03 && dz<1.85 {
      occ=occ+smoothstep(0.03,0.45,dz)*(1.-smoothstep(0.85,1.85,dz));
+   } else {
+     // Accumulate unoccluded neighbor direction as a screen-space bent-normal proxy.
+     bent_dir=bent_dir+normalize(vec2<f32>(offs[k]));
    }
  }
- return occ*0.125;
+ // Favor open skyward directions (negative screen Y) for natural directional fill in alleys.
+ let sky_open=clamp((-bent_dir.y)*0.08+0.5,0.35,0.85);
+ return (occ*0.125)*mix(1.08,0.78,sky_open);
 }
 // Depth-aware bilateral cross-filtered contact occlusion to avoid silhouette bleed.
 fn depth_contact_ao(uv:vec2<f32>, strength:f32)->f32 {

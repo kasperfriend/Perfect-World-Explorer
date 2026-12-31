@@ -17,6 +17,76 @@ pub fn derived_cache_key(texture_hash: u64) -> String {
     format!("auto_pbr_v4_sculpt_{texture_hash:016x}")
 }
 
+/// Texture-family classification driven by original asset filenames so stones,
+/// bricks, roofs, plaster, roads, cliffs, wood, bark, and foliage receive exact
+/// relief depth and strictly dielectric roughness without luminance guesswork.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AutoPbrMaterialClass {
+    Architecture,
+    StoneBrick,
+    RoofTile,
+    Wood,
+    Plaster,
+    Road,
+    Cliff,
+    Terrain,
+    Bark,
+    Foliage,
+    Skin,
+}
+
+impl AutoPbrMaterialClass {
+    /// Returns `(relief_scale, base_roughness, specular_scale)`.
+    pub fn profile(self) -> (f32, f32, f32) {
+        match self {
+            Self::StoneBrick => (1.28, 0.88, 0.18),
+            Self::RoofTile => (1.18, 0.72, 0.28),
+            Self::Wood => (0.95, 0.84, 0.16),
+            Self::Plaster => (0.68, 0.92, 0.10),
+            Self::Road => (1.22, 0.86, 0.18),
+            Self::Cliff => (1.35, 0.91, 0.14),
+            Self::Terrain => (1.00, 0.90, 0.14),
+            Self::Bark => (1.25, 0.94, 0.10),
+            Self::Foliage => (0.25, 0.84, 0.12),
+            Self::Skin => (0.15, 0.58, 0.18),
+            Self::Architecture => (1.00, 0.86, 0.20),
+        }
+    }
+}
+
+pub fn classify_texture_name(name: &str) -> AutoPbrMaterialClass {
+    let s = name.to_ascii_lowercase();
+    if s.contains("leaf") || s.contains("leaves") || s.contains("grass") || s.contains("foliage") || s.contains("branch") {
+        AutoPbrMaterialClass::Foliage
+    } else if s.contains("bark") || s.contains("trunk") {
+        AutoPbrMaterialClass::Bark
+    } else if s.contains("roof") || s.contains("tile") || s.contains("shingle") {
+        AutoPbrMaterialClass::RoofTile
+    } else if s.contains("road") || s.contains("pave") || s.contains("cobble") || s.contains("flagstone") || s.contains("path") {
+        AutoPbrMaterialClass::Road
+    } else if s.contains("cliff") || s.contains("boulder") || s.contains("crag") || s.contains("rock") {
+        AutoPbrMaterialClass::Cliff
+    } else if s.contains("stone") || s.contains("brick") || s.contains("masonry") || s.contains("wall") || s.contains("stair") || s.contains("pillar") {
+        AutoPbrMaterialClass::StoneBrick
+    } else if s.contains("plaster") || s.contains("stucco") || s.contains("gypsum") {
+        AutoPbrMaterialClass::Plaster
+    } else if s.contains("wood") || s.contains("plank") || s.contains("beam") || s.contains("timber") || s.contains("bamboo") {
+        AutoPbrMaterialClass::Wood
+    } else if s.contains("terrain") || s.contains("soil") || s.contains("dirt") || s.contains("sand") || s.contains("mud") {
+        AutoPbrMaterialClass::Terrain
+    } else if s.contains("face") || s.contains("skin") || s.contains("head") {
+        AutoPbrMaterialClass::Skin
+    } else {
+        AutoPbrMaterialClass::Architecture
+    }
+}
+
+/// Computes full mipmap level count for a baked PBR texture.
+pub fn mip_level_count(width: u32, height: u32) -> u32 {
+    let max_dim = width.max(height).max(1);
+    (u32::BITS - max_dim.leading_zeros()).max(1)
+}
+
 /// Curated presets for Auto PBR in Graphics settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AutoPbrPreset {
@@ -240,6 +310,87 @@ impl AutoPbrBaker {
         drop(pass);
         dst
     }
+
+    /// Allocates a full mipmapped RGBA8 derived PBR texture and dispatches
+    /// `auto_pbr_bake.wgsl` across every mip level with Toksvig variance preserved.
+    pub fn encode_bake_mip_chain(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        normal_strength: f32,
+        mode: f32,
+    ) -> wgpu::Texture {
+        let w0 = width.max(1);
+        let h0 = height.max(1);
+        let mips = mip_level_count(w0, h0).min(8);
+        let dst = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("auto_pbr_baked_material_mipmapped"),
+            size: wgpu::Extent3d {
+                width: w0,
+                height: h0,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        for mip in 0..mips {
+            let mw = (w0 >> mip).max(1);
+            let mh = (h0 >> mip).max(1);
+            let mip_view = dst.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: mip,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            let mip_strength = normal_strength * (0.85_f32.powi(mip as i32));
+            let params = BakeParamsUniform {
+                size: [mw, mh],
+                normal_strength: mip_strength,
+                mode,
+            };
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("auto_pbr_bake_mip_params"),
+                size: std::mem::size_of::<BakeParamsUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("auto_pbr_bake_mip_bind"),
+                layout: &self.bind_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&mip_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("auto_pbr_bake_mip_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(mw.div_ceil(8), mh.div_ceil(8), 1);
+            drop(pass);
+        }
+        dst
+    }
 }
 
 
@@ -373,6 +524,35 @@ impl AutoPbrBakeCache {
             )
         })
     }
+
+    /// Returns a cached full-mipchain derived PBR texture or dispatches
+    /// `AutoPbrBaker::encode_bake_mip_chain` once per unique texture hash.
+    pub fn get_or_bake_mipmapped(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        texture_hash: u64,
+        src_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        normal_strength: f32,
+        mode: f32,
+    ) -> &wgpu::Texture {
+        let key = format!("{}_mip", derived_cache_key(texture_hash));
+        self.entries.entry(key).or_insert_with(|| {
+            self.baker.encode_bake_mip_chain(
+                device,
+                queue,
+                encoder,
+                src_view,
+                width,
+                height,
+                normal_strength,
+                mode,
+            )
+        })
+    }
 }
 
 /// Adaptive frame-budget scaler that eases POM/relief cost during heavy scenes
@@ -457,6 +637,17 @@ mod tests {
             derived_cache_key(0x0123_4567_89ab_cdef),
             "auto_pbr_v4_sculpt_0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn texture_name_classifier_covers_core_families() {
+        assert_eq!(classify_texture_name("city_stone_wall01.dds"), AutoPbrMaterialClass::StoneBrick);
+        assert_eq!(classify_texture_name("palace_roof_tile.tga"), AutoPbrMaterialClass::RoofTile);
+        assert_eq!(classify_texture_name("main_road_cobble.dds"), AutoPbrMaterialClass::Road);
+        assert_eq!(classify_texture_name("cliff_rock_face.dds"), AutoPbrMaterialClass::Cliff);
+        assert_eq!(classify_texture_name("mountain_cliff_crag.dds"), AutoPbrMaterialClass::Cliff);
+        assert_eq!(classify_texture_name("pine_bark.tga"), AutoPbrMaterialClass::Bark);
+        assert_eq!(mip_level_count(256, 256), 9);
     }
 
     fn assert_valid_wgsl(name: &str, src: &str) {

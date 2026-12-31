@@ -145,8 +145,24 @@ fn apbr_safe_norm(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return fallback;
 }
 
-// Active debug view channel decoded by apbr_unpack (0=final, 1=normals, 2=cavity, 3=roughness, 4=self-shadow).
+// Active debug view channel decoded by apbr_unpack (0=final, 1=normals, 2=cavity, 3=roughness, 4=self-shadow, 5=split).
 var<private> apbr_debug_view: u32 = 0u;
+// Optional screen-space X coordinate (pixels) for locked vertical split-screen wipe.
+var<private> apbr_frag_x: f32 = -1.0;
+
+// Close-range procedural detail normal perturbation for horizontal stone roads and paving
+// so low-res 2005 flagstones retain tactile grit right next to the camera.
+fn apbr_paving_detail_normal(n: vec3<f32>, n_geo: vec3<f32>, world_pos: vec3<f32>, dist: f32, strength: f32) -> vec3<f32> {
+    if n_geo.y < 0.82 || dist > 18.0 || strength <= 0.001 {
+        return n;
+    }
+    let fade = (1.0 - smoothstep(4.0, 18.0, dist)) * smoothstep(0.82, 0.94, n_geo.y);
+    let p = world_pos.xz * 7.5;
+    let dx = cos(p.x * 1.31 + sin(p.y * 0.97)) * 0.5 + cos(p.x * 3.17 - p.y * 2.13) * 0.5;
+    let dz = sin(p.y * 1.29 - cos(p.x * 1.07)) * 0.5 + sin(p.y * 2.91 + p.x * 2.41) * 0.5;
+    let perturb = vec3<f32>(dx, 0.0, dz) * (0.095 * strength * fade);
+    return apbr_safe_norm(n + perturb, n);
+}
 
 // Continuous distance LOD cross-fade weights:
 //   x = vertex displacement weight (0..28m)
@@ -291,7 +307,10 @@ fn apbr_apply_debug_view(
         return vec3<f32>(s);
     }
     if debug_mode == 5u {
-        // World-space repeating split-screen comparison band (Original | Auto PBR).
+        // Locked screen-space vertical split-screen wipe (Original | Auto PBR) when frag_x is set.
+        if apbr_frag_x >= 0.0 {
+            return select(base_lit, final_col, apbr_frag_x > 640.0);
+        }
         let side = fract((world_pos.x + world_pos.z) * 0.04);
         return select(base_lit, final_col, side > 0.5);
     }
@@ -739,7 +758,8 @@ fn apbr_shade_sculpt(
     let l = apbr_safe_norm(sun_dir_raw, vec3<f32>(0.35, 0.85, 0.25));
     let n_geo = apbr_safe_norm(base_n, vec3<f32>(0.0, 1.0, 0.0));
     let n_bevel = apbr_bevel_rolloff(apbr_safe_norm(perturbed_n, n_geo), n_geo, cavity, edge_strength, mode);
-    let n = select(n_bevel, apbr_macro_normal(n_bevel, world_pos, dist, params.y * 0.85), mode < 1.5);
+    let n_macro = select(n_bevel, apbr_macro_normal(n_bevel, world_pos, dist, params.y * 0.85), mode < 1.5);
+    let n = select(n_macro, apbr_paving_detail_normal(n_macro, n_geo, world_pos, dist, params.y), mode < 1.5);
 
     let micro_g = apbr_micro_grain(world_pos, dist, mode);
     let patina_albedo = apbr_edge_wear(apbr_crevice_patina(albedo, n_geo, cavity, local_var, mode), cavity, mode);
@@ -780,7 +800,10 @@ fn apbr_shade_sculpt(
     let r_mod = 1.0 + relief_delta * mix(0.72, 1.0, daylight);
     // Warm sunlit bevel lift on raised edges facing the sun.
     let bevel_lift = max(ndl - ndl_geo, 0.0) * 0.16 * params.y * max(daylight, 0.15) * clamp(1.0 - dist / 260.0, 0.0, 1.0);
-    let diffuse_scale = r_mod * ao * wet_darken * pom_occ * clamp(dir_shadow, 0.58, 1.0);
+    // AO-aware directional sun wrapping: keep crevice AO strong on ambient while letting
+    // direct grazing sunlight skim raised stone edges without smudging flagstones.
+    let direct_ao = mix(ao, 1.0, ndl_geo * 0.45);
+    let diffuse_scale = r_mod * direct_ao * wet_darken * pom_occ * clamp(dir_shadow, 0.58, 1.0);
     let diffuse_base = base_lit * diffuse_scale * mix(1.0, 0.78, metallic) + sun_color * albedo * bevel_lift;
 
     // Restrained Cook-Torrance GGX specular (matte stone/walls stay calm & natural).

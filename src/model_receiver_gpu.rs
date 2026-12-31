@@ -2955,7 +2955,7 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
    for (var msi=1u; msi<=4u; msi=msi+1u) {
     let mst=f32(msi)*0.25;
     let msh=apbr_height_profile(apbr_luma(textureSampleLevel(image,image_sampler,m_uv-ms_ray*mst,m_layer,0.).rgb),0.);
-    ms_occ=max(ms_occ,clamp((msh-ms_bh-mst*0.18)*1.75,0.,1.));
+    let mdh=max(msh-ms_bh-mst*0.16,0.);let m_soft=mix(2.1,0.95,clamp(mdh*1.6,0.,1.));ms_occ=max(ms_occ,clamp(mdh*m_soft,0.,1.));
    }
    m_dsh=min(m_dsh,1.-ms_occ*0.32*ms_fade);
   }
