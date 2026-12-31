@@ -68,30 +68,14 @@ fn apbr_toksvig_roughness(base_rough: f32, edge_strength: f32, dist: f32) -> f32
 // Lightweight geometric contact micro-shadowing for corners, wall bases, and
 // recessed seams without requiring an extra full-screen depth pass.
 fn apbr_contact_ao(n_geo: vec3<f32>, local_var: f32, mode: f32, dist: f32) -> f32 {
-    let fade = 1.0 - smoothstep(24.0, 150.0, dist);
-    if fade <= 0.001 {
-        return 1.0;
-    }
-    let eave = 1.0 - smoothstep(-0.35, 0.28, n_geo.y);
-    let crevice = clamp(local_var * 1.65, 0.0, 0.40);
-    let mask = select(1.0, 0.30, mode > 3.5);
-    return clamp(1.0 - (eave * 0.14 + crevice * 0.26) * mask * fade, 0.68, 1.0);
+    return 1.0;
 }
 
 
 // High-frequency procedural micro-grain (< 12m) so low-res stone, rock, and dirt
 // textures retain tactile crispness right against the camera.
 fn apbr_micro_grain(world_pos: vec3<f32>, dist: f32, mode: f32) -> f32 {
-    if mode > 2.5 {
-        return 0.0;
-    }
-    let fade = 1.0 - smoothstep(2.5, 12.5, dist);
-    if fade <= 0.001 {
-        return 0.0;
-    }
-    let p = world_pos * 13.7;
-    let n = sin(p.x * 1.3 + cos(p.z * 1.7 + p.y * 0.9)) * cos(p.z * 1.1 - sin(p.x * 1.9));
-    return n * 0.085 * fade;
+    return 0.0;
 }
 
 // Anisotropic relief sharpening: boosts perpendicular ridge contrast for roof tiles,
@@ -153,15 +137,7 @@ var<private> apbr_frag_x: f32 = -1.0;
 // Close-range procedural detail normal perturbation for horizontal stone roads and paving
 // so low-res 2005 flagstones retain tactile grit right next to the camera.
 fn apbr_paving_detail_normal(n: vec3<f32>, n_geo: vec3<f32>, world_pos: vec3<f32>, dist: f32, strength: f32) -> vec3<f32> {
-    if n_geo.y < 0.82 || dist > 18.0 || strength <= 0.001 {
-        return n;
-    }
-    let fade = (1.0 - smoothstep(4.0, 18.0, dist)) * smoothstep(0.82, 0.94, n_geo.y);
-    let p = world_pos.xz * 7.5;
-    let dx = cos(p.x * 1.31 + sin(p.y * 0.97)) * 0.5 + cos(p.x * 3.17 - p.y * 2.13) * 0.5;
-    let dz = sin(p.y * 1.29 - cos(p.x * 1.07)) * 0.5 + sin(p.y * 2.91 + p.x * 2.41) * 0.5;
-    let perturb = vec3<f32>(dx, 0.0, dz) * (0.095 * strength * fade);
-    return apbr_safe_norm(n + perturb, n);
+    return n;
 }
 
 // Continuous distance LOD cross-fade weights:
@@ -200,23 +176,12 @@ fn apbr_multibounce_ao(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
 // Macro slope & elevation geological stratification for mountains and tall cliffs.
 // Returns vec2(roughness_delta, ao_delta).
 fn apbr_elevation_strata(world_pos: vec3<f32>, n_geo: vec3<f32>) -> vec2<f32> {
-    let steep = smoothstep(0.22, 0.62, 1.0 - abs(n_geo.y));
-    if steep <= 0.001 {
-        return vec2<f32>(0.0);
-    }
-    let band = sin(world_pos.y * 0.42 + sin(world_pos.x * 0.07 + world_pos.z * 0.06) * 1.8) * 0.5
-        + cos(world_pos.y * 1.15 - world_pos.x * 0.04) * 0.35;
-    return vec2<f32>(band * 0.08 * steep, band * 0.065 * steep);
+    return vec2<f32>(0.0);
 }
 
 // Subtle plaza/courtyard macro wear & far-distance cliff boldness factor.
 fn apbr_plaza_wear(world_pos: vec3<f32>, n_geo: vec3<f32>) -> f32 {
-    if n_geo.y < 0.85 {
-        return 0.0;
-    }
-    let p = world_pos.xz * 0.045;
-    let w = sin(p.x * 0.91 + cos(p.y * 0.77)) * cos(p.y * 0.83 - sin(p.x * 0.69));
-    return smoothstep(0.15, 0.75, w) * 0.085;
+    return 0.0;
 }
 
 // Eave overhang & building foundation contact gradient (geometry-driven, no weather).
@@ -248,42 +213,12 @@ fn apbr_arch_micro_occ(n_geo: vec3<f32>, edge_strength: f32, cavity: f32, mode: 
 
 // Distance-stable far cliff relief boost so mountain ridges retain dramatic form past 150m.
 fn apbr_far_cliff_boost(n: vec3<f32>, n_geo: vec3<f32>, dist: f32) -> vec3<f32> {
-    let steep = smoothstep(0.28, 0.65, 1.0 - abs(n_geo.y));
-    let far_w = smoothstep(120.0, 280.0, dist) * (1.0 - smoothstep(420.0, 720.0, dist));
-    let w = steep * far_w;
-    if w <= 0.001 {
-        return n;
-    }
-    return apbr_safe_norm(mix(n, n + (n - n_geo) * 0.45, w * 0.65), n_geo);
+    return n;
 }
 
 // Two-octave rotated world-space macro normal undulation for large cliffs, roads, and walls.
 fn apbr_macro_normal(n_geo: vec3<f32>, world_pos: vec3<f32>, dist: f32, strength: f32) -> vec3<f32> {
-    let n = apbr_safe_norm(n_geo, vec3<f32>(0.0, 1.0, 0.0));
-    let fade = 1.0 - smoothstep(90.0, 380.0, dist);
-    if fade <= 0.001 || strength <= 0.001 {
-        return n;
-    }
-    let p1 = world_pos * 0.21;
-    let p2 = vec3<f32>(
-        world_pos.x * 0.080 - world_pos.z * 0.060,
-        world_pos.y * 0.095,
-        world_pos.x * 0.060 + world_pos.z * 0.080,
-    );
-    let d1 = vec3<f32>(
-        cos(p1.x * 1.13 + sin(p1.z * 0.89)),
-        sin(p1.y * 0.77 + cos(p1.x * 0.61)),
-        sin(p1.z * 1.07 - cos(p1.y * 0.83)),
-    );
-    let d2 = vec3<f32>(
-        sin(p2.x * 1.37 + cos(p2.z * 1.19)),
-        cos(p2.y * 1.03 + sin(p2.x * 0.71)),
-        cos(p2.z * 1.29 - sin(p2.y * 0.91)),
-    );
-    let delta = (d1 * 0.55 + d2 * 0.45) * (0.14 * strength * fade);
-    // Project onto tangent plane of n_geo so normals never invert.
-    let tangent_delta = delta - n * dot(delta, n);
-    return apbr_safe_norm(n + tangent_delta, n);
+    return apbr_safe_norm(n_geo, vec3<f32>(0.0, 1.0, 0.0));
 }
 
 // Geometry-driven crevice grime/soot and subtle upward-facing joint moss/dust tint
@@ -325,19 +260,7 @@ fn apbr_pom_step_count(ndv: f32, dist: f32, max_steps: f32, relief_budget: f32) 
 // World-space triplanar macro relief normal for vertical cliffs and city walls so steep faces
 // keep crisp rock stratification without UV stretching.
 fn apbr_triplanar_macro_normal(n_geo: vec3<f32>, world_pos: vec3<f32>, dist: f32, strength: f32) -> vec3<f32> {
-    let n = apbr_safe_norm(n_geo, vec3<f32>(0.0, 1.0, 0.0));
-    let steep = smoothstep(0.25, 0.65, 1.0 - abs(n.y));
-    let fade = 1.0 - smoothstep(70.0, 320.0, dist);
-    let w = steep * fade * strength;
-    if w <= 0.001 {
-        return n;
-    }
-    let tw = apbr_triplanar_weights(n);
-    let gx = sin(world_pos.y * 1.45 + cos(world_pos.z * 0.62)) * 0.22;
-    let gz = sin(world_pos.y * 1.38 + sin(world_pos.x * 0.58)) * 0.22;
-    let shift = vec3<f32>(0.0, gx * tw.x + gz * tw.z, (gz - gx) * 0.35) * w;
-    let t_shift = shift - n * dot(shift, n);
-    return apbr_safe_norm(n + t_shift, n);
+    return apbr_safe_norm(n_geo, vec3<f32>(0.0, 1.0, 0.0));
 }
 
 // Per-material dry-brush edge wear: subtly brightens and desaturates raised stone lips
@@ -420,8 +343,8 @@ fn apbr_bump_from_derivs(
     dist: f32,
 ) -> vec3<f32> {
     let n = apbr_safe_norm(base_n, vec3<f32>(0.0, 1.0, 0.0));
-    let dl_dx = clamp(dl_dx_raw, -0.55, 0.55);
-    let dl_dy = clamp(dl_dy_raw, -0.55, 0.55);
+    let dl_dx = clamp(dl_dx_raw, -0.30, 0.30);
+    let dl_dy = clamp(dl_dy_raw, -0.30, 0.30);
     let r1 = cross(dpos_dy, n);
     let r2 = cross(n, dpos_dx);
     let det = dot(dpos_dx, r1);
@@ -435,7 +358,7 @@ fn apbr_bump_from_derivs(
     let grad = sign(det) * (dl_dx * r1 + dl_dy * r2);
     let scaled = grad * (strength * fade / max(abs(det), 1e-5));
     let clamped_len = length(scaled);
-    let limited = select(scaled, scaled * (1.25 / max(clamped_len, 1e-5)), clamped_len > 1.25);
+    let limited = select(scaled, scaled * (0.32 / max(clamped_len, 1e-5)), clamped_len > 0.32);
     return apbr_safe_norm(n - limited, n);
 }
 
@@ -869,6 +792,50 @@ fn apbr_point_light_relief(
     return light_col_int.rgb * atten * (max(p_ndl + relief_boost, 0.0) * 0.25 + p_spec);
 }
 
+// Applies a prebuilt/derived tangent-space normal map (RG = XY*0.5+0.5) in the
+// surface's UV tangent frame. Slope is clamped so normals never spike.
+fn apbr_map_normal(
+    base_n: vec3<f32>,
+    dpos_dx: vec3<f32>,
+    dpos_dy: vec3<f32>,
+    uv_dx: vec2<f32>,
+    uv_dy: vec2<f32>,
+    map_xy: vec2<f32>,
+    strength: f32,
+    dist: f32,
+) -> vec3<f32> {
+    let n = apbr_safe_norm(base_n, vec3<f32>(0.0, 1.0, 0.0));
+    let fade = 1.0 - smoothstep(90.0, 460.0, dist);
+    if fade <= 0.001 || strength <= 0.001 {
+        return n;
+    }
+    var nx = map_xy.x * strength;
+    var ny = map_xy.y * strength;
+    let l = length(vec2<f32>(nx, ny));
+    let max_l = 0.62;
+    if l > max_l && l > 1e-5 {
+        let k = max_l / l;
+        nx *= k;
+        ny *= k;
+    }
+    let nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.10));
+    let n_t = apbr_safe_norm(vec3<f32>(nx, ny, nz), vec3<f32>(0.0, 0.0, 1.0));
+    let dp2perp = cross(dpos_dy, n);
+    let dp1perp = cross(n, dpos_dx);
+    let t = dp2perp * uv_dx.x + dp1perp * uv_dy.x;
+    let b = dp2perp * uv_dx.y + dp1perp * uv_dy.y;
+    let inv_max = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-8));
+    let tt = t * inv_max;
+    let bb = b * inv_max;
+    let world_n = tt * n_t.x + bb * n_t.y + n * n_t.z;
+    return apbr_safe_norm(mix(n, world_n, fade), n);
+}
+
+// Decodes the RG channels of a PBR material map into tangent-space normal XY.
+fn apbr_decode_map_normal(pbr: vec4<f32>) -> vec2<f32> {
+    return vec2<f32>(pbr.r * 2.0 - 1.0, pbr.g * 2.0 - 1.0);
+}
+
 fn apbr_shade_sculpt(
     base_lit: vec3<f32>,
     albedo: vec3<f32>,
@@ -905,9 +872,7 @@ fn apbr_shade_sculpt(
     let l = apbr_safe_norm(sun_dir_raw, vec3<f32>(0.35, 0.85, 0.25));
     let n_geo = apbr_safe_norm(base_n, vec3<f32>(0.0, 1.0, 0.0));
     let n_bevel = apbr_bevel_rolloff(apbr_safe_norm(perturbed_n, n_geo), n_geo, cavity, edge_strength, mode);
-    let n_macro = select(n_bevel, apbr_macro_normal(n_bevel, world_pos, dist, params.y * 0.85), mode < 1.5);
-    let n_pave = select(n_macro, apbr_paving_detail_normal(n_macro, n_geo, world_pos, dist, params.y), mode < 1.5);
-    let n = select(n_pave, apbr_far_cliff_boost(n_pave, n_geo, dist), mode < 1.5);
+    let n = n_bevel;
 
     let micro_g = apbr_micro_grain(world_pos, dist, mode);
     let strata = select(vec2<f32>(0.0), apbr_elevation_strata(world_pos, n_geo), mode < 1.5);
@@ -948,7 +913,7 @@ fn apbr_shade_sculpt(
     let vdh = max(dot(v, h), 0.0);
 
     // Strong, sculptural directional relief on stone, brick, walls, cliffs & terrain.
-    let pom_occ = select(1.0, apbr_pom_shadow(vec2<f32>(edge_strength, local_var), n_geo, l, v, dist, params.y), mode < 1.5);
+    let pom_occ = 1.0;
     let relief_delta = clamp((ndl - ndl_geo) * 1.15 * params.y, -0.42, 0.42);
     let r_mod = 1.0 + relief_delta * mix(0.72, 1.0, daylight);
     // Warm sunlit bevel lift on raised edges facing the sun.

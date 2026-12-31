@@ -2914,7 +2914,7 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
    let mp_fade=apbr_relief_lod(m_dist).y*apbr_pom_horizon_clamp(v.normal,p.eye_position.xyz-v.world);
    let m_ndv=abs(dot(normalize(v.normal),normalize(p.eye_position.xyz-v.world)));
    let m_steps=apbr_pom_step_count(m_ndv,m_dist,10.,mp.y);
-   let mp_vec=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,p.eye_position.xyz-v.world,0.055*mp.y*mp_fade,vec2<f32>(0.032));
+   let mp_vec=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,p.eye_position.xyz-v.world,0.038*mp.y*mp_fade,vec2<f32>(0.032));
    if dot(mp_vec,mp_vec)>1e-10 {
     let mlh=1./f32(m_steps);let ms=mp_vec*mlh;
     var cd=0.;var pd=0.;var cuv=v.uv;var puv=v.uv;
@@ -2944,12 +2944,12 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
   let m_cav=select(clamp(mlp-(mm_xp+mm_xn+mm_yp+mm_yn)*0.25,-0.5,0.5),0.,is_face);
   let m_edge=length(m_uvg);
   let m_var=(abs(ml_xp-mlp)+abs(ml_xn-mlp)+abs(ml_yp-mlp)+abs(ml_yn-mlp))*0.25;
-  let m_bump=select(0.88,0.08,is_face)*mp.y;
+  let m_bump=select(0.62,0.08,is_face)*mp.y;
   let m_n=apbr_uv_bump_normal(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,m_uvg,m_bump,m_dist);
   var m_dsh=select(apbr_dir_self_shadow(m_uvg,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,normalize(-p.direction.xyz),m_dist,mp.y),1.,is_face);
   if !is_face && m_dist<44. {
    let ms_fade=1.-smoothstep(14.,44.,m_dist);
-   let ms_ray=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,-p.direction.xyz,0.048*mp.y*ms_fade,vec2<f32>(0.024));
+   let ms_ray=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,-p.direction.xyz,0.032*mp.y*ms_fade,vec2<f32>(0.024));
    let ms_bh=apbr_height_profile(apbr_luma(m_rgb),0.);
    var ms_occ=0.;
    for (var msi=1u; msi<=4u; msi=msi+1u) {

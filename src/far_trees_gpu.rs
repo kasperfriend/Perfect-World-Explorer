@@ -708,7 +708,7 @@ struct Out {@builtin(position) pos:vec4<f32>,@location(0) normal:vec3<f32>,@loca
   if camera.lod.z>0.5 {
    let tp=apbr_unpack(camera.lod.z);
    let t_mode=select(3.,4.,i.kind>3.5);
-   let t_bump=select(1.05,0.18,i.kind>3.5)*tp.y;
+   let t_bump=select(0.72,0.16,i.kind>3.5)*tp.y;
    let t_spec=select(0.12,0.14,i.kind>3.5);
    let t_sss=select(0.,0.44,i.kind>3.5);
    let tn=apbr_bump_from_derivs(i.normal,tw_dx,tw_dy,t_ldx,t_ldy,t_bump,length(camera.grass_eye.xyz-i.world));

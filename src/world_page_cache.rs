@@ -20,7 +20,7 @@ use std::{
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
 const INDEX_MAGIC: &[u8; 8] = b"PWWIDX01";
-const FORMAT: u64 = 14;
+const FORMAT: u64 = 15;
 
 /// Fast non-cryptographic 256-bit checksum (4 interleaved FNV-1a lanes) for
 /// warm page-cache manifest and index verification on load.
@@ -280,6 +280,8 @@ fn encode_page_record_into(page: &Page, file: &mut impl Write) -> std::io::Resul
             write_compressed_section(file, &mut hash, mip)?;
         }
     }
+    write_u64(file, &mut hash, page.pbr_atlas.len() as u64)?;
+    write_compressed_section(file, &mut hash, &page.pbr_atlas)?;
     let compressed_tag = match page.compressed_atlas.as_ref().map(|c| c.format) {
         None => 0,
         Some(crate::scenery_bc::AtlasFormat::Bc1) => 1,
@@ -939,6 +941,9 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
         }
         mips
     };
+    let max_pbr = crate::world_objects::PBR_SIDE * (crate::world_objects::SIDE / 2) * 4;
+    let pbr_len = checked_count(read_u64(file, &mut hash)?, max_pbr)?;
+    let pbr_atlas = read_compressed_section(file, &mut hash, pbr_len)?;
     let mut compressed_tag = [0u8; 1];
     read_hashed(file, &mut hash, &mut compressed_tag)?;
     let compressed_count = checked_count(read_u64(file, &mut hash)?, 8)?;
@@ -1084,6 +1089,13 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
     if shared != u64::MAX && atlas_len != 0 {
         return Err("shared page contains an atlas copy".into());
     }
+    let pbr_expected = crate::world_objects::PBR_SIDE * (used_height / 2).max(1) * 4;
+    if shared == u64::MAX && !pbr_atlas.is_empty() && pbr_atlas.len() != pbr_expected {
+        return Err("cached PBR atlas size mismatch".into());
+    }
+    if shared != u64::MAX && !pbr_atlas.is_empty() {
+        return Err("shared page contains a PBR atlas copy".into());
+    }
     let shared_atlas = if shared == u64::MAX {
         None
     } else {
@@ -1093,6 +1105,8 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
         vertices,
         indices,
         atlas,
+        pbr_atlas,
+        pbr_mips: Vec::new(),
         compressed_atlas,
         shared_atlas,
         processed,
@@ -1243,6 +1257,8 @@ mod tests {
             }],
             indices: vec![0],
             atlas: vec![0; crate::world_objects::SIDE * 128 * 4],
+            pbr_atlas: Vec::new(),
+            pbr_mips: Vec::new(),
             compressed_atlas: None,
             shared_atlas: None,
             processed: 5,
@@ -1306,6 +1322,8 @@ mod tests {
                 }],
                 indices: vec![0],
                 atlas: vec![export_id as u8; crate::world_objects::SIDE * 128 * 4],
+                pbr_atlas: Vec::new(),
+                pbr_mips: Vec::new(),
                 compressed_atlas: None,
                 shared_atlas: None,
                 processed: export_id as usize,
@@ -1426,6 +1444,8 @@ mod tests {
             }],
             indices: vec![0, 0, 0],
             atlas: vec![42u8; crate::world_objects::SIDE * 128 * 4],
+            pbr_atlas: Vec::new(),
+            pbr_mips: Vec::new(),
             compressed_atlas: None,
             shared_atlas: None,
             processed: 7,

@@ -3030,6 +3030,8 @@ fn build(
                         // rebuilt these from scratch, so zero-filling all 64 MiB
                         // per page per rebuild was pure memory traffic.
                         atlas: Vec::new(),
+                        pbr_atlas: Vec::new(),
+                        pbr_mips: Vec::new(),
                         compressed_atlas: None,
                         processed: 0,
                         used_height: 0,
@@ -3079,6 +3081,40 @@ fn build(
                     };
                     let o = ((slot.y + py) * ATLAS + slot.x + px) * 4;
                     pages[*page_index].1.atlas[o..o + 4].copy_from_slice(&sample);
+                }
+            }
+            let pslot_x = slot.x / 2;
+            let pslot_y = slot.y / 2;
+            let pw = (slot.w / 2).max(1);
+            let ph = (slot.h / 2).max(1);
+            let pbr_required = (pslot_y + ph) * crate::world_objects::PBR_SIDE * 4;
+            let page = &mut pages[*page_index].1;
+            if page.pbr_atlas.len() < pbr_required {
+                let old = page.pbr_atlas.len();
+                page.pbr_atlas.resize(pbr_required, 0);
+                for px in page.pbr_atlas[old..].chunks_exact_mut(4) {
+                    px.copy_from_slice(&[128, 128, 128, 230]);
+                }
+            }
+            let pbr = if let Some(tex) = tex {
+                let hash = crate::pbr_material::texture_content_hash(
+                    tex.width,
+                    tex.height,
+                    &tex.rgba,
+                );
+                crate::pbr_material::derive_pbr_map_shared(
+                    &tex.rgba, tex.width, tex.height, hash, pw, ph,
+                )
+                .as_ref()
+                .clone()
+            } else {
+                vec![128u8, 128, 128, 230].repeat(pw * ph)
+            };
+            for py in 0..ph {
+                let src = py * pw * 4;
+                let dst = ((pslot_y + py) * crate::world_objects::PBR_SIDE + pslot_x) * 4;
+                if dst + pw * 4 <= page.pbr_atlas.len() && src + pw * 4 <= pbr.len() {
+                    page.pbr_atlas[dst..dst + pw * 4].copy_from_slice(&pbr[src..src + pw * 4]);
                 }
             }
         }
@@ -3212,6 +3248,8 @@ fn build(
                     vertices: Vec::new(),
                     indices: Vec::new(),
                     atlas: Vec::new(),
+                    pbr_atlas: Vec::new(),
+                    pbr_mips: Vec::new(),
                     compressed_atlas: None,
                     processed: 0,
                     used_height: 0,
@@ -3459,7 +3497,7 @@ fn build(
 }
 pub(crate) const SHADER: &str = r#"
 struct Camera { matrix: mat4x4<f32>, direction: vec4<f32>, clip: vec4<f32>, bounds:vec4<f32>, tree_bounds:vec4<f32>, sun:vec4<f32>, light:vec4<f32>, region_ambient:vec4<f32>, region_diffuse:vec4<f32>, region_direction:vec4<f32>, grass_eye:vec4<f32>, grass_wind:vec4<f32>, grass_history:array<vec4<f32>,80>, fog_range:vec4<f32>, fog_color:vec4<f32>, lod:vec4<f32>, pbr_pt_pos:vec4<f32>, pbr_pt_col:vec4<f32> }; @group(0) @binding(0) var<uniform> camera:Camera;
-@group(0) @binding(1) var atlas:texture_2d<f32>; @group(0) @binding(2) var atlas_sampler:sampler;
+@group(0) @binding(1) var atlas:texture_2d<f32>; @group(0) @binding(2) var atlas_sampler:sampler; @group(0) @binding(3) var pbr_atlas:texture_2d<f32>;
 fn fog_view_depth(world:vec3<f32>)->f32 {
  // Re-evaluate clip-space W from the perspective-correct world position.
  // This is the camera-space forward depth, independent of fragment builtin W.
@@ -3506,7 +3544,7 @@ fn bmd_baked_rgb(day:u32, night:u32, night_factor:f32)->vec3<u32> {
  if i.kind>4.5 { let d=normalize(camera.direction.xyz); let az=atan2(d.z,d.x); let el=asin(clamp(d.y,-1.,1.)); let rho=i.color.w; let q=vec3<f32>(cos(el)*i.normal.x-sin(el)*i.normal.z,i.normal.y,sin(el)*i.normal.x+cos(el)*i.normal.z); let a=az+rho;var v=vec3<f32>(cos(a)*q.x-sin(a)*q.y,sin(a)*q.x+cos(a)*q.y,q.z);if rho>1000. { v=i.normal; }pos+=vec3<f32>(v.x,v.z,v.y);norm=vec3<f32>(0.,1.,0.); }
  if camera.lod.z>0.5 && i.kind>1.2 && i.kind<1.5 {let vp_d=length(camera.grass_eye.xyz-pos);let vp_f=apbr_relief_lod(vp_d).x;let vp_p=apbr_unpack(camera.lod.z);let vp_n=apbr_safe_norm(norm,vec3<f32>(0.,1.,0.));let vp_s=smoothstep(0.15,0.55,1.-abs(vp_n.y));let vp_w=pos.xz*0.85+pos.y*0.35;pos=pos+vp_n*((sin(vp_w.x*1.7+cos(vp_w.y*1.3))*0.035)*vp_p.y*vp_f*vp_s);}o.pos=camera.matrix*vec4<f32>(pos,1.);o.bmd_refraction=1.;if camera.clip.y<0. && i.kind>1.5 && i.kind<2.5 {o.bmd_refraction=bmd_refraction_transmittance(pos);}o.world=pos;o.normal=norm;o.uv=i.uv;o.color=i.color;o.kind=i.kind;let baked_rgb=vec3<f32>(bmd_baked_rgb(i.diffuse,i.night_diffuse,1.-camera.direction.w))/255.;let bmd_ndl=max(dot(normalize(norm),normalize(camera.sun.xyz)),0.);let bmd_rt=vec3<f32>((camera.light.x+camera.light.y*bmd_ndl)*0.5)*camera.light.zww;o.diffuse=select(baked_rgb,bmd_rt,camera.sun.w<0.);o.opacity=f32((i.diffuse>>24u)&255u)/255.;return o; }
 fn sdr_blend_band(kind:f32)->bool { return (kind>2.01 && kind<2.03)||(kind>2.11 && kind<2.13); }
-fn fs_body(i:VOut, front:bool)->vec4<f32> { let uv_dx=dpdx(i.uv);let uv_dy=dpdy(i.uv);let wp_dx=dpdx(i.world);let wp_dy=dpdy(i.world); if ((i.kind>1.05 && i.kind<1.15) || (i.kind>1.5 && i.kind<2.05)) && camera.clip.w == 0. && (front == (camera.clip.z != 0.)) {discard;} if camera.clip.y != 0.0 && (i.world.y-camera.clip.x)*camera.clip.y < 0.0 {discard;} if i.kind>0.5 && i.kind<1.05 {return vec4<f32>(fogged(i.color.rgb,i.world),1.);} if i.kind>1.05 && i.kind<1.25 {return vec4<f32>(bmd_pass_fog(clamp(i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.)),i.world,i.bmd_refraction),1.);} let dims=vec2<f32>(textureDimensions(atlas));let scale=vec2<f32>(i.color.z,select(i.color.z,i.color.w,i.kind<2.5));let mip=clamp(log2(max(max(length(uv_dx*dims),length(uv_dy*dims)),1.)),0.,7.);let border=0.5*exp2(mip);let half_pixel=min(vec2<f32>(border)/dims,scale*0.499);var uv=i.uv; var uv_min=vec2<f32>(0.);var uv_max=vec2<f32>(1.); if i.kind>1.5 {let sdr_v=select(0.,-0.5*camera.grass_wind.x,sdr_blend_band(i.kind));let local=fract((i.uv-i.color.xy)/scale+vec2<f32>(0.,sdr_v))*scale;uv_min=i.color.xy+half_pixel;uv_max=i.color.xy+scale-half_pixel;uv=clamp(i.color.xy+local,uv_min,uv_max);} let raw_tex=textureSampleGrad(atlas,atlas_sampler,uv,uv_dx*camera.lod.y,uv_dy*camera.lod.y);let encoded=raw_tex.rgb;let linear=select(encoded/12.92,pow((encoded+0.055)/1.055,vec3<f32>(2.4)),encoded>vec3<f32>(0.04045));let tex=vec4<f32>(linear,raw_tex.a);if !sdr_blend_band(i.kind) && ((i.kind>1.5 && i.kind<2.5) || i.kind>3.5) && raw_tex.a<select(0.5,i.color.w,i.kind>3.5 && i.kind<3.9) {discard;} let pbr_on=camera.lod.z>0.5;var ap_n=normalize(i.normal);var ap_var=0.;var ap_edge=0.;var ap_cav=0.;var ap_dsh=1.;var ap_p=vec4<f32>(0.);var p_enc=encoded;var p_lin=linear;if pbr_on {apbr_frag_x=i.pos.x;apbr_pt_pos=camera.pbr_pt_pos;apbr_pt_col=camera.pbr_pt_col;ap_p=apbr_unpack(camera.lod.z);let ap_dist=length(camera.grass_eye.xyz-i.world);var ap_uv=uv;if i.kind<3.5 && !sdr_blend_band(i.kind) && ap_dist<64.0 {let pom_fade=apbr_relief_lod(ap_dist).y*apbr_pom_horizon_clamp(i.normal,camera.grass_eye.xyz-i.world);let tile_lim=select(vec2<f32>(0.035),scale*0.055,i.kind>1.5);let ap_ndv=abs(dot(normalize(i.normal),normalize(camera.grass_eye.xyz-i.world)));let pom_steps=apbr_pom_step_count(ap_ndv,ap_dist,14.0,ap_p.y);let pom_margin=select(1.0,apbr_pom_margin_fade(uv,uv_min,uv_max,scale),i.kind>1.5);let pom_vec=apbr_pom_step_uv(i.normal,wp_dx,wp_dy,uv_dx,uv_dy,camera.grass_eye.xyz-i.world,0.085*ap_p.y*pom_fade*pom_margin,tile_lim);if dot(pom_vec,pom_vec)>1e-10 {let layer_h=1.0/f32(pom_steps);let p_step=pom_vec*layer_h;var cur_d=0.0;var prev_d=0.0;var cur_uv=uv;var prev_uv=uv;var cur_h=1.0-apbr_height_profile(apbr_luma(encoded),0.0);var prev_h=cur_h;for (var ps=0u; ps<14u; ps=ps+1u) {if ps>=pom_steps || cur_d>=cur_h {break;}prev_uv=cur_uv;prev_h=cur_h;prev_d=cur_d;cur_uv=clamp(cur_uv+p_step,uv_min,uv_max);cur_d=cur_d+layer_h;cur_h=1.0-apbr_height_profile(apbr_luma(textureSampleLevel(atlas,atlas_sampler,cur_uv,mip).rgb),0.0);}let after_d=cur_h-cur_d;let before_d=prev_h-prev_d;let w_sec=clamp(after_d/(after_d-before_d+1e-5),0.0,1.0);ap_uv=clamp(mix(cur_uv,prev_uv,w_sec),uv_min,uv_max);p_enc=textureSampleGrad(atlas,atlas_sampler,ap_uv,uv_dx*camera.lod.y,uv_dy*camera.lod.y).rgb;p_lin=select(p_enc/12.92,pow((p_enc+0.055)/1.055,vec3<f32>(2.4)),p_enc>vec3<f32>(0.04045));let sun_pom=apbr_pom_step_uv(i.normal,wp_dx,wp_dy,uv_dx,uv_dy,camera.sun.xyz,0.065*ap_p.y*pom_fade,tile_lim*0.7);let base_h=apbr_height_profile(apbr_luma(p_enc),0.0);var s_occ=0.0;for (var ss=1u; ss<=4u; ss=ss+1u) {let st=f32(ss)*0.25;let suv=clamp(ap_uv-sun_pom*st,uv_min,uv_max);let sh=apbr_height_profile(apbr_luma(textureSampleLevel(atlas,atlas_sampler,suv,mip).rgb),0.0);let sdh=max(sh-base_h-st*0.16,0.0);let s_soft=mix(2.15,0.95,clamp(sdh*1.6,0.0,1.0));s_occ=max(s_occ,clamp(sdh*s_soft,0.0,1.0));}ap_dsh=1.0-s_occ*0.36*pom_fade;}}let texel_step=exp2(mip);let tx=vec2<f32>(texel_step/max(dims.x,1.),0.);let ty=vec2<f32>(0.,texel_step/max(dims.y,1.));let tx3=tx*3.0;let ty3=ty*3.0;let lp=apbr_height_curve(apbr_luma(p_enc));let l_xp=apbr_height_curve(apbr_luma(textureSampleLevel(atlas,atlas_sampler,clamp(ap_uv+tx,uv_min,uv_max),mip).rgb));let l_xn=apbr_height_curve(apbr_luma(textureSampleLevel(atlas,atlas_sampler,clamp(ap_uv-tx,uv_min,uv_max),mip).rgb));let l_yp=apbr_height_curve(apbr_luma(textureSampleLevel(atlas,atlas_sampler,clamp(ap_uv+ty,uv_min,uv_max),mip).rgb));let l_yn=apbr_height_curve(apbr_luma(textureSampleLevel(atlas,atlas_sampler,clamp(ap_uv-ty,uv_min,uv_max),mip).rgb));let m_xp=apbr_height_curve(apbr_luma(textureSampleLevel(atlas,atlas_sampler,clamp(ap_uv+tx3,uv_min,uv_max),mip).rgb));let m_xn=apbr_height_curve(apbr_luma(textureSampleLevel(atlas,atlas_sampler,clamp(ap_uv-tx3,uv_min,uv_max),mip).rgb));let m_yp=apbr_height_curve(apbr_luma(textureSampleLevel(atlas,atlas_sampler,clamp(ap_uv+ty3,uv_min,uv_max),mip).rgb));let m_yn=apbr_height_curve(apbr_luma(textureSampleLevel(atlas,atlas_sampler,clamp(ap_uv-ty3,uv_min,uv_max),mip).rgb));let g_fine=vec2<f32>((l_xp-l_xn)*0.5,(l_yp-l_yn)*0.5);let g_macro=vec2<f32>((m_xp-m_xn)*0.5,(m_yp-m_yn)*0.5);let uv_g=apbr_aniso_relief_grad(g_fine*0.65+g_macro*1.05);let m_avg=(m_xp+m_xn+m_yp+m_yn)*0.25;ap_cav=clamp(lp-m_avg,-0.5,0.5);ap_edge=length(uv_g);ap_var=(abs(l_xp-lp)+abs(l_xn-lp)+abs(l_yp-lp)+abs(l_yn-lp))*0.25;let b_str=select(0.95,0.22,i.kind>3.5)*ap_p.y;ap_n=apbr_uv_bump_normal(i.normal,wp_dx,wp_dy,uv_dx,uv_dy,uv_g,b_str,ap_dist);ap_dsh=min(ap_dsh,apbr_dir_self_shadow(uv_g,wp_dx,wp_dy,uv_dx,uv_dy,normalize(camera.sun.xyz),ap_dist,ap_p.y));} let water_act=select(0.,1.,abs(camera.clip.y)>0.01); if i.kind>1.5 && i.kind<2.5 {let c=clamp(p_enc*i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.));var rgb=select(c/12.92,pow((c+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));if pbr_on && !sdr_blend_band(i.kind) {rgb=apbr_shade_sculpt(rgb,p_lin,i.normal,ap_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),0.,ap_var,ap_edge,ap_p,camera.clip.x,water_act,0.,0.22,0.,ap_cav,ap_dsh);}return vec4<f32>(bmd_pass_fog(rgb,i.world,i.bmd_refraction),select(1.,raw_tex.a*i.opacity,sdr_blend_band(i.kind)));} let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);var lit_prop=tex.rgb*light*camera.light.zww;if pbr_on {let is_leaf=select(0.,4.,i.kind>3.5);let sss_w=select(0.,0.22,i.kind>3.5);lit_prop=apbr_shade_sculpt(lit_prop,tex.rgb,i.normal,ap_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),is_leaf,ap_var,ap_edge,ap_p,camera.clip.x,water_act,0.,select(0.22,0.12,i.kind>3.5),sss_w,ap_cav,ap_dsh);}return vec4<f32>(fogged(lit_prop,i.world),1.); }
+fn fs_body(i:VOut, front:bool)->vec4<f32> { let uv_dx=dpdx(i.uv);let uv_dy=dpdy(i.uv);let wp_dx=dpdx(i.world);let wp_dy=dpdy(i.world); if ((i.kind>1.05 && i.kind<1.15) || (i.kind>1.5 && i.kind<2.05)) && camera.clip.w == 0. && (front == (camera.clip.z != 0.)) {discard;} if camera.clip.y != 0.0 && (i.world.y-camera.clip.x)*camera.clip.y < 0.0 {discard;} if i.kind>0.5 && i.kind<1.05 {return vec4<f32>(fogged(i.color.rgb,i.world),1.);} if i.kind>1.05 && i.kind<1.25 {return vec4<f32>(bmd_pass_fog(clamp(i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.)),i.world,i.bmd_refraction),1.);} let dims=vec2<f32>(textureDimensions(atlas));let scale=vec2<f32>(i.color.z,select(i.color.z,i.color.w,i.kind<2.5));let mip=clamp(log2(max(max(length(uv_dx*dims),length(uv_dy*dims)),1.)),0.,7.);let border=0.5*exp2(mip);let half_pixel=min(vec2<f32>(border)/dims,scale*0.499);var uv=i.uv; var uv_min=vec2<f32>(0.);var uv_max=vec2<f32>(1.); if i.kind>1.5 {let sdr_v=select(0.,-0.5*camera.grass_wind.x,sdr_blend_band(i.kind));let local=fract((i.uv-i.color.xy)/scale+vec2<f32>(0.,sdr_v))*scale;uv_min=i.color.xy+half_pixel;uv_max=i.color.xy+scale-half_pixel;uv=clamp(i.color.xy+local,uv_min,uv_max);} let raw_tex=textureSampleGrad(atlas,atlas_sampler,uv,uv_dx*camera.lod.y,uv_dy*camera.lod.y);let encoded=raw_tex.rgb;let linear=select(encoded/12.92,pow((encoded+0.055)/1.055,vec3<f32>(2.4)),encoded>vec3<f32>(0.04045));let tex=vec4<f32>(linear,raw_tex.a);if !sdr_blend_band(i.kind) && ((i.kind>1.5 && i.kind<2.5) || i.kind>3.5) && raw_tex.a<select(0.5,i.color.w,i.kind>3.5 && i.kind<3.9) {discard;} let pbr_on=camera.lod.z>0.5;var ap_n=normalize(i.normal);var ap_var=0.;var ap_edge=0.;var ap_cav=0.;var ap_dsh=1.;var ap_p=vec4<f32>(0.);var p_enc=encoded;var p_lin=linear;var ap_rough=0.;if pbr_on {apbr_frag_x=i.pos.x;apbr_pt_pos=camera.pbr_pt_pos;apbr_pt_col=camera.pbr_pt_col;ap_p=apbr_unpack(camera.lod.z);let ap_dist=length(camera.grass_eye.xyz-i.world);var ap_uv=uv;let pbr_mip=clamp(mip-1.0,0.0,8.0);if i.kind<3.5 && !sdr_blend_band(i.kind) && ap_dist<64.0 {let pom_fade=apbr_relief_lod(ap_dist).y*apbr_pom_horizon_clamp(i.normal,camera.grass_eye.xyz-i.world);let tile_lim=select(vec2<f32>(0.035),scale*0.055,i.kind>1.5);let ap_ndv=abs(dot(normalize(i.normal),normalize(camera.grass_eye.xyz-i.world)));let pom_steps=min(apbr_pom_step_count(ap_ndv,ap_dist,10.0,ap_p.y),8u);let pom_margin=select(1.0,apbr_pom_margin_fade(uv,uv_min,uv_max,scale),i.kind>1.5);let pom_vec=apbr_pom_step_uv(i.normal,wp_dx,wp_dy,uv_dx,uv_dy,camera.grass_eye.xyz-i.world,0.045*ap_p.y*pom_fade*pom_margin,tile_lim);if dot(pom_vec,pom_vec)>1e-10 {let layer_h=1.0/f32(pom_steps);let p_step=pom_vec*layer_h;var cur_d=0.0;var prev_d=0.0;var cur_uv=uv;var prev_uv=uv;var cur_h=1.0-textureSampleLevel(pbr_atlas,atlas_sampler,uv,pbr_mip).b;var prev_h=cur_h;for (var ps=0u; ps<8u; ps=ps+1u) {if ps>=pom_steps || cur_d>=cur_h {break;}prev_uv=cur_uv;prev_h=cur_h;prev_d=cur_d;cur_uv=clamp(cur_uv+p_step,uv_min,uv_max);cur_d=cur_d+layer_h;cur_h=1.0-textureSampleLevel(pbr_atlas,atlas_sampler,cur_uv,pbr_mip).b;}let after_d=cur_h-cur_d;let before_d=prev_h-prev_d;let w_sec=clamp(after_d/(after_d-before_d+1e-5),0.0,1.0);ap_uv=clamp(mix(cur_uv,prev_uv,w_sec),uv_min,uv_max);p_enc=textureSampleGrad(atlas,atlas_sampler,ap_uv,uv_dx*camera.lod.y,uv_dy*camera.lod.y).rgb;p_lin=select(p_enc/12.92,pow((p_enc+0.055)/1.055,vec3<f32>(2.4)),p_enc>vec3<f32>(0.04045));let sun_pom=apbr_pom_step_uv(i.normal,wp_dx,wp_dy,uv_dx,uv_dy,camera.sun.xyz,0.040*ap_p.y*pom_fade,tile_lim*0.7);let base_h=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv,pbr_mip).b;var s_occ=0.0;for (var ss=1u; ss<=3u; ss=ss+1u) {let st=f32(ss)*(1.0/3.0);let suv=clamp(ap_uv-sun_pom*st,uv_min,uv_max);let sh=textureSampleLevel(pbr_atlas,atlas_sampler,suv,pbr_mip).b;let sdh=max(sh-base_h-st*0.18,0.0);s_occ=max(s_occ,clamp(sdh*3.0,0.0,1.0));}ap_dsh=1.0-s_occ*0.32*pom_fade;}}let pbr_map=textureSampleGrad(pbr_atlas,atlas_sampler,ap_uv,uv_dx*camera.lod.y,uv_dy*camera.lod.y);ap_rough=pbr_map.a;let map_strength=select(1.0,0.6,i.kind>3.5)*ap_p.y;ap_n=apbr_map_normal(i.normal,wp_dx,wp_dy,uv_dx,uv_dy,apbr_decode_map_normal(pbr_map),map_strength,ap_dist);let pdims=vec2<f32>(textureDimensions(pbr_atlas));let roff=(length(uv_dx*scale*pdims*0.5)+length(uv_dy*scale*pdims*0.5))*0.75;let pstep=max(roff,1.0)/pdims;let px=vec2<f32>(pstep.x,0.);let py=vec2<f32>(0.,pstep.y);let hp=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv,0.).b;let hxp=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv+px,0.).b;let hxm=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv-px,0.).b;let hyp=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv+py,0.).b;let hym=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv-py,0.).b;let h2xp=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv+px*2.0,0.).b;let h2xm=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv-px*2.0,0.).b;let h2yp=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv+py*2.0,0.).b;let h2ym=textureSampleLevel(pbr_atlas,atlas_sampler,ap_uv-py*2.0,0.).b;let gx=(hxp-hxm)*0.5;let gy=(hyp-hym)*0.5;ap_cav=clamp(hp-(h2xp+h2xm+h2yp+h2ym)*0.25,-0.4,0.4);ap_edge=length(vec2<f32>(gx,gy))*4.0;ap_var=(abs(hxp-hp)+abs(hxm-hp)+abs(hyp-hp)+abs(hym-hp))*0.25;ap_dsh=min(ap_dsh,apbr_dir_self_shadow(vec2<f32>(gx,gy)*4.0,wp_dx,wp_dy,uv_dx,uv_dy,normalize(camera.sun.xyz),ap_dist,ap_p.y));} let water_act=select(0.,1.,abs(camera.clip.y)>0.01); if i.kind>1.5 && i.kind<2.5 {let c=clamp(p_enc*i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.));var rgb=select(c/12.92,pow((c+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));if pbr_on && !sdr_blend_band(i.kind) {rgb=apbr_shade_sculpt(rgb,p_lin,i.normal,ap_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),0.,ap_var,ap_edge,ap_p,camera.clip.x,water_act,0.,0.22,0.,ap_cav,ap_dsh);}return vec4<f32>(bmd_pass_fog(rgb,i.world,i.bmd_refraction),select(1.,raw_tex.a*i.opacity,sdr_blend_band(i.kind)));} let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);var lit_prop=tex.rgb*light*camera.light.zww;if pbr_on {let is_leaf=select(0.,4.,i.kind>3.5);let sss_w=select(0.,0.22,i.kind>3.5);lit_prop=apbr_shade_sculpt(lit_prop,tex.rgb,i.normal,ap_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),is_leaf,ap_var,ap_edge,ap_p,camera.clip.x,water_act,ap_rough,select(0.22,0.12,i.kind>3.5),sss_w,ap_cav,ap_dsh);}return vec4<f32>(fogged(lit_prop,i.world),1.); }
 @fragment fn fs(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
 @fragment fn fs_sdr(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if !sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
 "#;
@@ -4186,6 +4224,16 @@ impl Renderer {
                             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
                     ],
                 },
             ));
@@ -4207,6 +4255,10 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
             ],
         });
         let reflected_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4225,6 +4277,10 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
             ],
         });
         let refraction_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4242,6 +4298,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&view),
                 },
             ],
         });
@@ -16606,6 +16666,18 @@ mod slider_mark_tests {
 mod world_stream_tests {
     use super::*;
 
+    #[test]
+    fn production_world_shader_with_pbr_atlas_validates() {
+        let src = crate::auto_pbr::compose(SHADER);
+        let module = naga::front::wgsl::parse_str(&src).expect("production world WGSL parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("production world WGSL validates");
+    }
+
     fn page(used_height: usize, vertices: usize, indices: usize) -> crate::world_objects::Page {
         crate::world_objects::Page {
             shared_atlas: None,
@@ -16622,6 +16694,8 @@ mod world_stream_tests {
                 .collect(),
             indices: (0..indices as u32).collect(),
             atlas: vec![0; crate::world_objects::SIDE * used_height * 4],
+            pbr_atlas: Vec::new(),
+            pbr_mips: Vec::new(),
             compressed_atlas: None,
             processed: 0,
             used_height,

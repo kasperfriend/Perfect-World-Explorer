@@ -1009,6 +1009,9 @@ pub struct Page {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub atlas: Vec<u8>,
+    /// Half-resolution derived PBR material atlas (RG normal XY, B height, A rough).
+    pub pbr_atlas: Vec<u8>,
+    pub pbr_mips: Vec<Vec<u8>>,
     /// Optional BC1/BC3 copy for the GPU; RGBA remains for exact RT extraction.
     pub compressed_atlas: Option<crate::scenery_bc::CompressedAtlas>,
     /// Earlier emitted page whose immutable atlas this geometry reuses.
@@ -1106,6 +1109,21 @@ impl Page {
             self.atlas.truncate(extent);
         }
         self.atlas.shrink_to_fit();
+        let pbr_height = (height / 2).max(1);
+        let pbr_extent = PBR_SIDE * pbr_height * 4;
+        if !self.pbr_atlas.is_empty() {
+            if self.pbr_atlas.len() < pbr_extent {
+                let fill = self.pbr_atlas.len() / 4;
+                self.pbr_atlas.resize(pbr_extent, 0);
+                // Neutral defaults for untouched slots (flat normal, mid height).
+                for px in self.pbr_atlas[fill * 4..].chunks_exact_mut(4) {
+                    px.copy_from_slice(&[128, 128, 128, 230]);
+                }
+            }
+            self.pbr_atlas.truncate(pbr_extent);
+            self.pbr_mips = generate_pbr_mips(&self.pbr_atlas, pbr_height);
+        }
+        self.pbr_atlas.shrink_to_fit();
         self.used_height = height;
         self.vertices.shrink_to_fit();
         self.indices.shrink_to_fit();
@@ -1143,6 +1161,7 @@ impl Page {
         }
         if self.shared_atlas.is_some() {
             assert!(self.atlas.is_empty() && self.mips.is_empty());
+            assert!(self.pbr_atlas.is_empty() && self.pbr_mips.is_empty());
             return self;
         }
         // Mip generation is done by the background scene worker, not the UI thread.
@@ -1403,6 +1422,7 @@ struct Builder {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
     atlas: Vec<u8>,
+    pbr_atlas: Vec<u8>,
     shared_atlas: Option<usize>,
     slots: HashMap<TextureKey, crate::texture_atlas::Slot>,
     encoded_tiles: HashMap<(usize, usize, [u8; 32]), crate::texture_atlas::Slot>,
@@ -1419,6 +1439,7 @@ impl Builder {
             indices: Vec::new(),
             // Grow only to occupied rows; a mostly-empty page needn't zero 64 MiB.
             atlas: Vec::new(),
+            pbr_atlas: Vec::new(),
             shared_atlas: None,
             slots: HashMap::new(),
             encoded_tiles: HashMap::new(),
@@ -1434,6 +1455,7 @@ impl Builder {
             vertices: Vec::new(),
             indices: Vec::new(),
             atlas: Vec::new(),
+            pbr_atlas: Vec::new(),
             shared_atlas: Some(source),
             slots: HashMap::new(),
             encoded_tiles: HashMap::new(),
@@ -1449,6 +1471,8 @@ impl Builder {
             vertices: self.vertices,
             indices: self.indices,
             atlas: self.atlas,
+            pbr_atlas: self.pbr_atlas,
+            pbr_mips: Vec::new(),
             compressed_atlas: None,
             shared_atlas: self.shared_atlas,
             processed,
@@ -1538,6 +1562,47 @@ fn atlas_mip_bytes(height: usize) -> usize {
     (0..8)
         .map(|level| (SIDE >> level) * (height >> level) * 4)
         .sum()
+}
+/// Half-resolution PBR material atlas: RG = tangent normal XY, B = height,
+/// A = roughness. Same normalized slot layout as the albedo atlas.
+pub const PBR_SIDE: usize = SIDE / 2;
+
+fn generate_pbr_mips(atlas: &[u8], height: usize) -> Vec<Vec<u8>> {
+    let mut mips = Vec::with_capacity(7);
+    let (mut w, mut h) = (PBR_SIDE, height.max(1));
+    let mut prev: Vec<u8> = atlas.to_vec();
+    for _ in 1..8 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut out = vec![0u8; nw * nh * 4];
+        if w >= 2 && h >= 2 {
+            for y in 0..nh {
+                let y0 = (y * 2).min(h - 1);
+                let y1 = (y * 2 + 1).min(h - 1);
+                for x in 0..nw {
+                    let x0 = (x * 2).min(w - 1);
+                    let x1 = (x * 2 + 1).min(w - 1);
+                    let a = (y0 * w + x0) * 4;
+                    let b = (y0 * w + x1) * 4;
+                    let c = (y1 * w + x0) * 4;
+                    let d = (y1 * w + x1) * 4;
+                    let o = (y * nw + x) * 4;
+                    for k in 0..4 {
+                        out[o + k] = ((prev[a + k] as u32
+                            + prev[b + k] as u32
+                            + prev[c + k] as u32
+                            + prev[d + k] as u32
+                            + 2)
+                            / 4) as u8;
+                    }
+                }
+            }
+        }
+        mips.push(out.clone());
+        prev = out;
+        w = nw;
+        h = nh;
+    }
+    mips
 }
 /// Allocates (or reuses) the atlas slot for one texture inside a page and
 /// blits native-resolution pixels. The slot key is the texture's CONTENT
@@ -1649,6 +1714,34 @@ fn allocate_slot_impl(
         }
     }
     page.used_height = page.used_height.max(slot.y + slot.h);
+    // Derive the half-resolution PBR material map (normal XY, height, rough).
+    let pslot_x = slot.x / 2;
+    let pslot_y = slot.y / 2;
+    let pw = (slot.w / 2).max(1);
+    let ph = (slot.h / 2).max(1);
+    let pbr_required = (pslot_y + ph) * PBR_SIDE * 4;
+    if page.pbr_atlas.len() < pbr_required {
+        page.pbr_atlas.resize(pbr_required, 0);
+    }
+    let content_hash = match key {
+        TextureKey::Content(h) => h,
+        _ => crate::pbr_material::texture_content_hash(tex.width, tex.height, &tex.rgba),
+    };
+    let pbr = crate::pbr_material::derive_pbr_map_shared(
+        &tex.rgba,
+        tex.width,
+        tex.height,
+        content_hash,
+        pw,
+        ph,
+    );
+    for py in 0..ph {
+        let src = py * pw * 4;
+        let dst = ((pslot_y + py) * PBR_SIDE + pslot_x) * 4;
+        if dst + pw * 4 <= page.pbr_atlas.len() && src + pw * 4 <= pbr.len() {
+            page.pbr_atlas[dst..dst + pw * 4].copy_from_slice(&pbr[src..src + pw * 4]);
+        }
+    }
     page.slots.insert(key, slot);
     Ok((slot, turned))
 }
@@ -2900,6 +2993,8 @@ pub struct GpuPage {
     normal: Arc<wgpu::BindGroup>,
     reflected: Arc<wgpu::BindGroup>,
     atlas_texture: Arc<wgpu::Texture>,
+    pbr_texture: Arc<wgpu::Texture>,
+    _pbr_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     atlas_thumb: AtlasThumb,
     atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     _vertex_allocation: crate::mem_stats::Allocation,
@@ -3214,6 +3309,70 @@ impl GpuPage {
             ))
         });
         let view = image.create_view(&Default::default());
+        let pbr_height = (page.used_height / 2).max(1);
+        let pbr_expected = PBR_SIDE * pbr_height * 4;
+        if page.pbr_atlas.len() != pbr_expected {
+            let mut neutral = vec![128u8; pbr_expected];
+            for px in neutral.chunks_exact_mut(4) {
+                px[3] = 230;
+            }
+            page.pbr_atlas = neutral;
+        }
+        if page.pbr_mips.len() != 7 {
+            page.pbr_mips = generate_pbr_mips(&page.pbr_atlas, pbr_height);
+        }
+        let pbr_image = Arc::new(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("local scenery PBR material atlas"),
+            size: wgpu::Extent3d {
+                width: PBR_SIDE as u32,
+                height: pbr_height as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 8,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }));
+        {
+            let mut width = PBR_SIDE;
+            let mut height = pbr_height;
+            for mip in 0..8u32 {
+                let level = if mip == 0 {
+                    &page.pbr_atlas
+                } else {
+                    &page.pbr_mips[(mip - 1) as usize]
+                };
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &pbr_image,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    level,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some((width * 4) as u32),
+                        rows_per_image: Some(height as u32),
+                    },
+                    wgpu::Extent3d {
+                        width: width as u32,
+                        height: height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                width /= 2;
+                height /= 2;
+            }
+        }
+        let pbr_bytes = page.pbr_atlas.len() + page.pbr_mips.iter().map(Vec::len).sum::<usize>();
+        let pbr_allocation = std::sync::Arc::new(crate::mem_stats::Allocation::new(
+            crate::mem_stats::Category::ScenerAtlas,
+            pbr_bytes as u64,
+        ));
+        let pbr_view = pbr_image.create_view(&Default::default());
         let make = |buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("whole-world object material"),
@@ -3230,6 +3389,10 @@ impl GpuPage {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&pbr_view),
                     },
                 ],
             })
@@ -3262,9 +3425,11 @@ impl GpuPage {
             normal,
             reflected,
             image,
+            pbr_image,
             atlas_thumb,
             atlas_format,
             atlas_allocation,
+            pbr_allocation,
         )
     }
     /// Upload only geometry for a reused atlas. Bind groups keep the exact
@@ -3289,9 +3454,11 @@ impl GpuPage {
                 Arc::clone(&source.normal),
                 Arc::clone(&source.reflected),
                 Arc::clone(&source.atlas_texture),
+                Arc::clone(&source.pbr_texture),
                 Arc::clone(&source.atlas_thumb),
                 source.atlas_format,
                 Arc::clone(&source.atlas_allocation),
+                Arc::clone(&source._pbr_allocation),
             )
         } else {
             Self::upload(device, queue, layout, sampler, normal, reflected, page)
@@ -3324,9 +3491,11 @@ impl GpuPage {
         normal: Arc<wgpu::BindGroup>,
         reflected: Arc<wgpu::BindGroup>,
         atlas_texture: Arc<wgpu::Texture>,
+        pbr_texture: Arc<wgpu::Texture>,
         mut atlas_thumb: AtlasThumb,
         atlas_format: wgpu::TextureFormat,
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
+        pbr_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let (rt_triangles, rt_diag) = if let Some(precomputed) = page.rt_triangles.take() {
@@ -3409,6 +3578,8 @@ impl GpuPage {
         let index_bytes = page.indices.capacity() * std::mem::size_of::<u32>();
         let atlas_bytes = page.atlas.capacity()
             + page.mips.iter().map(Vec::capacity).sum::<usize>()
+            + page.pbr_atlas.capacity()
+            + page.pbr_mips.iter().map(Vec::capacity).sum::<usize>()
             + page.compressed_atlas.as_ref().map_or(0, |atlas| {
                 atlas.levels.iter().map(Vec::capacity).sum::<usize>()
             });
@@ -3416,6 +3587,8 @@ impl GpuPage {
         drop(page.indices);
         drop(page.atlas);
         drop(page.mips);
+        drop(page.pbr_atlas);
+        drop(page.pbr_mips);
         drop(page.compressed_atlas);
         let released = vertex_bytes + index_bytes + atlas_bytes;
         if released >= 1024 * 1024 {
@@ -3467,6 +3640,8 @@ impl GpuPage {
             normal,
             reflected,
             atlas_texture,
+            pbr_texture,
+            _pbr_allocation: pbr_allocation,
             atlas_thumb,
             atlas_allocation,
             _vertex_allocation: vertex_allocation,
@@ -4891,6 +5066,8 @@ mod page_tests {
             vertices: vec![vertex],
             indices: vec![0],
             atlas: vec![255; SIDE * 256 * 4],
+pbr_atlas: Vec::new(),
+pbr_mips: Vec::new(),
             compressed_atlas: None,
             processed: 0,
             used_height: 256,
@@ -4922,6 +5099,8 @@ mod page_tests {
             vertices: Vec::new(),
             indices: Vec::new(),
             atlas: vec![17; SIDE * rows * 4],
+pbr_atlas: Vec::new(),
+pbr_mips: Vec::new(),
             compressed_atlas: None,
             processed: 0,
             used_height: rows,
@@ -4956,6 +5135,8 @@ mod page_tests {
             vertices: Vec::new(),
             indices: Vec::new(),
             atlas: vec![3; SIDE * 128 * 4],
+pbr_atlas: Vec::new(),
+pbr_mips: Vec::new(),
             compressed_atlas: None,
             processed: 0,
             used_height: rows,
