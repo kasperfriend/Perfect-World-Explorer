@@ -22,6 +22,69 @@ fn apbr_height_curve(l: f32) -> f32 {
     return smoothstep(0.06, 0.88, x);
 }
 
+// Material-specific heightfield shaping profile:
+// - mode 0 (stone/brick/walls/roads): sharp mortar drop + flat stone top
+// - mode 1 (terrain/rock/soil): softer pitted/stratified transition
+// - mode 3 (bark): deep furrow contrast for vertical grain
+// - mode 4 (foliage): gentle organic curve without blocky embossing
+fn apbr_height_profile(l: f32, mode: f32) -> f32 {
+    let x = clamp(l, 0.0, 1.0);
+    if mode > 3.5 {
+        return smoothstep(0.10, 0.94, x);
+    }
+    if mode > 2.5 {
+        return pow(smoothstep(0.04, 0.86, x), 1.35);
+    }
+    if mode > 0.5 && mode < 1.5 {
+        return smoothstep(0.08, 0.92, x);
+    }
+    // Brick / stone / mortar: crisp grout channel
+    let s = smoothstep(0.05, 0.82, x);
+    return s * s * (3.0 - 2.0 * s);
+}
+
+// Low-frequency rotated world-space macro variation for anti-tiling on large walls,
+// plazas, roads, and terrain. Returns vec2(roughness_delta, ao_delta).
+fn apbr_macro_variation(world_pos: vec3<f32>) -> vec2<f32> {
+    let p = world_pos.xz * 0.065;
+    let rp = vec2<f32>(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);
+    let w1 = sin(rp.x * 1.13 + sin(rp.y * 0.79) * 1.4);
+    let w2 = cos(rp.y * 1.71 - cos(rp.x * 1.07) * 1.1);
+    let h = sin(world_pos.y * 0.19 + rp.x * 0.43);
+    let v = (w1 * 0.45 + w2 * 0.35 + h * 0.20);
+    return vec2<f32>(v * 0.075, v * 0.055);
+}
+
+// Toksvig-inspired normal-variance anti-aliasing: widens roughness with local
+// edge variance and camera distance so far cobbles/roofs don't sparkle in motion.
+fn apbr_toksvig_roughness(base_rough: f32, edge_strength: f32, dist: f32) -> f32 {
+    let dist_w = smoothstep(16.0, 140.0, dist);
+    let v = clamp(edge_strength * (0.28 + 0.72 * dist_w), 0.0, 0.85);
+    let r2 = base_rough * base_rough;
+    let var_r = clamp(r2 + v * v * 0.22, 0.04, 0.94);
+    return clamp(sqrt(var_r), 0.20, 0.97);
+}
+
+// Lightweight geometric contact micro-shadowing for corners, wall bases, and
+// recessed seams without requiring an extra full-screen depth pass.
+fn apbr_contact_ao(n_geo: vec3<f32>, local_var: f32, mode: f32, dist: f32) -> f32 {
+    let fade = 1.0 - smoothstep(24.0, 150.0, dist);
+    if fade <= 0.001 {
+        return 1.0;
+    }
+    let eave = 1.0 - smoothstep(-0.35, 0.28, n_geo.y);
+    let crevice = clamp(local_var * 1.65, 0.0, 0.40);
+    let mask = select(1.0, 0.30, mode > 3.5);
+    return clamp(1.0 - (eave * 0.14 + crevice * 0.26) * mask * fade, 0.68, 1.0);
+}
+
+// Normalized cliff triplanar projection weights from world normal.
+fn apbr_triplanar_weights(n: vec3<f32>) -> vec3<f32> {
+    let a = abs(apbr_safe_norm(n, vec3<f32>(0.0, 1.0, 0.0)));
+    let w = a * a * a * a;
+    return w / max(w.x + w.y + w.z, 1e-4);
+}
+
 fn apbr_safe_norm(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let len_sq = dot(v, v);
     if len_sq > 1e-10 {
@@ -471,11 +534,20 @@ fn apbr_shade_sculpt(
     let n = apbr_safe_norm(perturbed_n, n_geo);
 
     let mat = apbr_classify_v2(albedo, mode, local_var, edge_strength);
-    var roughness = select(mat.x, clamp(roughness_override, 0.22, 0.97), roughness_override > 0.0);
+    let macro_v = apbr_macro_variation(world_pos);
+    let base_rough_raw = select(mat.x, clamp(roughness_override, 0.22, 0.97), roughness_override > 0.0);
+    let macro_mask = select(1.0, 0.25, mode > 1.5);
+    var roughness = apbr_toksvig_roughness(
+        clamp(base_rough_raw + macro_v.x * macro_mask, 0.20, 0.97),
+        edge_strength,
+        dist,
+    );
     let metallic = mat.y;
     let base_ao = apbr_horizon_ao(n_geo, mat.z, local_var, mode);
     let cav_ao = apbr_cavity_ao(cavity, mode, params.y);
-    let ao = clamp(base_ao * cav_ao, 0.46, 1.10);
+    let contact_ao = apbr_contact_ao(n_geo, local_var, mode, dist);
+    let macro_ao = clamp(1.0 + macro_v.y * macro_mask, 0.92, 1.08);
+    let ao = clamp(base_ao * cav_ao * contact_ao * macro_ao, 0.42, 1.12);
     let sheen_w = mat.w;
 
     var wet_mask = 0.0;
@@ -556,10 +628,14 @@ fn apbr_shade_sculpt(
 
     var sss = vec3<f32>(0.0);
     if translucency_strength > 0.001 {
-        let back = pow(clamp(dot(v, -l), 0.0, 1.0), 2.8);
-        let wrap = clamp(0.25 + 0.75 * dot(-n_geo, l), 0.0, 1.0);
+        let back = pow(clamp(dot(v, -l), 0.0, 1.0), 2.4);
+        let wrap_back = clamp(0.32 + 0.68 * dot(-n_geo, l), 0.0, 1.0);
         let blade_glint = pow(max(ndh, 0.0), 12.0) * 0.14 * smoothstep(3.5, 4.5, mode + 0.6);
-        sss = albedo * sun_color * (back * 0.65 + wrap * 0.15 + blade_glint) * translucency_strength * max(daylight, 0.10);
+        sss = albedo * sun_color * (back * 0.80 + wrap_back * 0.22 + blade_glint) * translucency_strength * max(daylight, 0.12);
+    } else if mode < 1.5 || mode > 4.5 {
+        // Gentle wrap-diffuse fill on carved stone/jade ornaments & skin in shadow.
+        let wrap_fill = clamp((dot(n_geo, l) + 0.35) / 1.35, 0.0, 1.0) * (1.0 - ndl_geo) * 0.06;
+        sss = albedo * sun_color * wrap_fill * max(daylight, 0.10);
     }
 
     let pbr_out = apbr_soft_shoulder(diffuse_base + direct_spec + coat_spec + dual_lobe + point_spec + ibl_spec + sheen + sss);

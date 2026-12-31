@@ -2912,16 +2912,18 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
   var m_rgb=t.rgb;
   if !is_face && m_dist<44. {
    let mp_fade=1.-smoothstep(14.,44.,m_dist);
+   let m_ndv=abs(dot(normalize(v.normal),normalize(p.eye_position.xyz-v.world)));
+   let m_steps=u32(mix(10.,4.,clamp(m_ndv,0.,1.)));
    let mp_vec=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,p.eye_position.xyz-v.world,0.055*mp.y*mp_fade,vec2<f32>(0.032));
    if dot(mp_vec,mp_vec)>1e-10 {
-    let ms=mp_vec*(1./6.);let mlh=1./6.;
+    let mlh=1./f32(m_steps);let ms=mp_vec*mlh;
     var cd=0.;var pd=0.;var cuv=v.uv;var puv=v.uv;
-    var ch=1.-apbr_height_curve(apbr_luma(t.rgb));var ph=ch;
-    for (var mi=0u; mi<6u; mi=mi+1u) {
-     if cd>=ch {break;}
+    var ch=1.-apbr_height_profile(apbr_luma(t.rgb),0.);var ph=ch;
+    for (var mi=0u; mi<10u; mi=mi+1u) {
+     if mi>=m_steps || cd>=ch {break;}
      puv=cuv;ph=ch;pd=cd;
      cuv=cuv+ms;cd=cd+mlh;
-     ch=1.-apbr_height_curve(apbr_luma(textureSampleLevel(image,image_sampler,cuv,m_layer,0.).rgb));
+     ch=1.-apbr_height_profile(apbr_luma(textureSampleLevel(image,image_sampler,cuv,m_layer,0.).rgb),0.);
     }
     let ad=ch-cd;let bd=ph-pd;
     m_uv=mix(cuv,puv,clamp(ad/(ad-bd+1e-5),0.,1.));
@@ -2944,7 +2946,19 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
   let m_var=(abs(ml_xp-mlp)+abs(ml_xn-mlp)+abs(ml_yp-mlp)+abs(ml_yn-mlp))*0.25;
   let m_bump=select(0.88,0.08,is_face)*mp.y;
   let m_n=apbr_uv_bump_normal(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,m_uvg,m_bump,m_dist);
-  let m_dsh=select(apbr_dir_self_shadow(m_uvg,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,normalize(-p.direction.xyz),m_dist,mp.y),1.,is_face);
+  var m_dsh=select(apbr_dir_self_shadow(m_uvg,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,normalize(-p.direction.xyz),m_dist,mp.y),1.,is_face);
+  if !is_face && m_dist<44. {
+   let ms_fade=1.-smoothstep(14.,44.,m_dist);
+   let ms_ray=apbr_pom_step_uv(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,-p.direction.xyz,0.048*mp.y*ms_fade,vec2<f32>(0.024));
+   let ms_bh=apbr_height_profile(apbr_luma(m_rgb),0.);
+   var ms_occ=0.;
+   for (var msi=1u; msi<=4u; msi=msi+1u) {
+    let mst=f32(msi)*0.25;
+    let msh=apbr_height_profile(apbr_luma(textureSampleLevel(image,image_sampler,m_uv-ms_ray*mst,m_layer,0.).rgb),0.);
+    ms_occ=max(ms_occ,clamp((msh-ms_bh-mst*0.18)*1.75,0.,1.));
+   }
+   m_dsh=min(m_dsh,1.-ms_occ*0.32*ms_fade);
+  }
   let m_spec=select(0.38,0.18,is_face);
   let sun_c=max(p.diffuse.rgb+p.specular.rgb*0.35,vec3<f32>(0.25));
   let dl=clamp(dot(p.diffuse.rgb,vec3<f32>(0.2126,0.7152,0.0722))*1.15,0.12,1.);

@@ -710,7 +710,7 @@ struct Out {@builtin(position) pos:vec4<f32>,@location(0) normal:vec3<f32>,@loca
    let t_mode=select(3.,4.,i.kind>3.5);
    let t_bump=select(1.05,0.18,i.kind>3.5)*tp.y;
    let t_spec=select(0.12,0.14,i.kind>3.5);
-   let t_sss=select(0.,0.34,i.kind>3.5);
+   let t_sss=select(0.,0.44,i.kind>3.5);
    let tn=apbr_bump_from_derivs(i.normal,tw_dx,tw_dy,t_ldx,t_ldy,t_bump,length(camera.grass_eye.xyz-i.world));
    tree_rgb=apbr_shade_sculpt(tree_rgb,tex.rgb,i.normal,tn,i.world,camera.grass_eye.xyz,camera.region_direction.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),t_mode,0.06,0.04,tp,camera.clip.x,0.,0.,t_spec,t_sss,clamp((apbr_luma(tex.rgb)-0.25)*0.55,-0.32,0.18),1.);
   }

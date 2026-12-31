@@ -35,7 +35,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_rgb = textureLoad(src_albedo, p, 0).rgb;
     let c_luma = bake_luma(c_rgb);
 
-    // 3x3 Sobel height gradient
+    // 3x3 Scharr height gradient (stronger rotational symmetry than Sobel)
     let tl = bake_sample(p + vec2<i32>(-1, -1));
     let tc = bake_sample(p + vec2<i32>( 0, -1));
     let tr = bake_sample(p + vec2<i32>( 1, -1));
@@ -45,8 +45,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bc = bake_sample(p + vec2<i32>( 0,  1));
     let br = bake_sample(p + vec2<i32>( 1,  1));
 
-    let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
-    let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+    let gx = ((3.0 * tr + 10.0 * mr + 3.0 * br) - (3.0 * tl + 10.0 * ml + 3.0 * bl)) * 0.25;
+    let gy = ((3.0 * bl + 10.0 * bc + 3.0 * br) - (3.0 * tl + 10.0 * tc + 3.0 * tr)) * 0.25;
     let n = normalize(vec3<f32>(-gx * params.normal_strength, -gy * params.normal_strength, 1.0));
 
     // Local variance for false-metal suppression (matte plaster vs polished metal)
