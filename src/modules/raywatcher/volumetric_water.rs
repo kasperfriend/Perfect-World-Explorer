@@ -2010,8 +2010,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Cheap 2-tap depth-gradient coastal wave refraction: bend rolling swells parallel to shorelines.
+    // Initialize shore_blend from shore_prox so gentle flat beaches always receive breaking surf waves.
     var shore_dir = vec2<f32>(0.916, 0.401);
-    var shore_blend = 0.0;
+    var shore_blend = shore_prox * 0.45;
     if (depth > 0.00001 && water_depth > 0.15 && water_depth < 12.0 && best_t < 260.0) {
         let px_r = clamp(full_px + vec2<i32>(3, 0), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
         let px_d = clamp(full_px + vec2<i32>(0, 3), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
@@ -2109,9 +2110,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let optical_len = max(water_depth, 0.0) / max(ndotv, 0.35);
     let trans = exp2(max(sigma, vec3<f32>(0.0)) * (clamp(optical_len, 0.0, 45.0) * -1.442695));
     let shallow_band = 1.0 - exp2(-clamp(water_depth * 0.89447093, 0.0, 57.707802));
-    let shallow_glow = mix(vec3<f32>(0.038, 0.268, 0.240), vec3<f32>(0.032, 0.315, 0.295), blue_mix) * daylight * brightness;
-    let trough_ao = mix(0.68, 1.12, smoothstep(-0.38, 0.34, disp_y / max(w_amp, 0.26)));
-    let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.55), deep_scatter, saturate(shallow_band * 0.85)) * trough_ao;
+    let shallow_glow = mix(vec3<f32>(0.025, 0.345, 0.355), vec3<f32>(0.018, 0.415, 0.445), blue_mix) * daylight * brightness;
+    let trough_ao = mix(0.48, 1.24, smoothstep(-0.42, 0.38, disp_y / max(w_amp, 0.24)));
+    let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.62), deep_scatter, saturate(shallow_band * 0.88)) * trough_ao;
     var water_col = max(bed_col, vec3<f32>(0.0)) * trans + max(scatter_col, vec3<f32>(0.0)) * (1.0 - trans);
 
     // Drifting cloud shadow + analytic wave-crest self-shadowing on steep rolling backs.
@@ -2235,9 +2236,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var shore_surf_out = 0.0;
     if (u.optics.w > 0.001) {
         let f_drift = vec2<f32>(time * 0.15, -time * 0.11);
-        let fw_x = fbm2(hit_pos.xz * 0.65 + f_drift) - 0.5;
-        let fw_y = fbm2(hit_pos.xz * 0.62 - f_drift + vec2<f32>(7.4, 13.1)) - 0.5;
-        let f_warp = vec2<f32>(fw_x, fw_y);
+        // Divergence-free curl swirl gives retreating surf foam organic circular eddy motion.
+        let sw_p = hit_pos.xz * 0.38 + vec2<f32>(time * 0.08, -time * 0.06);
+        let sw_eps = 0.22;
+        let sw_n0 = grad_noise(sw_p);
+        let sw_nx = (grad_noise(sw_p + vec2<f32>(sw_eps, 0.0)) - sw_n0) * (1.0 / sw_eps);
+        let sw_nz = (grad_noise(sw_p + vec2<f32>(0.0, sw_eps)) - sw_n0) * (1.0 / sw_eps);
+        let eddy_swirl = vec2<f32>(sw_nz, -sw_nx) * (0.45 + 1.15 * shore_prox);
+        let fw_x = fbm2(hit_pos.xz * 0.65 + eddy_swirl * 0.65 + f_drift) - 0.5;
+        let fw_y = fbm2(hit_pos.xz * 0.62 - eddy_swirl * 0.65 - f_drift + vec2<f32>(7.4, 13.1)) - 0.5;
+        let f_warp = vec2<f32>(fw_x, fw_y) + eddy_swirl * 0.32;
         let froth_macro = fbm4(hit_pos.xz * 1.45 + f_warp * 2.1 + f_drift);
         let froth_fine = fbm4(hit_pos.xz * 4.20 - f_warp * 1.2 - f_drift * 1.2 + vec2<f32>(11.7, 4.3));
         let froth_cloud = saturate(froth_macro * 0.58 + froth_fine * 0.42);
@@ -2318,7 +2326,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Optional 3D raymarched plunging curling wave barrels (24 adaptive steps + 3-step bisection refinement).
     if (curl_waves_enabled && shore_prox > 0.10 && best_t < 115.0 && water_depth > 0.30 && water_depth < 14.5 && wave_h > 0.06) {
-        let barrel_h = clamp(wave_h * (1.35 + 1.25 * shore_prox), 0.35, 3.10);
+        let barrel_h = clamp(wave_h * (1.35 + 1.35 * shore_prox), 0.35, 3.15) * smoothstep(0.10, 0.42, shore_prox);
         let t_start = max(best_t - barrel_h * 4.4, 0.15);
         let t_end = best_t + barrel_h * 0.40;
         let min_step = max((t_end - t_start) / 28.0, 0.04);
