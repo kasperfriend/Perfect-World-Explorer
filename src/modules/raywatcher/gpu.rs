@@ -8888,7 +8888,7 @@ mod phase_r1_tests {
                             break;
                         }
                     } else {
-                        let inv = glam::Vec3::new(if ray_direction.x.abs() > 1e-8 { 1.0 / ray_direction.x } else { 0.0 }, if ray_direction.y.abs() > 1e-8 { 1.0 / ray_direction.y } else { 0.0 }, if ray_direction.z.abs() > 1e-8 { 1.0 / ray_direction.z } else { 0.0 });
+                        let inv = 1.0 / ray_direction;
                         let t0 = (minimum - ray_origin) * inv;
                         let t1 = (maximum - ray_origin) * inv;
                         entry = entry.max(t0.min(t1));

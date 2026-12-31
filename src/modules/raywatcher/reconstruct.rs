@@ -3438,7 +3438,7 @@ mod dlss_rr_motion_and_exposure_regression_tests {
             glam::Vec2::new(-0.3125, 0.4375),
             glam::Vec2::ZERO,
         ] {
-            let raster_sample = current_unjittered + jitter / extent.max(1.0);
+            let raster_sample = current_unjittered + jitter / extent.max(glam::Vec2::splat(1.0));
             let recovered = raster_sample - jitter / extent;
             assert!((recovered - current_unjittered).length() < 1e-7);
             let motion = (current_unjittered - recovered) * extent;
