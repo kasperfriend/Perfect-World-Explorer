@@ -553,6 +553,7 @@ mod gpu {
             cloud_shadow_params: [f32; 4],
             water: &[WaterSurface],
             walker_pos: Option<(Vec3, bool)>,
+            unjittered_vp: glam::Mat4,
         ) {
             if !settings.volumetric_water_active() || water.is_empty() {
                 self.invalidate_history();
@@ -682,9 +683,11 @@ mod gpu {
 
             let bg_view = raster_copy_view.unwrap_or(&self.sim_views[write_idx]);
             let sun_dir = frame.sun.direction.normalize_or_zero();
+            // Use unjittered VP / inverse VP so physical water planes & reflections stay rock-solid world-locked.
+            let unjittered_inv_vp = unjittered_vp.inverse();
             let shade_u = WaterUniforms {
-                inv_view_projection: frame.inv_view_projection.to_cols_array_2d(),
-                view_projection: frame.view_projection.to_cols_array_2d(),
+                inv_view_projection: unjittered_inv_vp.to_cols_array_2d(),
+                view_projection: unjittered_vp.to_cols_array_2d(),
                 eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
                 sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, frame.lighting.daylight],
                 sun_color: [
@@ -992,13 +995,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var foam = adv.b * foam_decay;
 
     // 9-point isotropic Laplacian propagates circular rings without square/diamond grid bias.
-    let avg = (l + r + d + up) * 0.20 + (tl + tr + bl + br) * 0.05;
+    let avg = ((l + r) + (d + up)) * 0.20 + ((tl + tr) + (bl + br)) * 0.05;
     vel += (avg - height) * 0.44;
     vel *= u.sim.z;
     height = clamp((height + vel) * 0.995, -1.6, 1.6);
 
     let inv_dims = 1.0 / vec2<f32>(dims);
-    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * inv_dims;
+    let uv = (vec2<f32>(px) + 0.5) * inv_dims;
     let world_xz = u.region.xy + (uv - vec2<f32>(0.5)) * u.region.z;
 
     // Inject dipole bow/stern impulses for crisp rings & V-wake (no giant white blobs).
@@ -1007,11 +1010,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let imp = u.impulses[i];
         let d_vec = world_xz - imp.xy;
         let d2 = dot(d_vec, d_vec);
+        if (abs(imp.w) < 1e-4) { continue; }
         let rad = max(imp.z, 0.35);
         if (d2 < rad * rad) {
             let inv_rad = 1.0 / rad;
             let t = sqrt(d2) * inv_rad;
-            let falloff = cos(t * 1.5707963);
+            let falloff = 1.0 - t * t;
             let ring = falloff * falloff;
             vel += clamp(imp.w, -1.0, 1.0) * ring * 0.36;
             // Foam forms only around the thin crest edge, never a solid filled disk.
@@ -1043,8 +1047,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Smooth border fade prevents seam reflections along the moving sim window.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let border = smoothstep(0.0, 0.09, edge);
-    textureStore(next_sim, px, vec4<f32>(height * border, vel * border, foam * border, foam_age * border));
+    let border = select(smoothstep(0.0, 0.09, edge), 1.0, edge >= 0.09);
+    textureStore(next_sim, px, vec4<f32>(height, vel, foam, foam_age) * border);
 }
 "#;
 
@@ -1089,20 +1093,20 @@ fn sample_cloud_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
     return mix(1.0, 0.42, local_cov * 0.85);
 }
 
-// Blend live volumetric clouds into sky reflection or underwater Snell's window via projected direction.
+// Sample procedural world-space wispy cloud reflection matched to the drifting weather map
+// instead of projecting a frustum-bound camera rectangle (eliminates the moving square sky tile).
 fn blend_live_clouds(base_col: vec3<f32>, origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
-    if (u.color.z < 0.5 || dir.y <= 0.01) { return base_col; }
-    let far_p = origin + dir * 700.0;
-    let clip = u.view_projection * vec4<f32>(far_p, 1.0);
-    if (clip.w <= 0.05) { return base_col; }
-    let ndc = clip.xy / clip.w;
-    let cuv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (any(cuv < vec2<f32>(0.01)) || any(cuv > vec2<f32>(0.99))) { return base_col; }
-    let edge = min(min(cuv.x, 1.0 - cuv.x), min(cuv.y, 1.0 - cuv.y));
-    let fade = smoothstep(0.01, 0.14, edge);
-    let c = textureSampleLevel(cloud_tex, linear_samp, cuv, 0.0);
-    let ca = clamp(c.a, 0.0, 1.0) * fade;
-    return base_col * (1.0 - ca) + c.rgb * fade;
+    if (u.color.z < 0.5 || dir.y <= 0.02) { return base_col; }
+    let alt = max(u.cloud_shadow.x - origin.y, 180.0);
+    let t_cloud = min(alt / max(dir.y, 0.08), 8000.0);
+    let cloud_xz = origin.xz + dir.xz * t_cloud;
+    let w_uv = (cloud_xz + u.cloud_shadow.yz) * 0.00014;
+    let cov = clamp(u.cloud_shadow.w, 0.0, 1.0);
+    let w_cov = smoothstep(0.26, 0.78, textureSampleLevel(cloud_weather_tex, linear_samp, w_uv, 0.0).r);
+    let density = clamp(w_cov * (0.45 + cov * 0.95), 0.0, 1.0) * smoothstep(0.02, 0.18, dir.y);
+    let sun_lit = max(u.sun_color.rgb * u.sun_color.w, vec3<f32>(0.25)) * max(u.sun_dir.w, 0.16);
+    let cloud_col = mix(u.ambient_color.rgb * 0.85, min(sun_lit * 1.1, vec3<f32>(1.4)), 0.62);
+    return mix(base_col, cloud_col, density * 0.42);
 }
 
 const PI: f32 = 3.14159265;
@@ -1222,7 +1226,8 @@ fn gerstner_wave(
     return amp * s;
 }
 
-// Non-repeating golden-angle Gerstner wave spectrum with coastal refraction & analytical Jacobian folding.
+// Non-repeating organic multi-octave warped Gerstner spectrum + rotated FBM micro-ripples.
+// Eliminates parallel line-after-line wave bands, pinstriped faces, and high-frequency aliasing.
 fn eval_waves_gerstner(
     xz: vec2<f32>,
     w_amp: f32,
@@ -1233,77 +1238,67 @@ fn eval_waves_gerstner(
     slope: ptr<function, vec2<f32>>,
     jacobian: ptr<function, f32>,
 ) -> f32 {
-    let wx = grad_noise(xz * 0.031 + vec2<f32>(time * 0.04, -time * 0.025)) - 0.5;
-    let wy = grad_noise(xz * 0.029 + vec2<f32>(-time * 0.03, time * 0.035) + vec2<f32>(17.3, 9.1)) - 0.5;
-    let p_warp = xz + vec2<f32>(wx, wy) * 6.4;
+    // 2-octave macro + medium domain warp breaks parallel sine ridges into unique, organic rolling hills.
+    let w1x = grad_noise(xz * 0.017 + vec2<f32>(time * 0.025, -time * 0.018)) - 0.5;
+    let w1y = grad_noise(xz * 0.019 + vec2<f32>(-time * 0.021, time * 0.027) + vec2<f32>(17.3, 9.1)) - 0.5;
+    let w2x = grad_noise(xz * 0.053 + vec2<f32>(-time * 0.042, time * 0.031) + vec2<f32>(5.7, 23.4)) - 0.5;
+    let w2y = grad_noise(xz * 0.049 + vec2<f32>(time * 0.037, -time * 0.029) + vec2<f32>(31.2, 4.8)) - 0.5;
+    let p_warp = xz + vec2<f32>(w1x, w1y) * 16.5 + vec2<f32>(w2x, w2y) * 5.8;
+
+    // Spatial amplitude envelope so wave groups build and subside naturally across the water surface.
+    let env_n = grad_noise(xz * 0.009 + vec2<f32>(time * 0.012, time * 0.008) + vec2<f32>(11.4, -7.2));
+    let w_eff = w_amp * mix(0.62, 1.28, env_n);
 
     var jxx = 1.0;
     var jxz = 0.0;
     var jzz = 1.0;
 
-    // Bend primary swell toward local shallow shore contour when approaching coastlines.
+    // Golden-angle well-spread wave directions (zero harmonic alignment).
     var d1 = vec2<f32>(0.916, 0.401);
     var d2 = vec2<f32>(-0.623, 0.782);
     if (shore_blend > 0.001) {
-        let d1_raw = mix(d1, shore_dir, shore_blend * 0.72);
+        let d1_raw = mix(d1, shore_dir, shore_blend * 0.65);
         d1 = d1_raw * inverseSqrt(max(dot(d1_raw, d1_raw), 1e-8));
-        let d2_raw = mix(d2, shore_dir, shore_blend * 0.42);
+        let d2_raw = mix(d2, shore_dir, shore_blend * 0.35);
         d2 = d2_raw * inverseSqrt(max(dot(d2_raw, d2_raw), 1e-8));
     }
     let d3 = vec2<f32>(0.114, -0.993);
+    let d4 = vec2<f32>(-0.848, -0.530);
 
     var h = 0.0;
-    // Band 1: 3D Gerstner rolling coastal wave ridges (horizontal crest pinching + Jacobian folding).
-    h += gerstner_wave(p_warp, d1, 0.137, 0.95, 0.48 * w_amp, 0.58 + shore_blend * 0.18, time, slope, &jxx, &jxz, &jzz);
-    h += gerstner_wave(p_warp, d2, 0.188, 1.18, 0.27 * w_amp, 0.44 + shore_blend * 0.12, time, slope, &jxx, &jxz, &jzz);
-    h += gerstner_wave(p_warp, d3, 0.262, 1.48, 0.15 * w_amp, 0.34, time, slope, &jxx, &jxz, &jzz);
+    // Band 1: 4 irrational golden-angle Gerstner swells (organic intersecting ridges).
+    h += gerstner_wave(p_warp, d1, 0.113, 0.89, 0.36 * w_eff, 0.48 + shore_blend * 0.14, time, slope, &jxx, &jxz, &jzz);
+    h += gerstner_wave(p_warp, d2, 0.167, 1.13, 0.24 * w_eff, 0.38 + shore_blend * 0.10, time, slope, &jxx, &jxz, &jzz);
+    h += gerstner_wave(p_warp, d3, 0.229, 1.37, 0.16 * w_eff, 0.30, time, slope, &jxx, &jxz, &jzz);
+    h += gerstner_wave(p_warp, d4, 0.293, 1.61, 0.10 * w_eff, 0.24, time, slope, &jxx, &jxz, &jzz);
     (*jacobian) = jxx * jzz - jxz * jxz;
 
-    // Band 2: Organic mid chop (gentle irrational ratios, distance-faded).
-    let mid_fade = 1.0 - smoothstep(200.0, 760.0, dist);
-    let m_amp = w_amp * mid_fade;
+    // Band 2: Organic cross-chop (distance-faded for clean distant water).
+    let mid_fade = 1.0 - smoothstep(140.0, 620.0, dist);
+    let m_amp = w_eff * mid_fade;
     if (m_amp > 0.001) {
-        h += trochoid_wave(p_warp, vec2<f32>(-0.961, -0.276), 0.461, 1.92, 0.056 * m_amp, 1.30, time, slope);
-        h += trochoid_wave(p_warp, vec2<f32>(0.448, -0.894), 0.739, 2.38, 0.030 * m_amp, 1.25, time, slope);
-        h += trochoid_wave(p_warp, vec2<f32>(-0.292, 0.956), 1.193, 2.86, 0.015 * m_amp, 1.20, time, slope);
+        h += trochoid_wave(p_warp, vec2<f32>(-0.961, -0.276), 0.419, 1.87, 0.048 * m_amp, 1.28, time, slope);
+        h += trochoid_wave(p_warp, vec2<f32>(0.448, -0.894), 0.683, 2.29, 0.028 * m_amp, 1.22, time, slope);
+        h += trochoid_wave(p_warp, vec2<f32>(-0.292, 0.956), 1.069, 2.71, 0.014 * m_amp, 1.18, time, slope);
     }
 
-    // Band 3: 6 golden-angle non-orthogonal shimmering capillaries with noise phase breakup (no grid hatching).
-    let cap_fade = (1.0 - smoothstep(25.0, 175.0, dist)) * (0.26 + 0.40 * min(w_amp, 1.4));
+    // Band 3: Smooth rotated multi-octave gradient-noise micro-ripples (zero grid hatching, zero aliasing).
+    let cap_fade = (1.0 - smoothstep(22.0, 190.0, dist)) * (0.28 + 0.42 * min(w_amp, 1.3));
     if (cap_fade > 0.01) {
-        let j = (grad_noise(p_warp * 0.47 + vec2<f32>(time * 0.22, -time * 0.19)) - 0.5) * 1.4;
-        let c1 = vec2<f32>( 0.961,  0.276);
-        let c2 = vec2<f32>(-0.737,  0.676);
-        let c3 = vec2<f32>( 0.087, -0.996);
-        let c4 = vec2<f32>( 0.588,  0.809);
-        let c5 = vec2<f32>(-0.951, -0.309);
-        let c6 = vec2<f32>(-0.309, -0.951);
-        let ph1 = dot(p_warp, c1) * 4.7 + time * 3.1 + j;
-        let ph2 = dot(p_warp, c2) * 7.1 - time * 3.7 - j * 0.8;
-        let ph3 = dot(p_warp, c3) * 10.3 + time * 4.3 + j * 0.6;
-        let ph4 = dot(p_warp, c4) * 14.1 - time * 4.9 - j * 0.5;
-        let ph5 = dot(p_warp, c5) * 18.7 + time * 5.4 + j * 0.4;
-        let ph6 = dot(p_warp, c6) * 23.3 - time * 6.0 - j * 0.3;
-        (*slope) += (
-            c1 * cos(ph1) * 0.0056
-            + c2 * cos(ph2) * 0.0046
-            + c3 * cos(ph3) * 0.0038
-            + c4 * cos(ph4) * 0.0030
-            + c5 * cos(ph5) * 0.0024
-            + c6 * cos(ph6) * 0.0019
-        ) * cap_fade;
-        // Fine flow striations combed down steep rolling wave faces.
-        if (h > -0.05) {
-            let face_mask = smoothstep(0.14, 0.58, length(*slope)) * smoothstep(-0.05, 0.28, h);
-            if (face_mask > 0.001) {
-                let s_dir = vec2<f32>(0.916, 0.401);
-                let s_perp = vec2<f32>(-0.401, 0.916);
-                let stria_u = dot(p_warp, s_perp) * 6.8 + j * 1.4;
-                let stria_v = dot(p_warp, s_dir) * 1.15 + time * 1.1;
-                let stria_g = cos(stria_u) * (0.55 + 0.45 * sin(stria_v)) * 0.042 * face_mask * cap_fade;
-                (*slope) += s_perp * stria_g;
-            }
-        }
+        let eps = 0.22;
+        let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
+        let uv1 = p_warp * 0.42 + vec2<f32>(time * 0.21, -time * 0.16);
+        let uv2 = rot * (p_warp * 0.93) + vec2<f32>(-time * 0.29, time * 0.23) + vec2<f32>(13.7, 29.1);
+        let n1c = grad_noise(uv1);
+        let n1x = grad_noise(uv1 + vec2<f32>(eps, 0.0));
+        let n1z = grad_noise(uv1 + vec2<f32>(0.0, eps));
+        let n2c = grad_noise(uv2);
+        let n2x = grad_noise(uv2 + vec2<f32>(eps, 0.0));
+        let n2z = grad_noise(uv2 + vec2<f32>(0.0, eps));
+        let g1 = vec2<f32>(n1x - n1c, n1z - n1c) * (1.0 / eps);
+        let g2 = vec2<f32>(n2x - n2c, n2z - n2c) * (1.0 / eps);
+        let fine_fade = 1.0 - smoothstep(14.0, 95.0, dist);
+        (*slope) += (g1 * 0.055 + g2 * (0.032 * fine_fade)) * cap_fade;
     }
     return h;
 }
@@ -1330,7 +1325,8 @@ fn caustic_pattern(xz: vec2<f32>, time: f32) -> f32 {
     let p2 = rot * (xz - warp * 0.7) * 0.57 + vec2<f32>(-time * 0.11, time * 0.16);
     let e1 = 1.0 - smoothstep(0.0, 0.24, voronoi_edge(p1));
     let e2 = 1.0 - smoothstep(0.0, 0.24, voronoi_edge(p2));
-    return pow(clamp(e1 * 0.65 + e2 * 0.65, 0.0, 1.0), 1.9);
+    let ca = clamp((e1 + e2) * 0.65, 0.0, 1.0);
+    return ca * ca;
 }
 
 fn fresnel_water(cos_t: f32) -> f32 {
@@ -1352,7 +1348,8 @@ fn ggx_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
 }
 
 fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
-    let d = normalize(dir);
+    let dl2 = dot(dir, dir);
+    let d = select(vec3<f32>(0.0, 1.0, 0.0), dir * inverseSqrt(max(dl2, 1e-8)), dl2 > 1e-8);
     let ad = abs(d);
     var face = 0u;
     var uc = 0.0;
@@ -1371,7 +1368,7 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
         if (d.z >= 0.0) { face = 4u; uc =  d.x; vc = -d.y; }
         else            { face = 5u; uc = -d.x; vc = -d.y; }
     }
-    let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.01), vec2<f32>(0.99));
+    let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
     let dim = vec2<f32>(textureDimensions(src_sky_env));
     let fw = dim.x / 3.0;
     let fh = dim.y / 2.0;
@@ -1419,6 +1416,7 @@ fn trace_ssr(
 ) -> vec4<f32> {
     let max_dist = 240.0;
     let full_dim_f = vec2<f32>(full_dim);
+    let inv_full_dim_f = 1.0 / max(full_dim_f, vec2<f32>(1.0));
     let full_dim_max = full_dim - vec2<i32>(1);
     var t = 1.6;
     var prev_t = 0.0;
@@ -1498,16 +1496,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let th = u.extents.w;
     if (gid.x >= tw || gid.y >= th) { return; }
 
-    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(tw), f32(th));
+    let inv_t = 1.0 / vec2<f32>(f32(tw), f32(th));
+    let uv = (vec2<f32>(gid.xy) + 0.5) * inv_t;
     let full_dim = vec2<i32>(textureDimensions(scene_depth));
     let full_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
     let depth = textureLoad(scene_depth, full_px, 0);
 
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let eye = u.eye.xyz;
-    let far_h = u.inv_view_projection * vec4<f32>(ndc, 0.0001, 1.0);
+    let near_h = u.inv_view_projection * vec4<f32>(ndc, 1.0, 1.0);
+    let far_h = u.inv_view_projection * vec4<f32>(ndc, 0.001, 1.0);
+    let near_w = max(abs(near_h.w), 1e-6) * select(-1.0, 1.0, near_h.w >= 0.0);
     let far_w = max(abs(far_h.w), 1e-6) * select(-1.0, 1.0, far_h.w >= 0.0);
-    let rd_raw = far_h.xyz / far_w - eye;
+    let rd_raw = (far_h.xyz / far_w) - (near_h.xyz / near_w);
     let ray_dir = rd_raw * inverseSqrt(max(dot(rd_raw, rd_raw), 1e-8));
 
     var scene_dist = 12000.0;
@@ -1515,7 +1516,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (depth > 0.00001) {
         let sh = u.inv_view_projection * vec4<f32>(ndc, depth, 1.0);
         scene_world = sh.xyz / max(sh.w, 1e-6);
-        scene_dist = length(scene_world - eye);
+        let sw_d = scene_world - eye;
+        let sw_l2 = dot(sw_d, sw_d);
+        scene_dist = sw_l2 * inverseSqrt(max(sw_l2, 1e-12));
     }
 
     let water_count = min(u.flags.x, 16u);
@@ -1773,6 +1776,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Depth-guarded screen-space refraction + chromatic prism split in shallow water (skipped when raster_bg disabled).
     var bed_col = shallow_tint;
     let full_dim_f = vec2<f32>(full_dim);
+    let inv_full_dim_f = vec2<f32>(1.0) / max(full_dim_f, vec2<f32>(1.0));
     let full_dim_max = full_dim - vec2<i32>(1);
     if (u.flags.z != 0u) {
         let refract_scale = clamp(water_depth * 0.0055, 0.0, 0.015);
@@ -1810,7 +1814,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Drifting cloud shadow + analytic wave-crest self-shadowing on steep rolling backs.
     let c_shadow = sample_cloud_shadow(hit_pos, sun_dir);
     var wave_self_shadow = 1.0;
-    if (w_amp > 0.02 && wave_steepness > 0.18 && c_shadow > 0.05) {
+    if (w_amp > 0.02 && wave_steepness > 0.18 && c_shadow > 0.05 && sun_dir.y > 0.03) {
         let sun_probe_h = swell_height(hit_pos.xz + sun_dir.xz * 4.2, w_amp, time);
         wave_self_shadow = 1.0 - smoothstep(0.08, 0.65, (sun_probe_h - disp_y) * 0.95) * smoothstep(0.18, 0.62, wave_steepness) * 0.36;
     }
@@ -1818,11 +1822,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Normal-aware tri-planar chromatic Voronoi caustics wrapping around submerged rocks, walls & Walker legs.
     if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 28.0) {
-        let c_fade = exp(-water_depth * 0.16 / clarity) * smoothstep(0.0, 0.45, water_depth);
+        let c_fade = exp(-water_depth * (0.16 / clarity)) * smoothstep(0.0, 0.45, water_depth);
         let disp = 0.055 * (1.0 - smoothstep(1.5, 12.0, water_depth));
         var c_uv = scene_world.xz;
         if (c_fade > 0.005) {
-        let inv_full_dim_f = vec2<f32>(1.0) / max(full_dim_f, vec2<f32>(1.0));
         let cp_r = clamp(full_px + vec2<i32>(1, 0), vec2<i32>(0), full_dim_max);
         let cp_d = clamp(full_px + vec2<i32>(0, 1), vec2<i32>(0), full_dim_max);
         let cd_r = textureLoad(scene_depth, cp_r, 0);
@@ -1863,7 +1866,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let steep_face = smoothstep(0.10, 0.52, wave_steepness);
         let sss_raw = -sun_dir + normal * 0.40;
         let sss_dir = sss_raw * inverseSqrt(max(dot(sss_raw, sss_raw), 1e-8));
-        let sss_back = pow(max(dot(v, sss_dir), 0.0), 3.2);
+        let sss_d = max(dot(v, sss_dir), 0.0);
+        let sss_back = sss_d * sss_d * sss_d;
         let sss_wrap = 0.28 + 0.72 * sss_back;
         let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-water_depth * 0.42)) * u.params.x;
         let sss_tint = mix(vec3<f32>(0.06, 0.30, 0.24), vec3<f32>(0.03, 0.42, 0.44), blue_mix);
@@ -1886,8 +1890,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let shimmer_fade = 1.0 - smoothstep(90.0, 320.0, best_t);
         var spec_glint = 0.0;
         if (shimmer_fade > 0.001) {
-            let shimmer_p = hit_pos.xz * 3.8 + normal.xz * 2.4 + vec2<f32>(time * 1.15, -time * 0.82);
-            let shimmer_mask = 0.65 + 0.70 * smoothstep(0.35, 0.92, sin(shimmer_p.x) * sin(shimmer_p.y * 1.31 + 1.1));
+            let shimmer_p = hit_pos.xz * 1.9 + normal.xz * 1.6 + vec2<f32>(time * 0.65, -time * 0.48);
+            let shimmer_n = grad_noise(shimmer_p) * 0.6 + grad_noise(shimmer_p * 1.73 + vec2<f32>(7.1, -3.9)) * 0.4;
+            let shimmer_mask = 0.55 + 0.95 * smoothstep(0.56, 0.82, shimmer_n);
             spec_glint = ggx_spec(normal, v, sun_dir, 0.011) * 0.34 * shimmer_mask * shimmer_fade;
         }
         let spec_sharp = ggx_spec(normal, v, sun_dir, 0.028) * 0.24;
@@ -1905,11 +1910,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             refl_col = sky_fallback(refl_dir, sun_dir, lit_sun, u.ambient_color.rgb, u.fog_color.rgb);
         }
         refl_col = blend_live_clouds(refl_col, hit_pos + vec3<f32>(0.0, 0.08, 0.0), refl_dir);
-        if (u.flags.z != 0u) {
+        let refl_w = clamp(fresnel * 1.02 * shallow_spec_damp, 0.0, 0.94);
+        if (u.flags.z != 0u && refl_w > 0.03) {
             let ssr = trace_ssr(hit_pos + vec3<f32>(0.0, 0.08, 0.0), refl_dir, full_dim, eye);
             refl_col = mix(refl_col, ssr.rgb, ssr.a);
         }
-        final_col = mix(final_col, refl_col, clamp(fresnel * 1.02 * shallow_spec_damp, 0.0, 0.94));
+        final_col = mix(final_col, refl_col, refl_w);
     }
 
     // Physical multi-zone foam using cellular Voronoi lace + rotated FBM.
@@ -1938,21 +1944,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wind_dir = vec2<f32>(0.916, 0.401);
         let wind_perp = vec2<f32>(-0.401, 0.916);
         let crest_height = clamp(disp_y / max(w_amp, 0.26), 0.0, 1.0);
-        let swell_ph = dot(hit_pos.xz, wind_dir) * 0.137 + time * 0.95;
-        // Domain-warp the roller line slightly so breaking lips curl organically instead of forming straight bars.
-        let curl_warp = (bubble_fbm - 0.5) * 1.15;
-        let lip_band = pow(max(0.5 + 0.5 * sin(swell_ph + curl_warp * 0.55), 0.0), 7.5);
-        let break_energy = clamp(wave_steepness * 1.40 + crest_height * 0.52 + fold * 0.92 + lip_band * 0.30 - 0.54, 0.0, 1.0);
+        // Organic patch-gated foam crests (breaks straight parallel white stripes across the lake/sea).
+        let patch_noise = fbm2(hit_pos.xz * 0.055 + vec2<f32>(time * 0.04, -time * 0.03) + vec2<f32>(19.4, -8.7));
+        let patch_gate = smoothstep(0.42, 0.74, patch_noise);
+        let swell_ph = dot(hit_pos.xz, wind_dir) * 0.113 + time * 0.89 + (bubble_fbm - 0.5) * 3.4;
+        let lp = max(0.5 + 0.5 * sin(swell_ph), 0.0);
+        let lp2 = lp * lp;
+        let lip_band = (lp2 * lp2 * lp2) * patch_gate;
+        let break_energy = clamp(wave_steepness * 1.35 + crest_height * 0.48 + fold * 0.95 + lip_band * 0.25 - 0.56, 0.0, 1.0);
         // Puffy aerated white foam right on the tumbling lip.
-        lip_foam = smoothstep(0.16, 0.72, break_energy)
-            * smoothstep(0.28, 0.70, bubble_fbm * 0.62 + foam_web * 0.38)
+        lip_foam = smoothstep(0.18, 0.74, break_energy)
+            * smoothstep(0.30, 0.72, bubble_fbm * 0.62 + foam_web * 0.38)
             * depth_atten
-            * mix(0.55, 1.0, lip_band);
-        // Trailing lacy marbled foam web spreading behind each passing breaking crest.
-        let trail_phase = sin(swell_ph - 1.25 + curl_warp * 0.45);
-        let trail_band = smoothstep(-0.35, 0.78, trail_phase) * (1.0 - smoothstep(0.75, 1.0, trail_phase));
-        let trail_lace = smoothstep(0.32, 0.76, foam_web * 0.62 + bubble_fbm * 0.38);
-        let trail_foam = trail_band * trail_lace * smoothstep(0.3, 2.2, water_depth) * foam_fade * 0.46;
+            * mix(0.42, 1.0, lip_band);
+        // Irregular lacy foam wake trailing behind organic breaking patches.
+        let trail_phase = sin(swell_ph - 1.25 + (patch_noise - 0.5) * 2.2);
+        let trail_band = smoothstep(-0.25, 0.76, trail_phase) * (1.0 - smoothstep(0.75, 1.0, trail_phase)) * patch_gate;
+        let trail_lace = smoothstep(0.34, 0.78, foam_web * 0.62 + bubble_fbm * 0.38);
+        let trail_foam = trail_band * trail_lace * smoothstep(0.3, 2.2, water_depth) * foam_fade * 0.42;
         // Zone 4: lacy interactive wake foam.
         let wake_lacy = smoothstep(0.06, 0.62, wake_foam) * smoothstep(0.34, 0.70, lace);
         // Zone 5: wind-aligned Langmuir foam streaks in open water.
@@ -1985,7 +1994,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (splash_boost > 0.02 && foam_fade > 0.01) {
         let plume_n1 = fbm2(hit_pos.xz * 0.85 + ray_dir.xz * 0.65 - vec2<f32>(time * 0.42, time * 0.18));
         let plume_n2 = fbm2(hit_pos.xz * 1.65 + ray_dir.xz * 1.25 - vec2<f32>(time * 0.65, -time * 0.24));
-        let spray_mist = pow(clamp(splash_boost, 0.0, 1.0), 1.35) * smoothstep(0.28, 0.82, plume_n1 * 0.58 + plume_n2 * 0.42) * u.optics.w * 0.36 * foam_fade;
+        let sb_c = clamp(splash_boost, 0.0, 1.0);
+        let spray_mist = (sb_c * sqrt(sqrt(max(sb_c, 1e-6)))) * smoothstep(0.28, 0.82, plume_n1 * 0.58 + plume_n2 * 0.42) * u.optics.w * 0.36 * foam_fade;
         let sp = max(dot(ray_dir, sun_dir), 0.0);
         let spray_fwd = 0.65 + 0.55 * (sp * sp * sp);
         let spray_col = mix(vec3<f32>(0.70, 0.88, 0.88) * max(daylight, 0.16), lit_sun * 0.96 + u.ambient_color.rgb * 0.35, 0.55) * spray_fwd;

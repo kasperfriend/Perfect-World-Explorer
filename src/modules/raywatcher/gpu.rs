@@ -1393,11 +1393,11 @@ fn point_light_falloff(dist: f32, radius: f32) -> f32 {
     if (radius <= 1e-4 || dist >= radius) {
         return 0.0;
     }
-    let ratio = dist / radius;
-    let s = max(1.0 - ratio, 0.0);
+    let inv_rad = 1.0 / radius;
+    let s = max(1.0 - dist * inv_rad, 0.0);
     let sw = s * s * (3.0 - 2.0 * s);
     let fade = sw * sw;
-    let norm_d = dist / max(radius * 0.28, 3.0);
+    let norm_d = dist * (1.0 / max(radius * 0.28, 3.0));
     return fade / (1.0 + norm_d * norm_d);
 }
 
@@ -1419,15 +1419,17 @@ fn sample_screen_radiance(world_pos: vec3<f32>, ray_t: f32) -> vec4<f32> {
     let hp = clamp(vec2<i32>(uv * params.extents.xy), vec2<i32>(0), gdim - vec2<i32>(1));
     let gpos = textureLoad(src_gbuf_pos, hp, 0);
     let separation = gpos.xyz - world_pos;
-    let tolerance = max(2.5, ray_t * 0.08);
-    if (gpos.w > 0.0 && dot(separation, separation) < tolerance * tolerance) {
+    if (gpos.w > 0.0) {
+        let tolerance = max(2.5, ray_t * 0.08);
+        if (dot(separation, separation) < tolerance * tolerance) {
         let screen_dim = vec2<i32>(textureDimensions(src_screen_raster));
         let screen_px = clamp(
             vec2<i32>(uv * vec2<f32>(screen_dim)),
             vec2<i32>(0),
             screen_dim - vec2<i32>(1),
         );
-        return vec4<f32>(textureLoad(src_screen_raster, screen_px, 0).rgb, 1.0);
+            return vec4<f32>(textureLoad(src_screen_raster, screen_px, 0).rgb, 1.0);
+        }
     }
     return vec4<f32>(0.0);
 }
@@ -1454,10 +1456,10 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
         if (d.z >= 0.0) { face = 4u; uc =  d.x; vc = -d.y; }
         else            { face = 5u; uc = -d.x; vc = -d.y; }
     }
-    let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.002), vec2<f32>(0.998));
+    let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
     let dim = vec2<f32>(textureDimensions(src_sky_env));
-    let fw = dim.x / 3.0;
-    let fh = dim.y / 2.0;
+    let fw = dim.x * (1.0 / 3.0);
+    let fh = dim.y * 0.5;
     let col = face % 3u;
     let row = face / 3u;
     let fx = f32(col) * fw + fuv.x * (fw - 1.0);
@@ -2173,7 +2175,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let m = 1.0 - clamp(dot(-view_dir, h), 0.0, 1.0);
             let m2 = m * m;
             let native_min_reflect = clamp(
-                0.23 * max(params.eye.y - point.y, 0.0) / max(params.fog.w, 1e-6),
+                0.23 * max(params.eye.y - point.y, 0.0) * (1.0 / max(params.fog.w, 1e-6)),
                 0.11,
                 0.23,
             );
@@ -2298,18 +2300,20 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                                 continue;
                             }
                             let d2 = dot(to_pl, to_pl);
-                            if (d2 <= 1e-4 || d2 >= pr.w * pr.w) {
+                            let r2 = pr.w * pr.w;
+                            if (d2 <= 1e-4 || d2 >= r2) {
                                 continue;
                             }
-                            let d_l = sqrt(d2);
+                            let inv_d = inverseSqrt(d2);
+                            let d_l = d2 * inv_d;
                             let att = point_light_falloff(d_l, pr.w);
                             let ci = params.point_lights_col_int[pli];
-                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.15);
+                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl * inv_d) * 2.15);
                         }
                         gi_pl_direct = min(gi_pl_direct, vec3<f32>(3.2));
                     }
                     let off_in = b_chroma * (
-                        params.sun_colour.xyz * (b_ndl * b_shadow * 2.40)
+                        params.sun_colour.xyz * ((b_ndl * 2.40) * b_shadow)
                         + gi_pl_direct
                         + params.ambient.xyz * (params.tuning.z * 0.22));
                     var incoming = off_in;
@@ -2332,7 +2336,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     // Same perceptually lifted bounce reflectance as the DXR
                     // path, so bounces above 2 keep real indirect energy.
                     let bounce_albedo = clamp(
-                        pow(max(b_chroma, vec3<f32>(0.02)), vec3<f32>(0.62)) * 0.88,
+                        sqrt(max(b_chroma, vec3<f32>(0.02))) * 0.90,
                         vec3<f32>(0.28),
                         vec3<f32>(0.88));
                     throughput = throughput * bounce_albedo;
@@ -2353,7 +2357,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let raw_sky = min(sample_sky_env(d), vec3<f32>(1.25));
                     var vivid_sky = raw_sky;
                     if (params.sun_dir.y > 0.01 && params.sun_dir.y < 0.42 && sun_strength > 0.05) {
-                        let golden_w = 1.0 - smoothstep(0.10, 0.42, params.sun_dir.y);
+                        let golden_w = select(1.0 - smoothstep(0.10, 0.42, params.sun_dir.y), 1.0, params.sun_dir.y <= 0.10);
                         let dh_raw = vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(1e-5, 0.0, 0.0);
                         let sun_align = dot(dh_raw * inverseSqrt(dot(dh_raw, dh_raw)), sun_horiz_dir);
                         let warm_cool = mix(vec3<f32>(0.76, 0.84, 1.22), vec3<f32>(1.26, 0.94, 0.68), sun_align * 0.5 + 0.5);
@@ -3296,10 +3300,10 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             if (ndot <= 0.42) {
                 continue;
             }
-            let curved_seam = smoothstep(0.55, 0.88, ndot);
+            let curved_seam = select(smoothstep(0.55, 0.88, ndot), 1.0, ndot >= 0.88);
             let n2 = ndot * ndot;
             let n4 = n2 * n2;
-            let wn = curved_seam * curved_seam * (n4 * n4);
+            let wn = (curved_seam * curved_seam) * (n4 * n4);
             if (wn < 1e-4) {
                 continue;
             }
@@ -3331,7 +3335,7 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let inv_w = 1.0 / weight_sum;
-    let out_lf = select(centre_raw.a, sum_lf / weight_sum_lf, filter_lf);
+    let out_lf = select(centre_raw.a, sum_lf * (1.0 / max(weight_sum_lf, 1e-6)), filter_lf);
     textureStore(out_colour, pixel, vec4<f32>(sum * inv_w, out_lf));
     let out_m1 = select(centre_moments.x, moment1 * inv_w, step < 2);
     let out_m2 = select(centre_moments.y, moment2 * inv_w, step < 2);
@@ -3416,7 +3420,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // render extent for raster and guide loads; RR output is already at display
     // extent and is read at the destination pixel directly.
     let out_px = clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), vec2<i32>(comp_extent.xy) - vec2<i32>(1));
-    let out_uv = (vec2<f32>(out_px) + vec2<f32>(0.5)) / max(comp_extent.xy, vec2<f32>(1.0));
+    let out_uv = (vec2<f32>(out_px) + 0.5) * (1.0 / max(comp_extent.xy, vec2<f32>(1.0)));
     let raster_px = clamp(
         vec2<i32>(out_uv * vec2<f32>(rdim)),
         vec2<i32>(0),
@@ -3532,7 +3536,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
                 if (exp_arg < -11.5) {
                     continue;
                 }
-                let w = exp(exp_arg) * w_norm;
+                let neg_x = max(-exp_arg, 0.0);
+                let w = (w_norm / (1.0 + neg_x + 0.5 * neg_x * neg_x));
                 if (w > 1e-5) {
                     rt_sum = rt_sum + textureLoad(src_rt, tap, 0) * w;
                     w_sum = w_sum + w;
@@ -3540,8 +3545,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
             }
         }
 
-        let rt_fallback = textureLoad(src_rt, clamp(rt_base, vec2<i32>(0), rt_dim - vec2<i32>(1)), 0);
-        rt = select(rt_fallback, rt_sum / w_sum, w_sum > 1e-5);
+        let rt_fallback = textureLoad(src_rt, clamp(rt_base, vec2<i32>(0), rt_dim_max), 0);
+        rt = select(rt_fallback, rt_sum * (1.0 / max(w_sum, 1e-5)), w_sum > 1e-5);
     }
     let light_factor = clamp(rt.a, 0.0, 1.0);
     // Water (`roughness <= 0.12`) carries additive mirror reflections in `rt.rgb`.
@@ -6544,6 +6549,7 @@ impl RaywatcherGpu {
                     cloud_shadow_params,
                     water,
                     walker_pos,
+                    unjittered_vp,
                 );
             } else if let Some(vw) = self.volumetric_water.as_mut() {
                 vw.invalidate_history();
@@ -7037,6 +7043,7 @@ impl RaywatcherGpu {
                 cloud_shadow_params,
                 water,
                 walker_pos,
+                unjittered_vp,
             );
         } else if let Some(vw) = self.volumetric_water.as_mut() {
             vw.invalidate_history();
@@ -7639,11 +7646,13 @@ impl RaywatcherGpu {
                 1.0,
                 16000.0,
             );
-        let cloud_proj = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
-            90.0f32.to_radians(),
-            1.0,
-            0.5,
-        );
+        // Match sky_proj's handedness X-flip so clouds align seamlessly with the sky dome in every cubemap face.
+        let cloud_proj = glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0))
+            * ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+                90.0f32.to_radians(),
+                1.0,
+                0.5,
+            );
 
         for &face in faces_to_render {
             let (dir, up, yaw, pitch) = FACES[face as usize];
@@ -7746,6 +7755,12 @@ impl RaywatcherGpu {
                 SKY_ENV_FACE as f32,
                 0.0,
                 1.0,
+            );
+            blit_pass.set_scissor_rect(
+                col * SKY_ENV_FACE,
+                row * SKY_ENV_FACE,
+                SKY_ENV_FACE,
+                SKY_ENV_FACE,
             );
             blit_pass.set_pipeline(blit_pipe);
             blit_pass.set_bind_group(0, blit_bg, &[]);
