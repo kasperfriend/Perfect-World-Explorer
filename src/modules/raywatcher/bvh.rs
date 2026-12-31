@@ -483,7 +483,7 @@ impl SceneGeometry {
                     }));
                 }
                 for handle in handles {
-                    let joined = handle.join().expect("BVH bounds worker panicked");
+                    let joined = handle.join().unwrap_or(None);
                     let Some(worker_bounds) = joined else {
                         return None;
                     };
@@ -542,7 +542,7 @@ impl SceneGeometry {
                 let right_result =
                     partition_sah(tb, ct, right_half, root_split.right_bounds, cancel);
                 (
-                    left_handle.join().expect("BVH left SAH partition panicked"),
+                    left_handle.join().unwrap_or(None),
                     right_result,
                 )
             });

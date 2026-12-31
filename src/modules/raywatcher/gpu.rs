@@ -534,33 +534,31 @@ impl RayParams {
         let mut light_bvh_max = [[0.0f32; 4]; 63];
         let mut light_order = [[0u32; 4]; 32];
         for (i, node) in light_bvh.nodes().iter().enumerate() {
-            light_bvh_min[i] = node.min;
-            light_bvh_max[i] = node.max;
+            if node.min.iter().all(|v| v.is_finite()) { light_bvh_min[i] = node.min; }
+            if node.max.iter().all(|v| v.is_finite()) { light_bvh_max[i] = node.max; }
         }
         for (i, &light_index) in light_bvh.order().iter().enumerate() {
             light_order[i / 4][i % 4] = light_index;
         }
         Self {
-            inv_view_projection: params.inv_view_projection.to_cols_array_2d(),
-            view_projection: params.view_projection.to_cols_array_2d(),
-            eye: params.eye.extend(-1.0e6).to_array(),
-            sun_direction: params.sun.direction.extend(0.).to_array(),
-            sun_colour: (params.sun.colour * params.sun.intensity)
-                .extend(0.)
-                .to_array(),
-            ambient: config.lighting.ambient.extend(0.).to_array(),
-            fog_colour: config.lighting.fog_colour.extend(0.).to_array(),
+            inv_view_projection: if params.inv_view_projection.is_finite() { params.inv_view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
+            view_projection: if params.view_projection.is_finite() { params.view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
+            eye: if params.eye.is_finite() { params.eye } else { glam::Vec3::ZERO }.extend(-1.0e6).to_array(),
+            sun_direction: if params.sun.direction.is_finite() { params.sun.direction.normalize_or_zero() } else { glam::Vec3::Y }.extend(0.).to_array(),
+            sun_colour: { let c = params.sun.colour * params.sun.intensity; if c.is_finite() { c.max(glam::Vec3::ZERO) } else { glam::Vec3::ZERO } }.extend(0.).to_array(),
+            ambient: if config.lighting.ambient.is_finite() { config.lighting.ambient.max(glam::Vec3::ZERO) } else { glam::Vec3::ZERO }.extend(0.).to_array(),
+            fog_colour: if config.lighting.fog_colour.is_finite() { config.lighting.fog_colour.max(glam::Vec3::ZERO) } else { glam::Vec3::ZERO }.extend(0.).to_array(),
             lens: [
-                params.near,
-                params.far,
-                params.sun.angular_radius,
-                params.sun.intensity,
+                if params.near.is_finite() { params.near.max(1e-3) } else { 0.1 },
+                if params.far.is_finite() { params.far.max(1.0) } else { 1000.0 },
+                if params.sun.angular_radius.is_finite() { params.sun.angular_radius.max(0.0) } else { 0.00465 },
+                if params.sun.intensity.is_finite() { params.sun.intensity.max(0.0) } else { 0.0 },
             ],
             extents: [
-                params.grid.0 as f32,
-                params.grid.1 as f32,
-                plan.render.0 as f32,
-                plan.render.1 as f32,
+                params.grid.0.max(1) as f32,
+                params.grid.1.max(1) as f32,
+                plan.render.0.max(1) as f32,
+                plan.render.1.max(1) as f32,
             ],
             frame: [
                 params.frame as f32,
@@ -569,10 +567,10 @@ impl RayParams {
                 if params.history_valid > 0 { 1. } else { 0. },
             ],
             tuning: [
-                params.jitter.0,
-                params.jitter.1,
-                config.ambient_strength,
-                config.bounce_strength,
+                if params.jitter.0.is_finite() { params.jitter.0 } else { 0.0 },
+                if params.jitter.1.is_finite() { params.jitter.1 } else { 0.0 },
+                if config.ambient_strength.is_finite() { config.ambient_strength.max(0.0) } else { 0.0 },
+                if config.bounce_strength.is_finite() { config.bounce_strength.max(0.0) } else { 0.0 },
             ],
             effects: [
                 config.reflection_roughness_cutoff,
@@ -662,18 +660,18 @@ impl DenoiseParams {
                 extent.0.max(1) as f32,
                 extent.1.max(1) as f32,
                 iteration as f32,
-                config.temporal_floor,
+                if config.temporal_floor.is_finite() { config.temporal_floor.clamp(0.0, 1.0) } else { 0.0 },
             ],
             weights: [
-                config.phi_colour,
-                config.phi_normal,
-                config.phi_depth,
-                config.variance_gamma,
+                if config.phi_colour.is_finite() { config.phi_colour.max(1e-4) } else { 1.0 },
+                if config.phi_normal.is_finite() { config.phi_normal.max(1e-4) } else { 1.0 },
+                if config.phi_depth.is_finite() { config.phi_depth.max(1e-4) } else { 1.0 },
+                if config.variance_gamma.is_finite() { config.variance_gamma.max(0.0) } else { 1.0 },
             ],
             misc: [
                 DenoiseConfig::step(iteration) as f32,
-                config.variance_floor,
-                config.max_history,
+                if config.variance_floor.is_finite() { config.variance_floor.max(0.0) } else { 1e-5 },
+                if config.max_history.is_finite() { config.max_history.max(1.0) } else { 1.0 },
                 if history_valid {
                     if has_object_mv {
                         1.
@@ -684,7 +682,7 @@ impl DenoiseParams {
                     0.
                 },
             ],
-            frame: [params.jitter.0, params.jitter.1, params.frame as f32, 0.],
+            frame: [if params.jitter.0.is_finite() { params.jitter.0 } else { 0.0 }, if params.jitter.1.is_finite() { params.jitter.1 } else { 0.0 }, params.frame as f32, 0.],
             inv_view_projection: if current_inv.is_finite() { current_inv } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
             prev_view_projection: { let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp); if m.is_finite() { m } else { glam::Mat4::IDENTITY } }.to_cols_array_2d(),
         }
@@ -794,19 +792,21 @@ impl GbufPrepParams {
         let mut heights = [[0.0f32; 4]; 4];
         let count = water.len().min(16);
         for (i, w) in water.iter().take(count).enumerate() {
-            planes[i] = w.bounds;
-            heights[i / 4][i % 4] = w.height;
+            if w.bounds.iter().all(|v| v.is_finite()) && w.height.is_finite() {
+                planes[i] = w.bounds;
+                heights[i / 4][i % 4] = w.height;
+            }
         }
         Self {
-            inv_view_projection: params.inv_view_projection.to_cols_array_2d(),
-            eye: params.eye.extend(1.0).to_array(),
+            inv_view_projection: if params.inv_view_projection.is_finite() { params.inv_view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
+            eye: if params.eye.is_finite() { params.eye } else { glam::Vec3::ZERO }.extend(1.0).to_array(),
             extents: [
                 grid.0.max(1) as f32,
                 grid.1.max(1) as f32,
                 render.0.max(1) as f32,
                 render.1.max(1) as f32,
             ],
-            water_count: [count as f32, 0.0, 0.0, 0.0],
+            water_count: [count.min(16) as f32, 0.0, 0.0, 0.0],
             water_planes: planes,
             water_heights: heights,
         }
@@ -7205,7 +7205,7 @@ impl RaywatcherGpu {
             encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TEMPORAL_END);
             encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_ATROUS_START);
         }
-        let iterations = config.iterations.clamp(1, MAX_PASSES as u32);
+        let iterations = config.iterations.clamp(1, (MAX_PASSES as u32).max(1));
         for iteration in 0..iterations {
             queue.write_buffer(
                 &self.atrous_uniforms[iteration as usize],
@@ -7372,15 +7372,15 @@ impl RaywatcherGpu {
             depth,
             raster: self.raster_copy.as_ref().map(|r| &r.3),
             layered,
-            scene_albedo_gain: self.last_scene_albedo_gain,
-            far: params.far,
+            scene_albedo_gain: if self.last_scene_albedo_gain.is_finite() { self.last_scene_albedo_gain.clamp(0.1, 16.0) } else { 1.0 },
+            far: if params.far.is_finite() { params.far.max(1.0) } else { 1000.0 },
             motion,
             motion_coverage,
             prev_vp_inv_vp,
             prev_unjittered_vp: prev_vp.to_cols_array_2d(),
             inv_unjittered_vp: if unjittered_vp.is_finite() && unjittered_vp.determinant().abs() > 1e-12 { unjittered_vp.inverse() } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
             history_valid,
-            jitter: params.jitter,
+            jitter: (if params.jitter.0.is_finite() { params.jitter.0 } else { 0.0 }, if params.jitter.1.is_finite() { params.jitter.1 } else { 0.0 }),
             reset,
             world_to_view,
             view_to_clip,
@@ -7674,7 +7674,7 @@ impl RaywatcherGpu {
             * ::glam::camera::rh::proj::directx::perspective(
                 90.0f32.to_radians(),
                 1.0,
-                1.0,
+                1.0f32.max(0.1),
                 16000.0,
             );
         // Match sky_proj's handedness X-flip so clouds align seamlessly with the sky dome in every cubemap face.
@@ -7682,7 +7682,7 @@ impl RaywatcherGpu {
             * ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
                 90.0f32.to_radians(),
                 1.0,
-                0.5,
+                0.5f32.max(0.1),
             );
 
         for &face in faces_to_render {
@@ -7755,7 +7755,7 @@ impl RaywatcherGpu {
                     yaw,
                     pitch,
                     cloud_detail,
-                    daylight,
+                    if daylight.is_finite() { daylight.clamp(0.0, 1.0) } else { 1.0 },
                     fog,
                     [0.0; 4],
                     false,
@@ -7780,20 +7780,20 @@ impl RaywatcherGpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            blit_pass.set_viewport(
+            if SKY_ENV_FACE > 0 { blit_pass.set_viewport(
                 (col * SKY_ENV_FACE) as f32,
                 (row * SKY_ENV_FACE) as f32,
                 SKY_ENV_FACE as f32,
                 SKY_ENV_FACE as f32,
                 0.0,
                 1.0,
-            );
-            blit_pass.set_scissor_rect(
+            ); }
+            if SKY_ENV_FACE > 0 { blit_pass.set_scissor_rect(
                 col * SKY_ENV_FACE,
                 row * SKY_ENV_FACE,
                 SKY_ENV_FACE,
                 SKY_ENV_FACE,
-            );
+            ); }
             blit_pass.set_pipeline(blit_pipe);
             blit_pass.set_bind_group(0, blit_bg, &[]);
             blit_pass.draw(0..3, 0..1);

@@ -773,16 +773,16 @@ mod gpu {
                 self.history_valid = false;
             }
 
-            if !self.time_seconds.is_finite() { self.time_seconds = 0.0; }
+            if !self.time_seconds.is_finite() || self.time_seconds > 86400.0 { self.time_seconds = 0.0; }
             self.time_seconds += 1.0 / 60.0;
 
             let bottom_y = if settings.volumetric_clouds_altitude.is_finite() { settings.volumetric_clouds_altitude } else { 420.0 };
-            let top_y = bottom_y + settings.volumetric_clouds_thickness.max(80.0);
-            let max_dist = frame.far.max(6000.0).min(14000.0);
-            let sun_dir = frame.sun.direction.normalize_or_zero();
+            let top_y = bottom_y + if settings.volumetric_clouds_thickness.is_finite() { settings.volumetric_clouds_thickness.max(80.0) } else { 400.0 };
+            let max_dist = if frame.far.is_finite() { frame.far.clamp(6000.0, 14000.0) } else { 10000.0 };
+            let sun_dir = if frame.sun.direction.is_finite() { frame.sun.direction.normalize_or_zero() } else { Vec3::Y };
             let valid_hist = self.history_valid && frame.history_valid != 0;
             let sun_clip = if frame.eye.is_finite() && sun_dir.is_finite() { unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0) } else { glam::Vec4::ZERO };
-            let sun_screen = if sun_clip.w > 0.05 && sun_dir.y > -0.04 {
+            let sun_screen = if sun_clip.is_finite() && sun_clip.w > 0.05 && sun_dir.y > -0.04 {
                 let inv_sw = 1.0 / sun_clip.w.max(1e-4);
                 let suv_x = (sun_clip.x * inv_sw) * 0.5 + 0.5;
                 let suv_y = 0.5 - (sun_clip.y * inv_sw) * 0.5;
@@ -796,7 +796,7 @@ mod gpu {
                 let elev_vis = ((sun_dir.y + 0.04) / 0.22).clamp(0.0, 1.0);
                 let coexist = if settings.godrays_active() { 0.42 } else { 1.0 };
                 {
-                    [suv_x, suv_y, on_screen * elev_vis * frame.lighting.daylight.max(0.15), coexist]
+                    [suv_x.clamp(-1.0, 2.0), suv_y.clamp(-1.0, 2.0), (on_screen * elev_vis * if frame.lighting.daylight.is_finite() { frame.lighting.daylight.max(0.15) } else { 0.5 }).clamp(0.0, 1.0), coexist]
                 }
             } else {
                 [0.5, 0.5, 0.0, 0.0]
@@ -815,36 +815,36 @@ mod gpu {
             let uniforms = CloudUniforms {
                 inv_view_projection: unjittered_inv_vp.to_cols_array_2d(),
                 prev_vp_times_curr_inv: prev_reproj.to_cols_array_2d(),
-                eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
-                sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, frame.lighting.daylight],
+                eye: if frame.eye.is_finite() { [frame.eye.x, frame.eye.y, frame.eye.z, 1.0] } else { [0.0, 0.0, 0.0, 1.0] },
+                sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, if frame.lighting.daylight.is_finite() { frame.lighting.daylight.clamp(0.0, 1.0) } else { 1.0 }],
                 sun_color: [
-                    frame.sun.colour.x,
-                    frame.sun.colour.y,
-                    frame.sun.colour.z,
-                    frame.sun.intensity,
+                    if frame.sun.colour.x.is_finite() { frame.sun.colour.x.max(0.0) } else { 0.0 },
+                    if frame.sun.colour.y.is_finite() { frame.sun.colour.y.max(0.0) } else { 0.0 },
+                    if frame.sun.colour.z.is_finite() { frame.sun.colour.z.max(0.0) } else { 0.0 },
+                    if frame.sun.intensity.is_finite() { frame.sun.intensity.max(0.0) } else { 0.0 },
                 ],
                 ambient_color: [
-                    frame.fog_ambient.x,
-                    frame.fog_ambient.y,
-                    frame.fog_ambient.z,
+                    if frame.fog_ambient.x.is_finite() { frame.fog_ambient.x.max(0.0) } else { 0.0 },
+                    if frame.fog_ambient.y.is_finite() { frame.fog_ambient.y.max(0.0) } else { 0.0 },
+                    if frame.fog_ambient.z.is_finite() { frame.fog_ambient.z.max(0.0) } else { 0.0 },
                     1.0,
                 ],
                 fog_color: [
-                    frame.lighting.fog_colour.x,
-                    frame.lighting.fog_colour.y,
-                    frame.lighting.fog_colour.z,
+                    if frame.lighting.fog_colour.x.is_finite() { frame.lighting.fog_colour.x.max(0.0) } else { 0.0 },
+                    if frame.lighting.fog_colour.y.is_finite() { frame.lighting.fog_colour.y.max(0.0) } else { 0.0 },
+                    if frame.lighting.fog_colour.z.is_finite() { frame.lighting.fog_colour.z.max(0.0) } else { 0.0 },
                     1.0,
                 ],
                 layer: [
                     bottom_y,
                     top_y,
-                    settings.volumetric_clouds_coverage,
-                    settings.volumetric_clouds_density,
+                    if settings.volumetric_clouds_coverage.is_finite() { settings.volumetric_clouds_coverage.clamp(0.0, 1.0) } else { 0.5 },
+                    if settings.volumetric_clouds_density.is_finite() { settings.volumetric_clouds_density.max(0.0) } else { 1.0 },
                 ],
                 anim: [
                     self.time_seconds,
-                    settings.volumetric_clouds_wind_speed,
-                    settings.volumetric_clouds_silver_lining,
+                    if settings.volumetric_clouds_wind_speed.is_finite() { settings.volumetric_clouds_wind_speed.clamp(0.0, 10.0) } else { 1.0 },
+                    if settings.volumetric_clouds_silver_lining.is_finite() { settings.volumetric_clouds_silver_lining.max(0.0) } else { 0.5 },
                     max_dist,
                 ],
                 extents: [
@@ -956,12 +956,12 @@ mod gpu {
 
             self.history_index = write_idx;
             self.history_valid = true;
-            let wind = settings.volumetric_clouds_wind_speed;
+            let wind = if settings.volumetric_clouds_wind_speed.is_finite() { settings.volumetric_clouds_wind_speed.clamp(0.0, 10.0) } else { 1.0 };
             self.last_shadow_params = [
-                settings.volumetric_clouds_altitude,
+                bottom_y,
                 self.time_seconds * wind * 8.0,
                 self.time_seconds * wind * 3.5,
-                settings.volumetric_clouds_coverage,
+                if settings.volumetric_clouds_coverage.is_finite() { settings.volumetric_clouds_coverage.clamp(0.0, 1.0) } else { 0.5 },
             ];
             if unjittered_vp.is_finite() { self.previous_vp = unjittered_vp; }
             self.active = true;
@@ -989,7 +989,7 @@ mod gpu {
             format: wgpu::TextureFormat,
             depth_view: &wgpu::TextureView,
         ) {
-            if !self.active {
+            if !self.active || self.targets.extent.0 == 0 || self.targets.extent.1 == 0 {
                 return;
             }
             if !self.composite_pipelines.iter().any(|(f, _)| *f == format) {

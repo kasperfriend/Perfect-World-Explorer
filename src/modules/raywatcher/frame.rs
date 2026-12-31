@@ -1065,7 +1065,7 @@ mod tests {
         ]);
         let mut params = FrameParams {
             eye: Vec3::ZERO,
-            inv_view_projection: proj.inverse(),
+            inv_view_projection: if proj.is_finite() && proj.determinant().abs() > 1e-12 { proj.inverse() } else { Mat4::IDENTITY },
             view_projection: proj,
             extent: (1920, 1080),
             grid: (1920, 1080),
@@ -1176,7 +1176,7 @@ mod tests {
             0.5,
         );
         let vp = proj * view;
-        let inv_vp = vp.inverse();
+        let inv_vp = if vp.is_finite() && vp.determinant().abs() > 1e-12 { vp.inverse() } else { Mat4::IDENTITY };
 
         for &dist in &[5.0_f32, 25.0, 180.0, 750.0] {
             let probe = eye + (target - eye).normalize() * dist + Vec3::new(1.5, -0.7, 0.4);

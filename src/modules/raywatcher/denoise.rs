@@ -578,7 +578,7 @@ fn variance_field(
         // Few samples weigh more: an unconverged pixel's variance estimate is
         // itself noisy, so bias it upward.
         let bias = if n.is_finite() && n > 0. { 1. / n.sqrt().max(0.25) } else { 1. };
-        (variance * bias).max(config.variance_floor)
+        (variance * bias).max(if config.variance_floor.is_finite() { config.variance_floor.max(0.0) } else { 0.0 })
     })
 }
 
@@ -698,7 +698,7 @@ fn normal_weight(a: Vec3, b: Vec3, config: &DenoiseConfig) -> f32 {
         let d8 = d4 * d4;
         d8 * d8
     } else {
-        d.clamp(0.0, 1.0).powf(config.phi_normal.max(0.0))
+        d.clamp(0.0, 1.0).powf(if config.phi_normal.is_finite() { config.phi_normal.max(0.0) } else { 1.0 })
     }
 }
 
@@ -721,7 +721,7 @@ fn colour_weight(a: f32, b: f32, variance: f32, config: &DenoiseConfig) -> f32 {
     if difference == 0. {
         return 1.;
     }
-    let sigma = config.phi_colour * variance.max(config.variance_floor).sqrt();
+    let sigma = (if config.phi_colour.is_finite() { config.phi_colour.max(0.0) } else { 1.0 }) * variance.max(if config.variance_floor.is_finite() { config.variance_floor.max(0.0) } else { 0.0 }).sqrt();
     (-difference / sigma.max(1e-6)).exp()
 }
 

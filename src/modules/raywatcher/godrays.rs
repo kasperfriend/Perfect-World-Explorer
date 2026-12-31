@@ -810,7 +810,7 @@ mod gpu {
             };
             let moon_angular_radius = 0.0045;
             let sun_radiance = if sun_on {
-                frame.sun.colour * frame.sun.intensity
+                let r = frame.sun.colour * frame.sun.intensity; if r.is_finite() { r.max(Vec3::ZERO) } else { Vec3::ZERO }
             } else {
                 Vec3::ZERO
             };
@@ -823,18 +823,18 @@ mod gpu {
                 Vec3::ZERO
             };
             let params = MarchParams {
-                inv_view_projection: frame.inv_view_projection.to_cols_array_2d(),
-                eye: frame.eye.extend(1.0).to_array(),
-                sun_dir: sun_transform.direction.extend(0.0).to_array(),
-                moon_dir: moon_transform.direction.extend(0.0).to_array(),
+                inv_view_projection: if frame.inv_view_projection.is_finite() { frame.inv_view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
+                eye: if frame.eye.is_finite() { frame.eye } else { Vec3::ZERO }.extend(1.0).to_array(),
+                sun_dir: if sun_transform.direction.is_finite() { sun_transform.direction } else { Vec3::Y }.extend(0.0).to_array(),
+                moon_dir: if moon_transform.direction.is_finite() { moon_transform.direction } else { Vec3::Y }.extend(0.0).to_array(),
                 sun_colour: sun_radiance.extend(0.0).to_array(),
                 moon_colour: Vec3::new(0.30, 0.48, 1.0).extend(0.0).to_array(),
-                sun_right: sun_transform.right.extend(0.0).to_array(),
-                sun_up: sun_transform.up.extend(0.0).to_array(),
-                sun_center: sun_transform.center.extend(1.0).to_array(),
-                moon_right: moon_transform.right.extend(0.0).to_array(),
-                moon_up: moon_transform.up.extend(0.0).to_array(),
-                moon_center: moon_transform.center.extend(1.0).to_array(),
+                sun_right: if sun_transform.right.is_finite() { sun_transform.right } else { Vec3::X }.extend(0.0).to_array(),
+                sun_up: if sun_transform.up.is_finite() { sun_transform.up } else { Vec3::Y }.extend(0.0).to_array(),
+                sun_center: if sun_transform.center.is_finite() { sun_transform.center } else { Vec3::ZERO }.extend(1.0).to_array(),
+                moon_right: if moon_transform.right.is_finite() { moon_transform.right } else { Vec3::X }.extend(0.0).to_array(),
+                moon_up: if moon_transform.up.is_finite() { moon_transform.up } else { Vec3::Y }.extend(0.0).to_array(),
+                moon_center: if moon_transform.center.is_finite() { moon_transform.center } else { Vec3::ZERO }.extend(1.0).to_array(),
                 config: [
                     MAP_COVERAGE,
                     MAP_MAX_DISTANCE,
@@ -842,11 +842,11 @@ mod gpu {
                     settings.godrays_intensity,
                 ],
                 medium: [
-                    settings.godrays_medium_density,
-                    settings.godrays_medium_height,
+                    if settings.godrays_medium_density.is_finite() { settings.godrays_medium_density.max(0.0) } else { 0.0 },
+                    if settings.godrays_medium_height.is_finite() { settings.godrays_medium_height.max(1.0) } else { 100.0 },
                     // Keep the lower medium boundary below the camera instead of
                     // assuming every PW zone uses the same world-space elevation.
-                    frame.eye.y - settings.godrays_medium_height * 0.35,
+                    if frame.eye.y.is_finite() && settings.godrays_medium_height.is_finite() { frame.eye.y - settings.godrays_medium_height.max(1.0) * 0.35 } else { 0.0 },
                     0.82,
                 ],
                 scattering: [

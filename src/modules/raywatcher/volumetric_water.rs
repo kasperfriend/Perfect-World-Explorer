@@ -568,13 +568,13 @@ mod gpu {
                 self.quality = quality;
             }
 
-            if !self.time_seconds.is_finite() { self.time_seconds = 0.0; }
+            if !self.time_seconds.is_finite() || self.time_seconds > 86400.0 { self.time_seconds = 0.0; }
             self.time_seconds += 1.0 / 60.0;
 
-            let raw_anchor = walker_pos.map(|(p, _)| p).unwrap_or(frame.eye);
+            let raw_anchor = walker_pos.map(|(p, _)| p).filter(|p| p.is_finite()).unwrap_or(frame.eye);
             let anchor = if raw_anchor.is_finite() { raw_anchor } else { Vec3::ZERO };
             let snapped = snap_sim_center(anchor.x, anchor.z);
-            let (scroll_dx, scroll_dz, clear_flag) = if self.sim_initialized {
+            let (scroll_dx, scroll_dz, clear_flag) = if self.sim_initialized && self.sim_center.0.is_finite() && self.sim_center.1.is_finite() {
                 let dx = (snapped.0 - self.sim_center.0) / SIM_TEXEL_WORLD.max(1e-4);
                 let dz = (snapped.1 - self.sim_center.1) / SIM_TEXEL_WORLD.max(1e-4);
                 if !dx.is_finite() || !dz.is_finite()
@@ -681,7 +681,7 @@ mod gpu {
 
             let mut water_planes = [[0.0f32; 4]; 16];
             let mut water_heights = [[0.0f32; 4]; 4];
-            let count = water.len().min(16);
+            let count = water.len().min(water_planes.len());
             for (i, w) in water.iter().take(count).enumerate() {
                 if w.bounds.iter().all(|v| v.is_finite()) && w.height.is_finite() {
                     water_planes[i] = w.bounds;
@@ -690,7 +690,7 @@ mod gpu {
             }
 
             let Some(bg_view) = raster_copy_view else { self.active = false; return; };
-            let sun_dir = frame.sun.direction.normalize_or_zero();
+            let sun_dir = if frame.sun.direction.is_finite() { frame.sun.direction.normalize_or_zero() } else { Vec3::Y };
             // Use unjittered VP / inverse VP so physical water planes & reflections stay rock-solid world-locked.
             if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 { self.active = false; return; }
             let unjittered_inv_vp = unjittered_vp.inverse();
@@ -699,7 +699,7 @@ mod gpu {
                 inv_view_projection: unjittered_inv_vp.to_cols_array_2d(),
                 view_projection: unjittered_vp.to_cols_array_2d(),
                 eye: if frame.eye.is_finite() { [frame.eye.x, frame.eye.y, frame.eye.z, 1.0] } else { [0.0, 0.0, 0.0, 1.0] },
-                sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, frame.lighting.daylight],
+                sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, if frame.lighting.daylight.is_finite() { frame.lighting.daylight.clamp(0.0, 1.0) } else { 1.0 }],
                 sun_color: [
                     if frame.sun.colour.x.is_finite() { frame.sun.colour.x.max(0.0) } else { 0.0 },
                     if frame.sun.colour.y.is_finite() { frame.sun.colour.y.max(0.0) } else { 0.0 },
@@ -713,30 +713,30 @@ mod gpu {
                     1.0,
                 ],
                 fog_color: [
-                    frame.lighting.fog_colour.x,
-                    frame.lighting.fog_colour.y,
-                    frame.lighting.fog_colour.z,
+                    if frame.lighting.fog_colour.x.is_finite() { frame.lighting.fog_colour.x.max(0.0) } else { 0.0 },
+                    if frame.lighting.fog_colour.y.is_finite() { frame.lighting.fog_colour.y.max(0.0) } else { 0.0 },
+                    if frame.lighting.fog_colour.z.is_finite() { frame.lighting.fog_colour.z.max(0.0) } else { 0.0 },
                     1.0,
                 ],
                 optics: [
-                    settings.volumetric_water_wave_height,
-                    settings.volumetric_water_clarity,
-                    settings.volumetric_water_caustics,
-                    settings.volumetric_water_foam,
+                    if settings.volumetric_water_wave_height.is_finite() { settings.volumetric_water_wave_height.max(0.0) } else { 1.0 },
+                    if settings.volumetric_water_clarity.is_finite() { settings.volumetric_water_clarity.max(0.05) } else { 1.0 },
+                    if settings.volumetric_water_caustics.is_finite() { settings.volumetric_water_caustics.max(0.0) } else { 1.0 },
+                    if settings.volumetric_water_foam.is_finite() { settings.volumetric_water_foam.max(0.0) } else { 1.0 },
                 ],
                 params: [
-                    settings.volumetric_water_sss,
+                    if settings.volumetric_water_sss.is_finite() { settings.volumetric_water_sss.max(0.0) } else { 1.0 },
                     self.time_seconds,
-                    snapped.0,
-                    snapped.1,
+                    if snapped.0.is_finite() { snapped.0 } else { 0.0 },
+                    if snapped.1.is_finite() { snapped.1 } else { 0.0 },
                 ],
                 color: [
-                    settings.volumetric_water_brightness,
-                    settings.volumetric_water_blue_tint,
+                    if settings.volumetric_water_brightness.is_finite() { settings.volumetric_water_brightness.max(0.0) } else { 1.0 },
+                    if settings.volumetric_water_blue_tint.is_finite() { settings.volumetric_water_blue_tint.clamp(0.0, 2.0) } else { 1.0 },
                     if cloud_view.is_some() { 1.0 } else { 0.0 },
                     if cloud_weather_view.is_some() && cloud_shadow_params[3] > 0.02 { 1.0 } else { 0.0 },
                 ],
-                cloud_shadow: cloud_shadow_params,
+                cloud_shadow: [if cloud_shadow_params[0].is_finite() { cloud_shadow_params[0] } else { 0.0 }, if cloud_shadow_params[1].is_finite() { cloud_shadow_params[1] } else { 0.0 }, if cloud_shadow_params[2].is_finite() { cloud_shadow_params[2] } else { 0.0 }, if cloud_shadow_params[3].is_finite() { cloud_shadow_params[3].clamp(0.0, 1.0) } else { 0.0 }],
                 extents: [
                     render_extent.0.max(1),
                     render_extent.1.max(1),
@@ -808,7 +808,7 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.sim_pipeline);
                 pass.set_bind_group(0, &sim_bg, &[]);
-                pass.dispatch_workgroups(SIM_SIZE / 8, SIM_SIZE / 8, 1);
+                if SIM_SIZE >= 8 { pass.dispatch_workgroups(SIM_SIZE / 8, SIM_SIZE / 8, 1); }
 
                 pass.set_pipeline(&self.shade_pipeline);
                 pass.set_bind_group(0, &shade_bg, &[]);
@@ -846,7 +846,7 @@ mod gpu {
             destination_view: &wgpu::TextureView,
             format: wgpu::TextureFormat,
         ) {
-            if !self.active {
+            if !self.active || self.target.extent.0 == 0 || self.target.extent.1 == 0 {
                 return;
             }
             if !self.composite_pipelines.iter().any(|(f, _)| *f == format) {

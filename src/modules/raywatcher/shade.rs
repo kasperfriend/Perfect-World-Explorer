@@ -675,7 +675,7 @@ mod tests {
         let view_projection = look_at(eye, Vec3::new(0., 3., 0.));
         FrameParams {
             eye,
-            inv_view_projection: view_projection.inverse(),
+            inv_view_projection: if view_projection.is_finite() && view_projection.determinant().abs() > 1e-12 { view_projection.inverse() } else { Mat4::IDENTITY },
             view_projection,
             extent: grid,
             grid,
@@ -807,7 +807,7 @@ mod tests {
         // Look straight up from above everything.
         params.eye = Vec3::new(0., 50., 0.);
         params.view_projection = look_at(params.eye, params.eye + Vec3::Y);
-        params.inv_view_projection = params.view_projection.inverse();
+        params.inv_view_projection = if params.view_projection.is_finite() && params.view_projection.determinant().abs() > 1e-12 { params.view_projection.inverse() } else { Mat4::IDENTITY };
         let config = TransportConfig::default();
         let sample = trace(
             &scene,
@@ -907,7 +907,7 @@ mod tests {
         // Below the patch, looking down at the ground under it.
         params.eye = Vec3::new(0., 4., 0.2);
         params.view_projection = look_at(params.eye, Vec3::ZERO);
-        params.inv_view_projection = params.view_projection.inverse();
+        params.inv_view_projection = if params.view_projection.is_finite() && params.view_projection.determinant().abs() > 1e-12 { params.view_projection.inverse() } else { Mat4::IDENTITY };
         let config = TransportConfig::default();
         let sampler = Sampler::new(32, 0);
         let under = trace(&scene, &params, &config, sampler, (32, 32), (0., 0.));
