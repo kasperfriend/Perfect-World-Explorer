@@ -159,7 +159,7 @@ mod tests {
 
     fn all_inputs() -> Vec<Inputs> {
         let mut out = Vec::new();
-        for bits in 0u32..128 {
+        for bits in 0u32..256 {
             out.push(Inputs {
                 bloom: bits & 1 != 0,
                 sharpen: bits & 2 != 0,
@@ -168,6 +168,7 @@ mod tests {
                 fog_enabled: bits & 16 != 0,
                 display_gamma: bits & 32 != 0,
                 srgb_target: bits & 64 != 0,
+                contact_ao: bits & 128 != 0,
             });
         }
         out

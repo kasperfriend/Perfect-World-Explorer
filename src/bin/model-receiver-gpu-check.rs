@@ -21,6 +21,8 @@ fn fsr1_eligible(input: (u32, u32), output: (u32, u32)) -> bool {
         && u64::from(input.1) * 2 >= u64::from(output.1)
         && input != output
 }
+#[path = "../auto_pbr.rs"]
+mod auto_pbr;
 #[path = "../animation.rs"]
 mod animation;
 #[path = "../ecmodel.rs"]

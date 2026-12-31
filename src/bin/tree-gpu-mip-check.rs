@@ -1,5 +1,7 @@
 //! Isolated GPU test using all client SpeedTree types, without world terrain.
 #![allow(dead_code)]
+#[path = "../auto_pbr.rs"]
+mod auto_pbr;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
 // `water.rs`, `far_trees_gpu.rs` and the grass loader report through

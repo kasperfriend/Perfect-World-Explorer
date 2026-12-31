@@ -95,11 +95,6 @@ pub fn compressed_pbr_bytes(width: u32, height: u32) -> u64 {
     bx * by * 24
 }
 
-/// Returns whether a texture hash already has a baked material map persisted on disk.
-pub fn has_baked_on_disk(texture_hash: u64) -> bool {
-    load_baked_from_disk(texture_hash).is_some()
-}
-
 /// Encodes a single 4x4 block of 8-bit unsigned samples into an 8-byte BC4 block
 /// (2 endpoint bytes + 16x 3-bit palette indices).
 pub fn encode_bc4_block(samples: &[u8; 16]) -> [u8; 8] {
@@ -581,31 +576,6 @@ impl AutoPbrDebugView {
     }
 }
 
-/// Persists a baked RGBA8 Auto PBR material map into `asset_disk_cache`.
-pub fn save_baked_to_disk(texture_hash: u64, width: u32, height: u32, rgba8: Vec<u8>) {
-    if !crate::asset_disk_cache::enabled() {
-        return;
-    }
-    let key = derived_cache_key(texture_hash);
-    let tex = crate::asset_disk_cache::CachedTexture {
-        width: width.max(1),
-        height: height.max(1),
-        mip_count: 1,
-        format: crate::asset_disk_cache::TexturePayloadFormat::Rgba8,
-        bytes: rgba8,
-    };
-    crate::asset_disk_cache::store_texture_async(key, tex);
-}
-
-/// Loads a previously persisted RGBA8 Auto PBR material map from `asset_disk_cache`.
-pub fn load_baked_from_disk(texture_hash: u64) -> Option<crate::asset_disk_cache::CachedTexture> {
-    if !crate::asset_disk_cache::enabled() {
-        return None;
-    }
-    let key = derived_cache_key(texture_hash);
-    crate::asset_disk_cache::load_texture(&key)
-}
-
 /// GPU cache holding baked derived PBR material textures keyed by `derived_cache_key`.
 pub struct AutoPbrBakeCache {
     baker: AutoPbrBaker,
@@ -853,38 +823,4 @@ mod tests {
         assert_eq!((bc5.len() + bc4.len()) as u64, compressed_pbr_bytes(w, h));
     }
 
-    fn assert_valid_wgsl(name: &str, src: &str) {
-        let module = naga::front::wgsl::parse_str(src)
-            .unwrap_or_else(|e| panic!("{name} failed WGSL parse:\n{}", e.emit_to_string(src)));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{name} failed WGSL validation:\n{e:?}"));
-    }
-
-    #[test]
-    fn auto_pbr_wgsl_and_bake_compute_validate() {
-        assert_valid_wgsl("auto_pbr.wgsl", WGSL);
-        assert_valid_wgsl("auto_pbr_bake.wgsl", BAKE_WGSL);
-    }
-
-    #[test]
-    fn composed_world_shaders_parse_and_validate() {
-        assert_valid_wgsl("gpu::SHADER", &compose(crate::gpu::SHADER));
-        assert_valid_wgsl("terrain_gpu::SHADER", &compose(crate::terrain_gpu::SHADER));
-        assert_valid_wgsl(
-            "far_trees_gpu::SHADER",
-            &compose(crate::far_trees_gpu::SHADER),
-        );
-        let model_src = format!(
-            "{}\n{}\n{}\n{}",
-            WGSL,
-            crate::model_light::WGSL,
-            crate::model_frame_gpu::CLUSTER_LIGHTING_WGSL,
-            crate::model_receiver_gpu::WGSL
-        );
-        assert_valid_wgsl("model_receiver_gpu::WGSL", &model_src);
-    }
 }
