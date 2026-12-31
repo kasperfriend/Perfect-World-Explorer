@@ -766,20 +766,22 @@ mod gpu {
 
             let quality = settings.volumetric_clouds_quality;
             let target_extent = resolution_extent(render_extent, quality);
+            if target_extent.0 == 0 || target_extent.1 == 0 { self.invalidate_history(); return; }
             if target_extent != self.targets.extent || quality != self.quality {
                 self.targets = CloudTargets::new(device, target_extent);
                 self.quality = quality;
                 self.history_valid = false;
             }
 
+            if !self.time_seconds.is_finite() { self.time_seconds = 0.0; }
             self.time_seconds += 1.0 / 60.0;
 
-            let bottom_y = settings.volumetric_clouds_altitude;
+            let bottom_y = if settings.volumetric_clouds_altitude.is_finite() { settings.volumetric_clouds_altitude } else { 420.0 };
             let top_y = bottom_y + settings.volumetric_clouds_thickness.max(80.0);
             let max_dist = frame.far.max(6000.0).min(14000.0);
             let sun_dir = frame.sun.direction.normalize_or_zero();
             let valid_hist = self.history_valid && frame.history_valid != 0;
-            let sun_clip = unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0);
+            let sun_clip = if frame.eye.is_finite() && sun_dir.is_finite() { unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0) } else { glam::Vec4::ZERO };
             let sun_screen = if sun_clip.w > 0.05 && sun_dir.y > -0.04 {
                 let inv_sw = 1.0 / sun_clip.w.max(1e-4);
                 let suv_x = (sun_clip.x * inv_sw) * 0.5 + 0.5;
@@ -801,9 +803,12 @@ mod gpu {
             };
 
             // Use unjittered VP inverse so volumetric clouds remain world-locked with zero camera-relative crawl/jitter.
+            if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 { self.invalidate_history(); return; }
             let unjittered_inv_vp = unjittered_vp.inverse();
-            let prev_reproj = if valid_hist {
-                crate::reprojection::clip_to_prev_clip(unjittered_vp, self.previous_vp)
+            if !unjittered_inv_vp.is_finite() { self.invalidate_history(); return; }
+            let prev_reproj = if valid_hist && self.previous_vp.is_finite() {
+                let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, self.previous_vp);
+                if m.is_finite() { m } else { glam::Mat4::IDENTITY }
             } else {
                 glam::Mat4::IDENTITY
             };
@@ -940,11 +945,13 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.march_pipeline);
                 pass.set_bind_group(0, &march_bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                if wg_x > 0 && wg_y > 0 {
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
 
-                pass.set_pipeline(&self.temporal_pipeline);
-                pass.set_bind_group(0, &temporal_bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    pass.set_pipeline(&self.temporal_pipeline);
+                    pass.set_bind_group(0, &temporal_bg, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
             }
 
             self.history_index = write_idx;
@@ -956,7 +963,7 @@ mod gpu {
                 self.time_seconds * wind * 3.5,
                 settings.volumetric_clouds_coverage,
             ];
-            self.previous_vp = unjittered_vp;
+            if unjittered_vp.is_finite() { self.previous_vp = unjittered_vp; }
             self.active = true;
         }
 

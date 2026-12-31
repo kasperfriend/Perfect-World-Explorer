@@ -562,11 +562,13 @@ mod gpu {
 
             let quality = settings.volumetric_water_quality;
             let target_extent = resolution_extent(render_extent, quality);
+            if target_extent.0 == 0 || target_extent.1 == 0 { self.invalidate_history(); return; }
             if target_extent != self.target.extent || quality != self.quality {
                 self.target = OpticalTarget::new(device, target_extent);
                 self.quality = quality;
             }
 
+            if !self.time_seconds.is_finite() { self.time_seconds = 0.0; }
             self.time_seconds += 1.0 / 60.0;
 
             let raw_anchor = walker_pos.map(|(p, _)| p).unwrap_or(frame.eye);
@@ -681,29 +683,33 @@ mod gpu {
             let mut water_heights = [[0.0f32; 4]; 4];
             let count = water.len().min(16);
             for (i, w) in water.iter().take(count).enumerate() {
-                water_planes[i] = w.bounds;
-                water_heights[i / 4][i % 4] = w.height;
+                if w.bounds.iter().all(|v| v.is_finite()) && w.height.is_finite() {
+                    water_planes[i] = w.bounds;
+                    water_heights[i / 4][i % 4] = w.height;
+                }
             }
 
-            let bg_view = raster_copy_view.unwrap_or(&self.sim_views[write_idx]);
+            let Some(bg_view) = raster_copy_view else { self.active = false; return; };
             let sun_dir = frame.sun.direction.normalize_or_zero();
             // Use unjittered VP / inverse VP so physical water planes & reflections stay rock-solid world-locked.
+            if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 { self.active = false; return; }
             let unjittered_inv_vp = unjittered_vp.inverse();
+            if !unjittered_inv_vp.is_finite() { self.active = false; return; }
             let shade_u = WaterUniforms {
                 inv_view_projection: unjittered_inv_vp.to_cols_array_2d(),
                 view_projection: unjittered_vp.to_cols_array_2d(),
-                eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
+                eye: if frame.eye.is_finite() { [frame.eye.x, frame.eye.y, frame.eye.z, 1.0] } else { [0.0, 0.0, 0.0, 1.0] },
                 sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, frame.lighting.daylight],
                 sun_color: [
-                    frame.sun.colour.x,
-                    frame.sun.colour.y,
-                    frame.sun.colour.z,
-                    frame.sun.intensity,
+                    if frame.sun.colour.x.is_finite() { frame.sun.colour.x.max(0.0) } else { 0.0 },
+                    if frame.sun.colour.y.is_finite() { frame.sun.colour.y.max(0.0) } else { 0.0 },
+                    if frame.sun.colour.z.is_finite() { frame.sun.colour.z.max(0.0) } else { 0.0 },
+                    if frame.sun.intensity.is_finite() { frame.sun.intensity.max(0.0) } else { 0.0 },
                 ],
                 ambient_color: [
-                    frame.fog_ambient.x,
-                    frame.fog_ambient.y,
-                    frame.fog_ambient.z,
+                    if frame.fog_ambient.x.is_finite() { frame.fog_ambient.x.max(0.0) } else { 0.0 },
+                    if frame.fog_ambient.y.is_finite() { frame.fog_ambient.y.max(0.0) } else { 0.0 },
+                    if frame.fog_ambient.z.is_finite() { frame.fog_ambient.z.max(0.0) } else { 0.0 },
                     1.0,
                 ],
                 fog_color: [
@@ -806,14 +812,17 @@ mod gpu {
 
                 pass.set_pipeline(&self.shade_pipeline);
                 pass.set_bind_group(0, &shade_bg, &[]);
-                pass.dispatch_workgroups(
-                    target_extent.0.div_ceil(8),
-                    target_extent.1.div_ceil(8),
-                    1,
-                );
+                if target_extent.0 > 0 && target_extent.1 > 0 {
+                    pass.dispatch_workgroups(
+                        target_extent.0.div_ceil(8),
+                        target_extent.1.div_ceil(8),
+                        1,
+                    );
+                }
             }
 
             self.sim_index = write_idx;
+            self.sim_initialized = true;
             self.active = true;
         }
 

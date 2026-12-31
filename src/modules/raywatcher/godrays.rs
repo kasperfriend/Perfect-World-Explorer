@@ -1020,9 +1020,7 @@ mod gpu {
                         ],
                     }));
             }
-            let temporal_bg = self.temporal_bindings[read]
-                .as_ref()
-                .expect("god-ray temporal binding initialized");
+            let Some(temporal_bg) = self.temporal_bindings[read].as_ref() else { return; };
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_START);
             }
@@ -1033,7 +1031,7 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.march_pipeline);
                 pass.set_bind_group(0, &march_bg, &[]);
-                pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
+                if hw > 0 && hh > 0 { pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1); }
             }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1042,13 +1040,13 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
                 pass.set_bind_group(0, temporal_bg, &[]);
-                pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
+                if hw > 0 && hh > 0 { pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1); }
             }
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_END);
             }
             self.history_index = write;
-            self.previous_view_projection = Some(unjittered_view_projection);
+            if unjittered_view_projection.is_finite() { self.previous_view_projection = Some(unjittered_view_projection); }
             self.previous_sources = Some(sources);
             self.previous_light_directions = Some(light_directions);
             self.previous_map_centers = Some(map_centers);
@@ -1188,9 +1186,7 @@ mod gpu {
                         ],
                     }));
             }
-            let bg = self.composite_bindings[history_index]
-                .as_ref()
-                .expect("god-ray composite binding initialized");
+            let Some(bg) = self.composite_bindings[history_index].as_ref() else { return; };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher additive god-ray composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

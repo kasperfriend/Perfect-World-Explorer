@@ -659,8 +659,8 @@ impl DenoiseParams {
         let current_inv = params.inv_view_projection;
         Self {
             extent: [
-                extent.0 as f32,
-                extent.1 as f32,
+                extent.0.max(1) as f32,
+                extent.1.max(1) as f32,
                 iteration as f32,
                 config.temporal_floor,
             ],
@@ -685,9 +685,8 @@ impl DenoiseParams {
                 },
             ],
             frame: [params.jitter.0, params.jitter.1, params.frame as f32, 0.],
-            inv_view_projection: current_inv.to_cols_array_2d(),
-            prev_view_projection: crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp)
-                .to_cols_array_2d(),
+            inv_view_projection: if current_inv.is_finite() { current_inv } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
+            prev_view_projection: { let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp); if m.is_finite() { m } else { glam::Mat4::IDENTITY } }.to_cols_array_2d(),
         }
     }
 }
@@ -6653,7 +6652,7 @@ impl RaywatcherGpu {
             pass.set_pipeline(&self.pipelines.gbuf_prep);
             pass.set_bind_group(0, bg, &[]);
             let (gw, gh) = plan.grid;
-            pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1);
+            if gw > 0 && gh > 0 { pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1); }
         }
 
         if let Some(queries) = timestamp_queries {
@@ -6889,7 +6888,7 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.set_bind_group(1, &self.screen_raster_bind_group, &[]);
             let (w, h) = plan.grid;
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            if w > 0 && h > 0 { pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1); }
         }
 
         if let Some(queries) = timestamp_queries {
@@ -7200,7 +7199,7 @@ impl RaywatcherGpu {
             });
             pass.set_pipeline(&temporal_pipeline);
             pass.set_bind_group(0, &self.temporal_bind_group, &[]);
-            pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            if rw > 0 && rh > 0 { pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1); }
         }
         if let Some(queries) = timestamp_queries {
             encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TEMPORAL_END);
@@ -7227,7 +7226,7 @@ impl RaywatcherGpu {
             });
             pass.set_pipeline(&atrous_pipeline);
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
-            pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            if rw > 0 && rh > 0 { pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1); }
             drop(pass);
         }
         if let Some(queries) = timestamp_queries {
@@ -7260,7 +7259,7 @@ impl RaywatcherGpu {
                 depth_or_array_layers: 1,
             },
         );
-        self.prev_view_projection = Some(unjittered_vp);
+        if unjittered_vp.is_finite() { self.prev_view_projection = Some(unjittered_vp); }
     }
 
     /// Last runtime DLSS Ray Reconstruction failure diagnostic, if any.
@@ -7359,7 +7358,8 @@ impl RaywatcherGpu {
         let prev_vp_inv_vp = if reset || !history_valid {
             glam::Mat4::IDENTITY
         } else {
-            crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp)
+            let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp);
+            if m.is_finite() { m } else { glam::Mat4::IDENTITY }
         }
         .to_cols_array_2d();
         let inputs = super::reconstruct::DlssRrInputs {
@@ -7378,7 +7378,7 @@ impl RaywatcherGpu {
             motion_coverage,
             prev_vp_inv_vp,
             prev_unjittered_vp: prev_vp.to_cols_array_2d(),
-            inv_unjittered_vp: unjittered_vp.inverse().to_cols_array_2d(),
+            inv_unjittered_vp: if unjittered_vp.is_finite() && unjittered_vp.determinant().abs() > 1e-12 { unjittered_vp.inverse() } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
             history_valid,
             jitter: params.jitter,
             reset,
@@ -7387,7 +7387,7 @@ impl RaywatcherGpu {
         };
         match rr.evaluate(device, queue, post_encoder, &inputs, output) {
             Ok(()) => {
-                self.prev_view_projection = Some(unjittered_vp);
+                if unjittered_vp.is_finite() { self.prev_view_projection = Some(unjittered_vp); }
                 self.dlss_rr_error = None;
                 true
             }
@@ -7653,6 +7653,7 @@ impl RaywatcherGpu {
         let env_frame = self.sky_env_frame;
         self.sky_env_frame = self.sky_env_frame.wrapping_add(1);
         let (face_buf, face_count): ([u32; 6], usize) = if !self.sky_env_initialized {
+            if self.sky_env_scratch.is_none() || !self.blit_pipeline.iter().any(|(fmt, _)| *fmt == COLOUR_FORMAT) { return; }
             self.sky_env_initialized = true;
             self.sky_env_dirty = true;
             ([0, 1, 2, 3, 4, 5], 6)
@@ -7742,7 +7743,8 @@ impl RaywatcherGpu {
                 sky.draw(&mut pass, false);
             }
             if let Some(cloud) = cloud {
-                let cloud_view = ::glam::camera::rh::view::look_to_mat4(camera_pos, dir, up);
+                let safe_cam = if camera_pos.is_finite() { camera_pos } else { glam::Vec3::ZERO };
+                let cloud_view = ::glam::camera::rh::view::look_to_mat4(safe_cam, dir, up);
                 let cloud_mat = cloud_proj * cloud_view;
                 cloud.draw(
                     queue,
@@ -7930,12 +7932,14 @@ impl RaywatcherGpu {
                     ],
                 }));
         }
+        if ext.0 == 0 || ext.1 == 0 { return; }
+        let Some(copy_bg) = self.screen_raster_copy_bind_group.as_ref() else { return; };
         let mut copy_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("raywatcher full-resolution raster conversion"),
             timestamp_writes: None,
         });
         copy_pass.set_pipeline(&self.pipelines.screen_raster_copy);
-        copy_pass.set_bind_group(0, self.screen_raster_copy_bind_group.as_ref().unwrap(), &[]);
+        copy_pass.set_bind_group(0, copy_bg, &[]);
         copy_pass.dispatch_workgroups(ext.0.div_ceil(8), ext.1.div_ceil(8), 1);
     }
 

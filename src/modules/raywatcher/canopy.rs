@@ -1547,13 +1547,14 @@ mod gpu {
             }
 
             let fog_started = Instant::now();
-            if run_fog {
+            if run_fog && fw > 0 && fh > 0 {
+                let (Some(fog_bg), Some(temp_bg)) = (bind_fog, bind_temporal) else { return; };
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("raywatcher canopy volumetric fog quarter-resolution"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.fog_pipeline);
-                pass.set_bind_group(0, bind_fog.expect("fog bindings created when enabled"), &[]);
+                pass.set_bind_group(0, fog_bg, &[]);
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
                 drop(pass);
                 if let Some(queries) = timestamp_queries {
@@ -1564,15 +1565,11 @@ mod gpu {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
-                pass.set_bind_group(
-                    0,
-                    bind_temporal.expect("temporal bindings created when enabled"),
-                    &[],
-                );
+                pass.set_bind_group(0, temp_bg, &[]);
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
                 drop(pass);
                 self.history_index = history_write;
-                self.previous_view_projection = Some(unjittered_view_projection);
+                if unjittered_view_projection.is_finite() { self.previous_view_projection = Some(unjittered_view_projection); }
                 self.previous_celestial_sources = Some(celestial_sources);
                 self.active = true;
             } else {
@@ -1707,9 +1704,7 @@ mod gpu {
                         ],
                     }));
             }
-            let bind_group = self.composite_bindings[history_index]
-                .as_ref()
-                .expect("canopy composite binding initialized");
+            let Some(bind_group) = self.composite_bindings[history_index].as_ref() else { return; };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher canopy depth-aware fog composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

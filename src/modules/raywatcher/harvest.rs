@@ -674,7 +674,8 @@ impl PageGeometryCache {
             std::sync::Arc::as_ptr(&source) as *const crate::world_objects::RtMeshTriangle as usize;
         if self.entries.contains_key(&key) {
             self.touch_geometry(key);
-            let entry = self.entries.get(&key).expect("page cache entry exists");
+        }
+        if let Some(entry) = self.entries.get(&key) {
             return (
                 Some(CachedPageData {
                     converted: std::sync::Arc::clone(&entry.converted),
@@ -1753,10 +1754,11 @@ fn push_terrain(
             index as u32
         }
     };
-    let mut x = first(min_x, field.origin.x, field.width - 1, field.cell);
-    let mut z = first(min_z, field.origin.z, field.height - 1, field.cell);
+    let mut x = first(min_x, field.origin.x, field.width.saturating_sub(1), field.cell);
+    let mut z = first(min_z, field.origin.z, field.height.saturating_sub(1), field.cell);
     // Align to the stride lattice in grid space, so a camera that moves by less
     // than one harvested cell reuses every vertex and the cache still hits.
+    let stride = stride.max(1);
     x -= x % stride;
     z -= z % stride;
     let width_usize = field.width as usize;
