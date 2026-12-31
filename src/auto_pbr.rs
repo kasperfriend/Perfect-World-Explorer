@@ -14,7 +14,7 @@ pub const BAKE_WGSL: &str = include_str!("shaders/auto_pbr_bake.wgsl");
 
 /// Stable disk-cache key for a texture's derived PBR material map (for `asset_disk_cache`).
 pub fn derived_cache_key(texture_hash: u64) -> String {
-    format!("auto_pbr_v3_sobel_{texture_hash:016x}")
+    format!("auto_pbr_v4_sculpt_{texture_hash:016x}")
 }
 
 /// Curated presets for Auto PBR in Graphics settings.
@@ -56,9 +56,9 @@ impl AutoPbrPreset {
     /// Returns `(intensity, relief, specular, wetness)`.
     pub fn values(self) -> (f32, f32, f32, f32) {
         match self {
-            Self::Faithful => (0.55, 0.50, 0.45, 0.40),
-            Self::Balanced => (0.80, 0.72, 0.75, 0.65),
-            Self::Cinematic => (1.00, 1.05, 1.15, 0.90),
+            Self::Faithful => (0.65, 0.80, 0.22, 0.25),
+            Self::Balanced => (0.90, 1.15, 0.28, 0.35),
+            Self::Cinematic => (1.00, 1.45, 0.38, 0.50),
         }
     }
 }
@@ -127,7 +127,7 @@ mod tests {
     fn derived_cache_key_is_stable_and_versioned() {
         assert_eq!(
             derived_cache_key(0x0123_4567_89ab_cdef),
-            "auto_pbr_v3_sobel_0123456789abcdef"
+            "auto_pbr_v4_sculpt_0123456789abcdef"
         );
     }
 

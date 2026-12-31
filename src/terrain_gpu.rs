@@ -840,8 +840,8 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  let l_lin=select(to_linear(clamp(tex,vec3<f32>(0.),vec3<f32>(1.))),tex,!lightmapped);
  let l_green=smoothstep(0.01,0.14,l_lin.g-max(l_lin.r,l_lin.b)*0.92);
  let l_luma=apbr_luma(l_lin);
- let l_r=mix(mix(0.90,0.58,smoothstep(0.06,0.42,l_luma)),0.88,l_green);
- let l_rel=mix(mix(0.50,0.34,l_green),0.26,l_green);
+ let l_r=mix(mix(0.95,0.74,smoothstep(0.06,0.45,l_luma)),0.92,l_green);
+ let l_rel=mix(0.95,0.40,l_green);
  layer_rough=mix(layer_rough,l_r,alpha);
  layer_relief=mix(layer_relief,l_rel,alpha);
  color=mix(color,tex,alpha);}
@@ -852,11 +852,11 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  let t_luma_dx=dpdx(apbr_luma(t_albedo_lin));
  let t_luma_dy=dpdy(apbr_luma(t_albedo_lin));
  let t_water_act=select(0.,1.,abs(camera.clip.y)>0.01 || camera.clip.x!=0.);
- if lightmapped {var t_lin=to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.)));if camera.lod.z>0.5 {let tp=apbr_unpack(camera.lod.z);let slope=1.-abs(normalize(i.normal).y);let t_n=apbr_bump_from_derivs(i.normal,wx,wy,t_luma_dx,t_luma_dy,(layer_relief+slope*0.38)*tp.y,length(camera.grass_eye.xyz-i.world));t_lin=apbr_shade_v2(t_lin,t_albedo_lin,i.normal,t_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),1.,0.03,0.02,tp,camera.clip.x,t_water_act,layer_rough,0.44,0.);}return vec4<f32>(terrain_pass_fog(t_lin,i.world,i.refraction.x),1.);}
+ if lightmapped {var t_lin=to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.)));if camera.lod.z>0.5 {let tp=apbr_unpack(camera.lod.z);let slope=1.-abs(normalize(i.normal).y);let t_edge=clamp(length(vec2<f32>(t_luma_dx,t_luma_dy))*2.5,0.,0.45);let t_cav=clamp((apbr_luma(t_albedo_lin)-0.28)*0.65,-0.35,0.22);let t_n=apbr_bump_from_derivs(i.normal,wx,wy,t_luma_dx,t_luma_dy,(layer_relief*1.45+slope*1.15)*tp.y,length(camera.grass_eye.xyz-i.world));t_lin=apbr_shade_sculpt(t_lin,t_albedo_lin,i.normal,t_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),1.,t_edge*0.35,t_edge,tp,camera.clip.x,t_water_act,layer_rough,0.14,0.,t_cav,1.);}return vec4<f32>(terrain_pass_fog(t_lin,i.world,i.refraction.x),1.);}
  // Viewer-only fallback for a session with no authored pair (the client's
  // fixed-function paths, which this lane has not integrated). Registered gap.
  let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
- var tf_lin=color*light*camera.light.zww;if camera.lod.z>0.5 {let tp=apbr_unpack(camera.lod.z);let slope=1.-abs(normalize(i.normal).y);let t_n=apbr_bump_from_derivs(i.normal,wx,wy,t_luma_dx,t_luma_dy,(layer_relief+slope*0.38)*tp.y,length(camera.grass_eye.xyz-i.world));tf_lin=apbr_shade_v2(tf_lin,t_albedo_lin,i.normal,t_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),1.,0.03,0.02,tp,camera.clip.x,t_water_act,layer_rough,0.44,0.);}
+ var tf_lin=color*light*camera.light.zww;if camera.lod.z>0.5 {let tp=apbr_unpack(camera.lod.z);let slope=1.-abs(normalize(i.normal).y);let t_edge=clamp(length(vec2<f32>(t_luma_dx,t_luma_dy))*2.5,0.,0.45);let t_cav=clamp((apbr_luma(t_albedo_lin)-0.28)*0.65,-0.35,0.22);let t_n=apbr_bump_from_derivs(i.normal,wx,wy,t_luma_dx,t_luma_dy,(layer_relief*1.45+slope*1.15)*tp.y,length(camera.grass_eye.xyz-i.world));tf_lin=apbr_shade_sculpt(tf_lin,t_albedo_lin,i.normal,t_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),1.,t_edge*0.35,t_edge,tp,camera.clip.x,t_water_act,layer_rough,0.14,0.,t_cav,1.);}
  return vec4<f32>(terrain_pass_fog(tf_lin,i.world,i.refraction.x),1.);
 }
 "#;
