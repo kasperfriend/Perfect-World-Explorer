@@ -603,16 +603,28 @@ impl Settings {
             finite_or(self.godrays_medium_height, 768.0).clamp(128.0, 2048.0);
         self.godrays_max_distance =
             finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
-        self.volumetric_clouds_coverage = finite_or(self.volumetric_clouds_coverage, 0.52)
-            .clamp(super::clouds::COVERAGE_RANGE.0, super::clouds::COVERAGE_RANGE.1);
-        self.volumetric_clouds_density = finite_or(self.volumetric_clouds_density, 0.85)
-            .clamp(super::clouds::DENSITY_RANGE.0, super::clouds::DENSITY_RANGE.1);
-        self.volumetric_clouds_altitude = finite_or(self.volumetric_clouds_altitude, 650.0)
-            .clamp(super::clouds::ALTITUDE_RANGE.0, super::clouds::ALTITUDE_RANGE.1);
+        self.volumetric_clouds_coverage = finite_or(self.volumetric_clouds_coverage, 0.52).clamp(
+            super::clouds::COVERAGE_RANGE.0,
+            super::clouds::COVERAGE_RANGE.1,
+        );
+        self.volumetric_clouds_density = finite_or(self.volumetric_clouds_density, 0.85).clamp(
+            super::clouds::DENSITY_RANGE.0,
+            super::clouds::DENSITY_RANGE.1,
+        );
+        self.volumetric_clouds_altitude = finite_or(self.volumetric_clouds_altitude, 650.0).clamp(
+            super::clouds::ALTITUDE_RANGE.0,
+            super::clouds::ALTITUDE_RANGE.1,
+        );
         self.volumetric_clouds_thickness = finite_or(self.volumetric_clouds_thickness, 420.0)
-            .clamp(super::clouds::THICKNESS_RANGE.0, super::clouds::THICKNESS_RANGE.1);
+            .clamp(
+                super::clouds::THICKNESS_RANGE.0,
+                super::clouds::THICKNESS_RANGE.1,
+            );
         self.volumetric_clouds_wind_speed = finite_or(self.volumetric_clouds_wind_speed, 1.0)
-            .clamp(super::clouds::WIND_SPEED_RANGE.0, super::clouds::WIND_SPEED_RANGE.1);
+            .clamp(
+                super::clouds::WIND_SPEED_RANGE.0,
+                super::clouds::WIND_SPEED_RANGE.1,
+            );
         self.volumetric_clouds_silver_lining = finite_or(self.volumetric_clouds_silver_lining, 1.0)
             .clamp(
                 super::clouds::SILVER_LINING_RANGE.0,

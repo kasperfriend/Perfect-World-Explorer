@@ -157,13 +157,25 @@ pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f
     let distance = max_distance.max(0.0);
     let start = u0.clamp(0.0, 1.0).powf(1.45) * distance;
     let end = u1.clamp(0.0, 1.0).powf(1.45) * distance;
-    let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.5 };
+    let j = if jitter.is_finite() {
+        jitter.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     start + (end - start) * j
 }
 
 pub fn phase_hg(cos_theta: f32, anisotropy: f32) -> f32 {
-    let g = if anisotropy.is_finite() { anisotropy.clamp(-0.95, 0.95) } else { 0.0 };
-    let c = if cos_theta.is_finite() { cos_theta.clamp(-1.0, 1.0) } else { 0.0 };
+    let g = if anisotropy.is_finite() {
+        anisotropy.clamp(-0.95, 0.95)
+    } else {
+        0.0
+    };
+    let c = if cos_theta.is_finite() {
+        cos_theta.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
     let base = (1.0 + g * g - 2.0 * g * c).max(1.0e-5);
     let denominator = base * base.sqrt();
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denominator)
@@ -810,7 +822,12 @@ mod gpu {
             };
             let moon_angular_radius = 0.0045;
             let sun_radiance = if sun_on {
-                let r = frame.sun.colour * frame.sun.intensity; if r.is_finite() { r.max(Vec3::ZERO) } else { Vec3::ZERO }
+                let r = frame.sun.colour * frame.sun.intensity;
+                if r.is_finite() {
+                    r.max(Vec3::ZERO)
+                } else {
+                    Vec3::ZERO
+                }
             } else {
                 Vec3::ZERO
             };
@@ -823,18 +840,77 @@ mod gpu {
                 Vec3::ZERO
             };
             let params = MarchParams {
-                inv_view_projection: if frame.inv_view_projection.is_finite() { frame.inv_view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
-                eye: if frame.eye.is_finite() { frame.eye } else { Vec3::ZERO }.extend(1.0).to_array(),
-                sun_dir: if sun_transform.direction.is_finite() { sun_transform.direction } else { Vec3::Y }.extend(0.0).to_array(),
-                moon_dir: if moon_transform.direction.is_finite() { moon_transform.direction } else { Vec3::Y }.extend(0.0).to_array(),
+                inv_view_projection: if frame.inv_view_projection.is_finite() {
+                    frame.inv_view_projection
+                } else {
+                    glam::Mat4::IDENTITY
+                }
+                .to_cols_array_2d(),
+                eye: if frame.eye.is_finite() {
+                    frame.eye
+                } else {
+                    Vec3::ZERO
+                }
+                .extend(1.0)
+                .to_array(),
+                sun_dir: if sun_transform.direction.is_finite() {
+                    sun_transform.direction
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
+                moon_dir: if moon_transform.direction.is_finite() {
+                    moon_transform.direction
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
                 sun_colour: sun_radiance.extend(0.0).to_array(),
                 moon_colour: Vec3::new(0.30, 0.48, 1.0).extend(0.0).to_array(),
-                sun_right: if sun_transform.right.is_finite() { sun_transform.right } else { Vec3::X }.extend(0.0).to_array(),
-                sun_up: if sun_transform.up.is_finite() { sun_transform.up } else { Vec3::Y }.extend(0.0).to_array(),
-                sun_center: if sun_transform.center.is_finite() { sun_transform.center } else { Vec3::ZERO }.extend(1.0).to_array(),
-                moon_right: if moon_transform.right.is_finite() { moon_transform.right } else { Vec3::X }.extend(0.0).to_array(),
-                moon_up: if moon_transform.up.is_finite() { moon_transform.up } else { Vec3::Y }.extend(0.0).to_array(),
-                moon_center: if moon_transform.center.is_finite() { moon_transform.center } else { Vec3::ZERO }.extend(1.0).to_array(),
+                sun_right: if sun_transform.right.is_finite() {
+                    sun_transform.right
+                } else {
+                    Vec3::X
+                }
+                .extend(0.0)
+                .to_array(),
+                sun_up: if sun_transform.up.is_finite() {
+                    sun_transform.up
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
+                sun_center: if sun_transform.center.is_finite() {
+                    sun_transform.center
+                } else {
+                    Vec3::ZERO
+                }
+                .extend(1.0)
+                .to_array(),
+                moon_right: if moon_transform.right.is_finite() {
+                    moon_transform.right
+                } else {
+                    Vec3::X
+                }
+                .extend(0.0)
+                .to_array(),
+                moon_up: if moon_transform.up.is_finite() {
+                    moon_transform.up
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
+                moon_center: if moon_transform.center.is_finite() {
+                    moon_transform.center
+                } else {
+                    Vec3::ZERO
+                }
+                .extend(1.0)
+                .to_array(),
                 config: [
                     MAP_COVERAGE,
                     MAP_MAX_DISTANCE,
@@ -842,11 +918,23 @@ mod gpu {
                     settings.godrays_intensity,
                 ],
                 medium: [
-                    if settings.godrays_medium_density.is_finite() { settings.godrays_medium_density.max(0.0) } else { 0.0 },
-                    if settings.godrays_medium_height.is_finite() { settings.godrays_medium_height.max(1.0) } else { 100.0 },
+                    if settings.godrays_medium_density.is_finite() {
+                        settings.godrays_medium_density.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if settings.godrays_medium_height.is_finite() {
+                        settings.godrays_medium_height.max(1.0)
+                    } else {
+                        100.0
+                    },
                     // Keep the lower medium boundary below the camera instead of
                     // assuming every PW zone uses the same world-space elevation.
-                    if frame.eye.y.is_finite() && settings.godrays_medium_height.is_finite() { frame.eye.y - settings.godrays_medium_height.max(1.0) * 0.35 } else { 0.0 },
+                    if frame.eye.y.is_finite() && settings.godrays_medium_height.is_finite() {
+                        frame.eye.y - settings.godrays_medium_height.max(1.0) * 0.35
+                    } else {
+                        0.0
+                    },
                     0.82,
                 ],
                 scattering: [
@@ -1020,7 +1108,9 @@ mod gpu {
                         ],
                     }));
             }
-            let Some(temporal_bg) = self.temporal_bindings[read].as_ref() else { return; };
+            let Some(temporal_bg) = self.temporal_bindings[read].as_ref() else {
+                return;
+            };
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_START);
             }
@@ -1031,7 +1121,9 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.march_pipeline);
                 pass.set_bind_group(0, &march_bg, &[]);
-                if hw > 0 && hh > 0 { pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1); }
+                if hw > 0 && hh > 0 {
+                    pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
+                }
             }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1040,13 +1132,17 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
                 pass.set_bind_group(0, temporal_bg, &[]);
-                if hw > 0 && hh > 0 { pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1); }
+                if hw > 0 && hh > 0 {
+                    pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
+                }
             }
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_END);
             }
             self.history_index = write;
-            if unjittered_view_projection.is_finite() { self.previous_view_projection = Some(unjittered_view_projection); }
+            if unjittered_view_projection.is_finite() {
+                self.previous_view_projection = Some(unjittered_view_projection);
+            }
             self.previous_sources = Some(sources);
             self.previous_light_directions = Some(light_directions);
             self.previous_map_centers = Some(map_centers);
@@ -1186,7 +1282,9 @@ mod gpu {
                         ],
                     }));
             }
-            let Some(bg) = self.composite_bindings[history_index].as_ref() else { return; };
+            let Some(bg) = self.composite_bindings[history_index].as_ref() else {
+                return;
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher additive god-ray composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1683,7 +1781,8 @@ mod tests {
             .next()
             .unwrap_or(rust_source);
         assert!(production_source.contains("u32::from(sun_visibility_map_valid),"));
-        assert!(production_source.contains("frame.eye.y - settings.godrays_medium_height.max(1.0) * 0.35"));
+        assert!(production_source
+            .contains("frame.eye.y - settings.godrays_medium_height.max(1.0) * 0.35"));
         assert!(production_source.contains("sun_fallback"));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
@@ -1700,9 +1799,8 @@ mod tests {
         );
         assert!(gpu::MARCH_SHADER
             .contains("let pen_scale=select(0.0,angular_radius*f32(dim.x)/max(p.config.x,1e-4),need_penumbra);"));
-        assert!(gpu::MARCH_SHADER.contains(
-            "penumbra+=max(stored_depth*p.config.y-depth,0.0)*pen_scale*w;"
-        ));
+        assert!(gpu::MARCH_SHADER
+            .contains("penumbra+=max(stored_depth*p.config.y-depth,0.0)*pen_scale*w;"));
         assert!(gpu::MARCH_SHADER.contains("let penumbra_factor=smoothstep(0.5,3.0,center.y);"));
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));

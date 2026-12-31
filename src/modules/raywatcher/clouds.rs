@@ -99,7 +99,11 @@ pub fn dual_lobe_hg(cos_theta: f32, g_forward: f32, g_back: f32, blend: f32) -> 
     let hg = |c: f32, g: f32| {
         let g_c = g.clamp(-0.95, 0.95);
         let g2_c = g_c * g_c;
-        let c_clamped = if c.is_finite() { c.clamp(-1.0, 1.0) } else { 0.0 };
+        let c_clamped = if c.is_finite() {
+            c.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
         let denom_c = (1.0 + g2_c - 2.0 * g_c * c_clamped).max(1e-4);
         (1.0 - g2_c) / (4.0 * std::f32::consts::PI * denom_c * denom_c.sqrt())
     };
@@ -172,8 +176,18 @@ pub fn slab_intersection(
         }
         return None;
     }
-    let t0 = (lo - eye_y) / if dir_y >= 0.0 { dir_y.max(1e-6) } else { dir_y.min(-1e-6) };
-    let t1 = (hi - eye_y) / if dir_y >= 0.0 { dir_y.max(1e-6) } else { dir_y.min(-1e-6) };
+    let t0 = (lo - eye_y)
+        / if dir_y >= 0.0 {
+            dir_y.max(1e-6)
+        } else {
+            dir_y.min(-1e-6)
+        };
+    let t1 = (hi - eye_y)
+        / if dir_y >= 0.0 {
+            dir_y.max(1e-6)
+        } else {
+            dir_y.min(-1e-6)
+        };
     let enter = t0.min(t1).max(0.0);
     let exit = t0.max(t1).min(max_dist);
     if exit <= enter {
@@ -679,7 +693,8 @@ mod gpu {
         }
 
         pub(crate) fn current_cloud_view(&self) -> Option<&wgpu::TextureView> {
-            self.active.then(|| &self.targets.history_views[self.history_index])
+            self.active
+                .then(|| &self.targets.history_views[self.history_index])
         }
 
         pub(crate) fn weather_view(&self) -> &wgpu::TextureView {
@@ -687,7 +702,11 @@ mod gpu {
         }
 
         pub(crate) fn cloud_shadow_params(&self) -> [f32; 4] {
-            if self.active { self.last_shadow_params } else { [0.0; 4] }
+            if self.active {
+                self.last_shadow_params
+            } else {
+                [0.0; 4]
+            }
         }
 
         pub(crate) fn invalidate_history(&mut self) {
@@ -695,7 +714,11 @@ mod gpu {
             self.active = false;
         }
 
-        fn ensure_noise_baked(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        fn ensure_noise_baked(
+            &mut self,
+            device: &wgpu::Device,
+            encoder: &mut wgpu::CommandEncoder,
+        ) {
             if self.noise_baked {
                 return;
             }
@@ -764,22 +787,48 @@ mod gpu {
 
             let quality = settings.volumetric_clouds_quality;
             let target_extent = resolution_extent(render_extent, quality);
-            if target_extent.0 == 0 || target_extent.1 == 0 { self.invalidate_history(); return; }
+            if target_extent.0 == 0 || target_extent.1 == 0 {
+                self.invalidate_history();
+                return;
+            }
             if target_extent != self.targets.extent || quality != self.quality {
                 self.targets = CloudTargets::new(device, target_extent);
                 self.quality = quality;
                 self.history_valid = false;
             }
 
-            if !self.time_seconds.is_finite() || self.time_seconds > 86400.0 { self.time_seconds = 0.0; }
+            if !self.time_seconds.is_finite() || self.time_seconds > 86400.0 {
+                self.time_seconds = 0.0;
+            }
             self.time_seconds += 1.0 / 60.0;
 
-            let bottom_y = if settings.volumetric_clouds_altitude.is_finite() { settings.volumetric_clouds_altitude } else { 420.0 };
-            let top_y = bottom_y + if settings.volumetric_clouds_thickness.is_finite() { settings.volumetric_clouds_thickness.max(80.0) } else { 400.0 };
-            let max_dist = if frame.far.is_finite() { frame.far.clamp(6000.0, 14000.0) } else { 10000.0 };
-            let sun_dir = if frame.sun.direction.is_finite() { frame.sun.direction.normalize_or_zero() } else { glam::Vec3::Y };
+            let bottom_y = if settings.volumetric_clouds_altitude.is_finite() {
+                settings.volumetric_clouds_altitude
+            } else {
+                420.0
+            };
+            let top_y = bottom_y
+                + if settings.volumetric_clouds_thickness.is_finite() {
+                    settings.volumetric_clouds_thickness.max(80.0)
+                } else {
+                    400.0
+                };
+            let max_dist = if frame.far.is_finite() {
+                frame.far.clamp(6000.0, 14000.0)
+            } else {
+                10000.0
+            };
+            let sun_dir = if frame.sun.direction.is_finite() {
+                frame.sun.direction.normalize_or_zero()
+            } else {
+                glam::Vec3::Y
+            };
             let valid_hist = self.history_valid && frame.history_valid != 0;
-            let sun_clip = if frame.eye.is_finite() && sun_dir.is_finite() { unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0) } else { glam::Vec4::ZERO };
+            let sun_clip = if frame.eye.is_finite() && sun_dir.is_finite() {
+                unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0)
+            } else {
+                glam::Vec4::ZERO
+            };
             let sun_screen = if sun_clip.is_finite() && sun_clip.w > 0.05 && sun_dir.y > -0.04 {
                 let inv_sw = 1.0 / sun_clip.w.max(1e-4);
                 let suv_x = (sun_clip.x * inv_sw) * 0.5 + 0.5;
@@ -793,56 +842,151 @@ mod gpu {
                         * (1.0 - ((dy - 0.55) / 0.55).clamp(0.0, 1.0));
                     let elev_vis = ((sun_dir.y + 0.04) / 0.22).clamp(0.0, 1.0);
                     let coexist = if settings.godrays_active() { 0.42 } else { 1.0 };
-                    let day = if frame.lighting.daylight.is_finite() { frame.lighting.daylight.max(0.15) } else { 0.5 };
-                    [suv_x.clamp(-1.0, 2.0), suv_y.clamp(-1.0, 2.0), (on_screen * elev_vis * day).clamp(0.0, 1.0), coexist]
+                    let day = if frame.lighting.daylight.is_finite() {
+                        frame.lighting.daylight.max(0.15)
+                    } else {
+                        0.5
+                    };
+                    [
+                        suv_x.clamp(-1.0, 2.0),
+                        suv_y.clamp(-1.0, 2.0),
+                        (on_screen * elev_vis * day).clamp(0.0, 1.0),
+                        coexist,
+                    ]
                 }
             } else {
                 [0.5, 0.5, 0.0, 0.0]
             };
 
             // Use unjittered VP inverse so volumetric clouds remain world-locked with zero camera-relative crawl/jitter.
-            if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 { self.invalidate_history(); return; }
-            let unjittered_inv_vp = glam::Mat4::from_cols_array_2d(&glam::DMat4::from_cols_array_2d(&unjittered_vp.to_cols_array_2d().map(|c| c.map(f64::from))).inverse().to_cols_array_2d().map(|c| c.map(|v| v as f32)));
-            if !unjittered_inv_vp.is_finite() { self.invalidate_history(); return; }
+            if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 {
+                self.invalidate_history();
+                return;
+            }
+            let unjittered_inv_vp = glam::Mat4::from_cols_array_2d(
+                &glam::DMat4::from_cols_array_2d(
+                    &unjittered_vp.to_cols_array_2d().map(|c| c.map(f64::from)),
+                )
+                .inverse()
+                .to_cols_array_2d()
+                .map(|c| c.map(|v| v as f32)),
+            );
+            if !unjittered_inv_vp.is_finite() {
+                self.invalidate_history();
+                return;
+            }
             let prev_reproj = if valid_hist && self.previous_vp.is_finite() {
                 let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, self.previous_vp);
-                if m.is_finite() { m } else { glam::Mat4::IDENTITY }
+                if m.is_finite() {
+                    m
+                } else {
+                    glam::Mat4::IDENTITY
+                }
             } else {
                 glam::Mat4::IDENTITY
             };
             let uniforms = CloudUniforms {
                 inv_view_projection: unjittered_inv_vp.to_cols_array_2d(),
                 prev_vp_times_curr_inv: prev_reproj.to_cols_array_2d(),
-                eye: if frame.eye.is_finite() { [frame.eye.x, frame.eye.y, frame.eye.z, 1.0] } else { [0.0, 0.0, 0.0, 1.0] },
-                sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, if frame.lighting.daylight.is_finite() { frame.lighting.daylight.clamp(0.0, 1.0) } else { 1.0 }],
+                eye: if frame.eye.is_finite() {
+                    [frame.eye.x, frame.eye.y, frame.eye.z, 1.0]
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                },
+                sun_dir: [
+                    sun_dir.x,
+                    sun_dir.y,
+                    sun_dir.z,
+                    if frame.lighting.daylight.is_finite() {
+                        frame.lighting.daylight.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    },
+                ],
                 sun_color: [
-                    if frame.sun.colour.x.is_finite() { frame.sun.colour.x.max(0.0) } else { 0.0 },
-                    if frame.sun.colour.y.is_finite() { frame.sun.colour.y.max(0.0) } else { 0.0 },
-                    if frame.sun.colour.z.is_finite() { frame.sun.colour.z.max(0.0) } else { 0.0 },
-                    if frame.sun.intensity.is_finite() { frame.sun.intensity.max(0.0) } else { 0.0 },
+                    if frame.sun.colour.x.is_finite() {
+                        frame.sun.colour.x.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.sun.colour.y.is_finite() {
+                        frame.sun.colour.y.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.sun.colour.z.is_finite() {
+                        frame.sun.colour.z.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.sun.intensity.is_finite() {
+                        frame.sun.intensity.max(0.0)
+                    } else {
+                        0.0
+                    },
                 ],
                 ambient_color: [
-                    if frame.fog_ambient.x.is_finite() { frame.fog_ambient.x.max(0.0) } else { 0.0 },
-                    if frame.fog_ambient.y.is_finite() { frame.fog_ambient.y.max(0.0) } else { 0.0 },
-                    if frame.fog_ambient.z.is_finite() { frame.fog_ambient.z.max(0.0) } else { 0.0 },
+                    if frame.fog_ambient.x.is_finite() {
+                        frame.fog_ambient.x.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.fog_ambient.y.is_finite() {
+                        frame.fog_ambient.y.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.fog_ambient.z.is_finite() {
+                        frame.fog_ambient.z.max(0.0)
+                    } else {
+                        0.0
+                    },
                     1.0,
                 ],
                 fog_color: [
-                    if frame.lighting.fog_colour.x.is_finite() { frame.lighting.fog_colour.x.max(0.0) } else { 0.0 },
-                    if frame.lighting.fog_colour.y.is_finite() { frame.lighting.fog_colour.y.max(0.0) } else { 0.0 },
-                    if frame.lighting.fog_colour.z.is_finite() { frame.lighting.fog_colour.z.max(0.0) } else { 0.0 },
+                    if frame.lighting.fog_colour.x.is_finite() {
+                        frame.lighting.fog_colour.x.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.lighting.fog_colour.y.is_finite() {
+                        frame.lighting.fog_colour.y.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.lighting.fog_colour.z.is_finite() {
+                        frame.lighting.fog_colour.z.max(0.0)
+                    } else {
+                        0.0
+                    },
                     1.0,
                 ],
                 layer: [
                     bottom_y,
                     top_y,
-                    if settings.volumetric_clouds_coverage.is_finite() { settings.volumetric_clouds_coverage.clamp(0.0, 1.0) } else { 0.5 },
-                    if settings.volumetric_clouds_density.is_finite() { settings.volumetric_clouds_density.max(0.0) } else { 1.0 },
+                    if settings.volumetric_clouds_coverage.is_finite() {
+                        settings.volumetric_clouds_coverage.clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    },
+                    if settings.volumetric_clouds_density.is_finite() {
+                        settings.volumetric_clouds_density.max(0.0)
+                    } else {
+                        1.0
+                    },
                 ],
                 anim: [
                     self.time_seconds,
-                    if settings.volumetric_clouds_wind_speed.is_finite() { settings.volumetric_clouds_wind_speed.clamp(0.0, 10.0) } else { 1.0 },
-                    if settings.volumetric_clouds_silver_lining.is_finite() { settings.volumetric_clouds_silver_lining.max(0.0) } else { 0.5 },
+                    if settings.volumetric_clouds_wind_speed.is_finite() {
+                        settings.volumetric_clouds_wind_speed.clamp(0.0, 10.0)
+                    } else {
+                        1.0
+                    },
+                    if settings.volumetric_clouds_silver_lining.is_finite() {
+                        settings.volumetric_clouds_silver_lining.max(0.0)
+                    } else {
+                        0.5
+                    },
                     max_dist,
                 ],
                 extents: [
@@ -954,14 +1098,24 @@ mod gpu {
 
             self.history_index = write_idx;
             self.history_valid = true;
-            let wind = if settings.volumetric_clouds_wind_speed.is_finite() { settings.volumetric_clouds_wind_speed.clamp(0.0, 10.0) } else { 1.0 };
+            let wind = if settings.volumetric_clouds_wind_speed.is_finite() {
+                settings.volumetric_clouds_wind_speed.clamp(0.0, 10.0)
+            } else {
+                1.0
+            };
             self.last_shadow_params = [
                 bottom_y,
                 self.time_seconds * wind * 8.0,
                 self.time_seconds * wind * 3.5,
-                if settings.volumetric_clouds_coverage.is_finite() { settings.volumetric_clouds_coverage.clamp(0.0, 1.0) } else { 0.5 },
+                if settings.volumetric_clouds_coverage.is_finite() {
+                    settings.volumetric_clouds_coverage.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                },
             ];
-            if unjittered_vp.is_finite() { self.previous_vp = unjittered_vp; }
+            if unjittered_vp.is_finite() {
+                self.previous_vp = unjittered_vp;
+            }
             self.active = true;
         }
 
@@ -1972,7 +2126,10 @@ pub(crate) fn shader_sources() -> [(&'static str, &'static str); 4] {
         ("raywatcher cloud noise bake", gpu::NOISE_BAKE_SHADER),
         ("raywatcher volumetric cloud march", gpu::MARCH_SHADER),
         ("raywatcher volumetric cloud temporal", gpu::TEMPORAL_SHADER),
-        ("raywatcher volumetric cloud composite", gpu::COMPOSITE_SHADER),
+        (
+            "raywatcher volumetric cloud composite",
+            gpu::COMPOSITE_SHADER,
+        ),
     ]
 }
 
@@ -1987,9 +2144,18 @@ mod tests {
             assert!(q.primary_steps() >= 16);
             assert!(q.light_steps() >= 3);
         }
-        assert_eq!(resolution_extent((1920, 1080), CloudQuality::Low), (480, 270));
-        assert_eq!(resolution_extent((1920, 1080), CloudQuality::Medium), (640, 360));
-        assert_eq!(resolution_extent((1920, 1080), CloudQuality::High), (960, 540));
+        assert_eq!(
+            resolution_extent((1920, 1080), CloudQuality::Low),
+            (480, 270)
+        );
+        assert_eq!(
+            resolution_extent((1920, 1080), CloudQuality::Medium),
+            (640, 360)
+        );
+        assert_eq!(
+            resolution_extent((1920, 1080), CloudQuality::High),
+            (960, 540)
+        );
     }
 
     #[test]

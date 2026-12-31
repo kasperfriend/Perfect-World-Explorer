@@ -223,14 +223,22 @@ pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
     let u1 = ((step + 1) as f32 / count).clamp(0.0, 1.0);
     let start = u0.clamp(0.0, 1.0).powf(1.65);
     let end = u1.clamp(0.0, 1.0).powf(1.65);
-    let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.5 };
+    let j = if jitter.is_finite() {
+        jitter.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     start + (end - start) * j
 }
 
 /// Normalized Henyey-Greenstein phase function (integrates to one over 4π).
 pub fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     let g = g.clamp(-0.95, 0.95);
-    let c = if cos_theta.is_finite() { cos_theta.clamp(-1.0, 1.0) } else { 0.0 };
+    let c = if cos_theta.is_finite() {
+        cos_theta.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
     let base = (1.0 + g * g - 2.0 * g * c).max(1e-5);
     let denom = (base * base.sqrt()).max(1e-6);
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denom)
@@ -1227,11 +1235,19 @@ mod gpu {
             if !has_static_bvh {
                 self.visibility.reset();
             }
-            let eye = if frame.eye.is_finite() { frame.eye } else { Vec3::ZERO };
+            let eye = if frame.eye.is_finite() {
+                frame.eye
+            } else {
+                Vec3::ZERO
+            };
             let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
             self.has_dynamic_occluders = has_static_bvh && dynamic_vertex_count > 0;
             let sun_dir = frame.celestial_shafts.sun_direction.normalize_or_zero();
-            let moon_dir = if frame.celestial_shafts.moon_direction.is_finite() { frame.celestial_shafts.moon_direction.normalize_or_zero() } else { Vec3::Y };
+            let moon_dir = if frame.celestial_shafts.moon_direction.is_finite() {
+                frame.celestial_shafts.moon_direction.normalize_or_zero()
+            } else {
+                Vec3::Y
+            };
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
             let fog_directional_active = has_static_bvh
@@ -1335,16 +1351,38 @@ mod gpu {
             let scale = self.scale;
             let (fw, fh) = self.fog_extent;
             let fog_params = FogParams {
-                inv_view_projection: if frame.inv_view_projection.is_finite() { frame.inv_view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
+                inv_view_projection: if frame.inv_view_projection.is_finite() {
+                    frame.inv_view_projection
+                } else {
+                    glam::Mat4::IDENTITY
+                }
+                .to_cols_array_2d(),
                 eye: eye.extend(1.0).to_array(),
-                sun_dir: if sun_map.direction.is_finite() { sun_map.direction } else { Vec3::Y }.extend(0.0).to_array(),
-                moon_dir: if moon_map.direction.is_finite() { moon_map.direction } else { Vec3::Y }.extend(0.0).to_array(),
+                sun_dir: if sun_map.direction.is_finite() {
+                    sun_map.direction
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
+                moon_dir: if moon_map.direction.is_finite() {
+                    moon_map.direction
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
                 // FrameParams::sun tracks the active directional light, which
                 // becomes the Moon at night. Never let moon radiance leak into
                 // the independent solar term, even if a future shader edit
                 // accidentally weakens the source flag.
                 sun_colour: (if fog_sun_active {
-                    let c = frame.sun.colour * frame.sun.intensity; if c.is_finite() { c.max(Vec3::ZERO) } else { Vec3::ZERO }
+                    let c = frame.sun.colour * frame.sun.intensity;
+                    if c.is_finite() {
+                        c.max(Vec3::ZERO)
+                    } else {
+                        Vec3::ZERO
+                    }
                 } else {
                     Vec3::ZERO
                 })
@@ -1354,11 +1392,41 @@ mod gpu {
                 // fog visible across the full camera view. Sun/Moon sources below
                 // add directional shafts on top; they do not create the base fog.
                 ambient_colour: frame.fog_ambient.extend(0.0).to_array(),
-                right: if sun_map.right.is_finite() { sun_map.right } else { Vec3::X }.extend(0.0).to_array(),
-                up: if sun_map.up.is_finite() { sun_map.up } else { Vec3::Y }.extend(0.0).to_array(),
-                sun_map_center: if sun_map.center.is_finite() { sun_map.center } else { Vec3::ZERO }.extend(1.0).to_array(),
-                moon_right: if moon_map.right.is_finite() { moon_map.right } else { Vec3::X }.extend(0.0).to_array(),
-                moon_up: if moon_map.up.is_finite() { moon_map.up } else { Vec3::Y }.extend(0.0).to_array(),
+                right: if sun_map.right.is_finite() {
+                    sun_map.right
+                } else {
+                    Vec3::X
+                }
+                .extend(0.0)
+                .to_array(),
+                up: if sun_map.up.is_finite() {
+                    sun_map.up
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
+                sun_map_center: if sun_map.center.is_finite() {
+                    sun_map.center
+                } else {
+                    Vec3::ZERO
+                }
+                .extend(1.0)
+                .to_array(),
+                moon_right: if moon_map.right.is_finite() {
+                    moon_map.right
+                } else {
+                    Vec3::X
+                }
+                .extend(0.0)
+                .to_array(),
+                moon_up: if moon_map.up.is_finite() {
+                    moon_map.up
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
                 moon_map_center: moon_map.center.extend(1.0).to_array(),
                 map_data: [
                     SHAFT_MAP_COVERAGE,
@@ -1548,7 +1616,9 @@ mod gpu {
 
             let fog_started = Instant::now();
             if run_fog && fw > 0 && fh > 0 {
-                let (Some(fog_bg), Some(temp_bg)) = (bind_fog, bind_temporal) else { return; };
+                let (Some(fog_bg), Some(temp_bg)) = (bind_fog, bind_temporal) else {
+                    return;
+                };
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("raywatcher canopy volumetric fog quarter-resolution"),
                     timestamp_writes: None,
@@ -1569,7 +1639,9 @@ mod gpu {
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
                 drop(pass);
                 self.history_index = history_write;
-                if unjittered_view_projection.is_finite() { self.previous_view_projection = Some(unjittered_view_projection); }
+                if unjittered_view_projection.is_finite() {
+                    self.previous_view_projection = Some(unjittered_view_projection);
+                }
                 self.previous_celestial_sources = Some(celestial_sources);
                 self.active = true;
             } else {
@@ -1704,7 +1776,9 @@ mod gpu {
                         ],
                     }));
             }
-            let Some(bind_group) = self.composite_bindings[history_index].as_ref() else { return; };
+            let Some(bind_group) = self.composite_bindings[history_index].as_ref() else {
+                return;
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher canopy depth-aware fog composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2957,7 +3031,9 @@ mod tests {
         );
         assert!(shader
             .contains("var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);"));
-        assert!(shader.contains("visibility = pow(clamp(visibility, 1e-6, 1.0), max(shaft_exp, 0.1));"));
+        assert!(
+            shader.contains("visibility = pow(clamp(visibility, 1e-6, 1.0), max(shaft_exp, 0.1));")
+        );
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
         assert!(shader.contains("fog.ambient_colour.rgb * 0.72"));
@@ -2966,7 +3042,9 @@ mod tests {
         let sun_scatter = shader
             .find("source += sun_phase_col * visibility;")
             .unwrap();
-        let moon_scatter = shader.find("source += moon_phase_col * visibility;").unwrap();
+        let moon_scatter = shader
+            .find("source += moon_phase_col * visibility;")
+            .unwrap();
         assert!(
             ambient_source < sun_scatter && ambient_source < moon_scatter,
             "isotropic fog radiance must be initialized before either optional celestial contribution"

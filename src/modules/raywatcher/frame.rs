@@ -342,7 +342,10 @@ pub fn bilateral_upsample_weight(
     let n4 = n2 * n2;
     let n8 = n4 * n4;
     let w_norm = n8 * n8;
-    (-(z_center - z_sample).abs() / depth_scale.max(1e-5) - 0.5 * dist_sq).clamp(-40.0, 0.0).exp() * w_norm
+    (-(z_center - z_sample).abs() / depth_scale.max(1e-5) - 0.5 * dist_sq)
+        .clamp(-40.0, 0.0)
+        .exp()
+        * w_norm
 }
 
 /// Evaluate a joint bilateral upsample over `(value, depth, normal, dist_sq)`
@@ -641,7 +644,8 @@ pub fn tracked_celestial_light(
         let base_tint = low_sun.lerp(high_sun, smooth_noon);
         let energy = (0.32 + 1.08 * elev_norm.clamp(0.0, 1.0).powf(0.62)) * elev_fade;
         let sun_col = base_tint * energy;
-        let intensity = ((0.28 + 0.72 * elev_norm.clamp(0.0, 1.0).powf(0.55)) * elev_fade).clamp(0.0, 1.0);
+        let intensity =
+            ((0.28 + 0.72 * elev_norm.clamp(0.0, 1.0).powf(0.55)) * elev_fade).clamp(0.0, 1.0);
         if dir.length_squared() > 0.5 {
             return (dir, sun_col, intensity, false);
         }
@@ -1065,7 +1069,11 @@ mod tests {
         ]);
         let mut params = FrameParams {
             eye: Vec3::ZERO,
-            inv_view_projection: if proj.is_finite() && proj.determinant().abs() > 1e-12 { proj.inverse() } else { Mat4::IDENTITY },
+            inv_view_projection: if proj.is_finite() && proj.determinant().abs() > 1e-12 {
+                proj.inverse()
+            } else {
+                Mat4::IDENTITY
+            },
             view_projection: proj,
             extent: (1920, 1080),
             grid: (1920, 1080),
@@ -1176,7 +1184,11 @@ mod tests {
             0.5,
         );
         let vp = proj * view;
-        let inv_vp = if vp.is_finite() && vp.determinant().abs() > 1e-12 { vp.inverse() } else { Mat4::IDENTITY };
+        let inv_vp = if vp.is_finite() && vp.determinant().abs() > 1e-12 {
+            vp.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
 
         for &dist in &[5.0_f32, 25.0, 180.0, 750.0] {
             let probe = eye + (target - eye).normalize() * dist + Vec3::new(1.5, -0.7, 0.4);

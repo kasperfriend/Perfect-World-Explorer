@@ -1754,8 +1754,18 @@ fn push_terrain(
             index as u32
         }
     };
-    let mut x = first(min_x, field.origin.x, field.width.saturating_sub(1), field.cell);
-    let mut z = first(min_z, field.origin.z, field.height.saturating_sub(1), field.cell);
+    let mut x = first(
+        min_x,
+        field.origin.x,
+        field.width.saturating_sub(1),
+        field.cell,
+    );
+    let mut z = first(
+        min_z,
+        field.origin.z,
+        field.height.saturating_sub(1),
+        field.cell,
+    );
     // Align to the stride lattice in grid space, so a camera that moves by less
     // than one harvested cell reuses every vertex and the cache still hits.
     let stride = stride.max(1);
@@ -2182,8 +2192,7 @@ fn push_instances_chunked_cancellable(
     }
     let chunk = config.chunk_size.max(32.0);
     let far_sq = far * far;
-    let mut chunks: ahash::AHashMap<(i32, i32), Vec<(f32, usize)>> =
-        ahash::AHashMap::new();
+    let mut chunks: ahash::AHashMap<(i32, i32), Vec<(f32, usize)>> = ahash::AHashMap::new();
     for (index, inst) in instances.iter().enumerate() {
         if index & 0x3ff == 0 && harvest_cancelled(cancel) {
             return None;
@@ -2231,8 +2240,7 @@ fn push_instances_chunked_cancellable(
     }
     candidates.sort_unstable_by(by_distance);
 
-    let mut palette: ahash::AHashMap<(u8, u8, u8), u32> =
-        ahash::AHashMap::new();
+    let mut palette: ahash::AHashMap<(u8, u8, u8), u32> = ahash::AHashMap::new();
     triangles.reserve(candidates.len().saturating_mul(12));
     for (list_index, (_, index)) in candidates.into_iter().enumerate() {
         if list_index & 0x3ff == 0 && harvest_cancelled(cancel) {

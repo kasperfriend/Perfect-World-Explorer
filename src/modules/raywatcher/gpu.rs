@@ -123,7 +123,10 @@ fn lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> 
             || !b.is_finite()
             || (a.length_squared() > 1e-8
                 && b.length_squared() > 1e-8
-                && a.normalize_or_zero().dot(b.normalize_or_zero()).clamp(-1.0, 1.0) < 0.9999905)
+                && a.normalize_or_zero()
+                    .dot(b.normalize_or_zero())
+                    .clamp(-1.0, 1.0)
+                    < 0.9999905)
     };
     let colour_changed = |offset: usize| {
         let a =
@@ -159,7 +162,10 @@ fn major_lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19
             || !b.is_finite()
             || (a.length_squared() > 1e-8
                 && b.length_squared() > 1e-8
-                && a.normalize_or_zero().dot(b.normalize_or_zero()).clamp(-1.0, 1.0) < 0.996)
+                && a.normalize_or_zero()
+                    .dot(b.normalize_or_zero())
+                    .clamp(-1.0, 1.0)
+                    < 0.996)
     };
     let colour_changed = |offset: usize| {
         let a =
@@ -534,25 +540,88 @@ impl RayParams {
         let mut light_bvh_max = [[0.0f32; 4]; 63];
         let mut light_order = [[0u32; 4]; 32];
         for (i, node) in light_bvh.nodes().iter().enumerate() {
-            if node.min.iter().all(|v| v.is_finite()) { light_bvh_min[i] = node.min; }
-            if node.max.iter().all(|v| v.is_finite()) { light_bvh_max[i] = node.max; }
+            if node.min.iter().all(|v| v.is_finite()) {
+                light_bvh_min[i] = node.min;
+            }
+            if node.max.iter().all(|v| v.is_finite()) {
+                light_bvh_max[i] = node.max;
+            }
         }
         for (i, &light_index) in light_bvh.order().iter().enumerate() {
             light_order[i / 4][i % 4] = light_index;
         }
         Self {
-            inv_view_projection: if params.inv_view_projection.is_finite() { params.inv_view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
-            view_projection: if params.view_projection.is_finite() { params.view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
-            eye: if params.eye.is_finite() { params.eye } else { glam::Vec3::ZERO }.extend(-1.0e6).to_array(),
-            sun_direction: if params.sun.direction.is_finite() { params.sun.direction.normalize_or_zero() } else { glam::Vec3::Y }.extend(0.).to_array(),
-            sun_colour: { let c = params.sun.colour * params.sun.intensity; if c.is_finite() { c.max(glam::Vec3::ZERO) } else { glam::Vec3::ZERO } }.extend(0.).to_array(),
-            ambient: if config.lighting.ambient.is_finite() { config.lighting.ambient.max(glam::Vec3::ZERO) } else { glam::Vec3::ZERO }.extend(0.).to_array(),
-            fog_colour: if config.lighting.fog_colour.is_finite() { config.lighting.fog_colour.max(glam::Vec3::ZERO) } else { glam::Vec3::ZERO }.extend(0.).to_array(),
+            inv_view_projection: if params.inv_view_projection.is_finite() {
+                params.inv_view_projection
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            view_projection: if params.view_projection.is_finite() {
+                params.view_projection
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            eye: if params.eye.is_finite() {
+                params.eye
+            } else {
+                glam::Vec3::ZERO
+            }
+            .extend(-1.0e6)
+            .to_array(),
+            sun_direction: if params.sun.direction.is_finite() {
+                params.sun.direction.normalize_or_zero()
+            } else {
+                glam::Vec3::Y
+            }
+            .extend(0.)
+            .to_array(),
+            sun_colour: {
+                let c = params.sun.colour * params.sun.intensity;
+                if c.is_finite() {
+                    c.max(glam::Vec3::ZERO)
+                } else {
+                    glam::Vec3::ZERO
+                }
+            }
+            .extend(0.)
+            .to_array(),
+            ambient: if config.lighting.ambient.is_finite() {
+                config.lighting.ambient.max(glam::Vec3::ZERO)
+            } else {
+                glam::Vec3::ZERO
+            }
+            .extend(0.)
+            .to_array(),
+            fog_colour: if config.lighting.fog_colour.is_finite() {
+                config.lighting.fog_colour.max(glam::Vec3::ZERO)
+            } else {
+                glam::Vec3::ZERO
+            }
+            .extend(0.)
+            .to_array(),
             lens: [
-                if params.near.is_finite() { params.near.max(1e-3) } else { 0.1 },
-                if params.far.is_finite() { params.far.max(1.0) } else { 1000.0 },
-                if params.sun.angular_radius.is_finite() { params.sun.angular_radius.max(0.0) } else { 0.00465 },
-                if params.sun.intensity.is_finite() { params.sun.intensity.max(0.0) } else { 0.0 },
+                if params.near.is_finite() {
+                    params.near.max(1e-3)
+                } else {
+                    0.1
+                },
+                if params.far.is_finite() {
+                    params.far.max(1.0)
+                } else {
+                    1000.0
+                },
+                if params.sun.angular_radius.is_finite() {
+                    params.sun.angular_radius.max(0.0)
+                } else {
+                    0.00465
+                },
+                if params.sun.intensity.is_finite() {
+                    params.sun.intensity.max(0.0)
+                } else {
+                    0.0
+                },
             ],
             extents: [
                 params.grid.0.max(1) as f32,
@@ -567,10 +636,26 @@ impl RayParams {
                 if params.history_valid > 0 { 1. } else { 0. },
             ],
             tuning: [
-                if params.jitter.0.is_finite() { params.jitter.0 } else { 0.0 },
-                if params.jitter.1.is_finite() { params.jitter.1 } else { 0.0 },
-                if config.ambient_strength.is_finite() { config.ambient_strength.max(0.0) } else { 0.0 },
-                if config.bounce_strength.is_finite() { config.bounce_strength.max(0.0) } else { 0.0 },
+                if params.jitter.0.is_finite() {
+                    params.jitter.0
+                } else {
+                    0.0
+                },
+                if params.jitter.1.is_finite() {
+                    params.jitter.1
+                } else {
+                    0.0
+                },
+                if config.ambient_strength.is_finite() {
+                    config.ambient_strength.max(0.0)
+                } else {
+                    0.0
+                },
+                if config.bounce_strength.is_finite() {
+                    config.bounce_strength.max(0.0)
+                } else {
+                    0.0
+                },
             ],
             effects: [
                 config.reflection_roughness_cutoff,
@@ -660,18 +745,46 @@ impl DenoiseParams {
                 extent.0.max(1) as f32,
                 extent.1.max(1) as f32,
                 iteration as f32,
-                if config.temporal_floor.is_finite() { config.temporal_floor.clamp(0.0, 1.0) } else { 0.0 },
+                if config.temporal_floor.is_finite() {
+                    config.temporal_floor.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             ],
             weights: [
-                if config.phi_colour.is_finite() { config.phi_colour.max(1e-4) } else { 1.0 },
-                if config.phi_normal.is_finite() { config.phi_normal.max(1e-4) } else { 1.0 },
-                if config.phi_depth.is_finite() { config.phi_depth.max(1e-4) } else { 1.0 },
-                if config.variance_gamma.is_finite() { config.variance_gamma.max(0.0) } else { 1.0 },
+                if config.phi_colour.is_finite() {
+                    config.phi_colour.max(1e-4)
+                } else {
+                    1.0
+                },
+                if config.phi_normal.is_finite() {
+                    config.phi_normal.max(1e-4)
+                } else {
+                    1.0
+                },
+                if config.phi_depth.is_finite() {
+                    config.phi_depth.max(1e-4)
+                } else {
+                    1.0
+                },
+                if config.variance_gamma.is_finite() {
+                    config.variance_gamma.max(0.0)
+                } else {
+                    1.0
+                },
             ],
             misc: [
                 DenoiseConfig::step(iteration) as f32,
-                if config.variance_floor.is_finite() { config.variance_floor.max(0.0) } else { 1e-5 },
-                if config.max_history.is_finite() { config.max_history.max(1.0) } else { 1.0 },
+                if config.variance_floor.is_finite() {
+                    config.variance_floor.max(0.0)
+                } else {
+                    1e-5
+                },
+                if config.max_history.is_finite() {
+                    config.max_history.max(1.0)
+                } else {
+                    1.0
+                },
                 if history_valid {
                     if has_object_mv {
                         1.
@@ -682,9 +795,35 @@ impl DenoiseParams {
                     0.
                 },
             ],
-            frame: [if params.jitter.0.is_finite() { params.jitter.0 } else { 0.0 }, if params.jitter.1.is_finite() { params.jitter.1 } else { 0.0 }, params.frame as f32, 0.],
-            inv_view_projection: if current_inv.is_finite() { current_inv } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
-            prev_view_projection: { let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp); if m.is_finite() { m } else { glam::Mat4::IDENTITY } }.to_cols_array_2d(),
+            frame: [
+                if params.jitter.0.is_finite() {
+                    params.jitter.0
+                } else {
+                    0.0
+                },
+                if params.jitter.1.is_finite() {
+                    params.jitter.1
+                } else {
+                    0.0
+                },
+                params.frame as f32,
+                0.,
+            ],
+            inv_view_projection: if current_inv.is_finite() {
+                current_inv
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            prev_view_projection: {
+                let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp);
+                if m.is_finite() {
+                    m
+                } else {
+                    glam::Mat4::IDENTITY
+                }
+            }
+            .to_cols_array_2d(),
         }
     }
 }
@@ -798,8 +937,19 @@ impl GbufPrepParams {
             }
         }
         Self {
-            inv_view_projection: if params.inv_view_projection.is_finite() { params.inv_view_projection } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
-            eye: if params.eye.is_finite() { params.eye } else { glam::Vec3::ZERO }.extend(1.0).to_array(),
+            inv_view_projection: if params.inv_view_projection.is_finite() {
+                params.inv_view_projection
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            eye: if params.eye.is_finite() {
+                params.eye
+            } else {
+                glam::Vec3::ZERO
+            }
+            .extend(1.0)
+            .to_array(),
             extents: [
                 grid.0.max(1) as f32,
                 grid.1.max(1) as f32,
@@ -6652,7 +6802,9 @@ impl RaywatcherGpu {
             pass.set_pipeline(&self.pipelines.gbuf_prep);
             pass.set_bind_group(0, bg, &[]);
             let (gw, gh) = plan.grid;
-            if gw > 0 && gh > 0 { pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1); }
+            if gw > 0 && gh > 0 {
+                pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1);
+            }
         }
 
         if let Some(queries) = timestamp_queries {
@@ -6888,7 +7040,9 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.set_bind_group(1, &self.screen_raster_bind_group, &[]);
             let (w, h) = plan.grid;
-            if w > 0 && h > 0 { pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1); }
+            if w > 0 && h > 0 {
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
         }
 
         if let Some(queries) = timestamp_queries {
@@ -7199,7 +7353,9 @@ impl RaywatcherGpu {
             });
             pass.set_pipeline(&temporal_pipeline);
             pass.set_bind_group(0, &self.temporal_bind_group, &[]);
-            if rw > 0 && rh > 0 { pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1); }
+            if rw > 0 && rh > 0 {
+                pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            }
         }
         if let Some(queries) = timestamp_queries {
             encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TEMPORAL_END);
@@ -7226,7 +7382,9 @@ impl RaywatcherGpu {
             });
             pass.set_pipeline(&atrous_pipeline);
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
-            if rw > 0 && rh > 0 { pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1); }
+            if rw > 0 && rh > 0 {
+                pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            }
             drop(pass);
         }
         if let Some(queries) = timestamp_queries {
@@ -7259,7 +7417,9 @@ impl RaywatcherGpu {
                 depth_or_array_layers: 1,
             },
         );
-        if unjittered_vp.is_finite() { self.prev_view_projection = Some(unjittered_vp); }
+        if unjittered_vp.is_finite() {
+            self.prev_view_projection = Some(unjittered_vp);
+        }
     }
 
     /// Last runtime DLSS Ray Reconstruction failure diagnostic, if any.
@@ -7359,7 +7519,11 @@ impl RaywatcherGpu {
             glam::Mat4::IDENTITY
         } else {
             let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp);
-            if m.is_finite() { m } else { glam::Mat4::IDENTITY }
+            if m.is_finite() {
+                m
+            } else {
+                glam::Mat4::IDENTITY
+            }
         }
         .to_cols_array_2d();
         let inputs = super::reconstruct::DlssRrInputs {
@@ -7372,22 +7536,50 @@ impl RaywatcherGpu {
             depth,
             raster: self.raster_copy.as_ref().map(|r| &r.3),
             layered,
-            scene_albedo_gain: if self.last_scene_albedo_gain.is_finite() { self.last_scene_albedo_gain.clamp(0.1, 16.0) } else { 1.0 },
-            far: if params.far.is_finite() { params.far.max(1.0) } else { 1000.0 },
+            scene_albedo_gain: if self.last_scene_albedo_gain.is_finite() {
+                self.last_scene_albedo_gain.clamp(0.1, 16.0)
+            } else {
+                1.0
+            },
+            far: if params.far.is_finite() {
+                params.far.max(1.0)
+            } else {
+                1000.0
+            },
             motion,
             motion_coverage,
             prev_vp_inv_vp,
             prev_unjittered_vp: prev_vp.to_cols_array_2d(),
-            inv_unjittered_vp: if unjittered_vp.is_finite() && unjittered_vp.determinant().abs() > 1e-12 { unjittered_vp.inverse() } else { glam::Mat4::IDENTITY }.to_cols_array_2d(),
+            inv_unjittered_vp: if unjittered_vp.is_finite()
+                && unjittered_vp.determinant().abs() > 1e-12
+            {
+                unjittered_vp.inverse()
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
             history_valid,
-            jitter: (if params.jitter.0.is_finite() { params.jitter.0 } else { 0.0 }, if params.jitter.1.is_finite() { params.jitter.1 } else { 0.0 }),
+            jitter: (
+                if params.jitter.0.is_finite() {
+                    params.jitter.0
+                } else {
+                    0.0
+                },
+                if params.jitter.1.is_finite() {
+                    params.jitter.1
+                } else {
+                    0.0
+                },
+            ),
             reset,
             world_to_view,
             view_to_clip,
         };
         match rr.evaluate(device, queue, post_encoder, &inputs, output) {
             Ok(()) => {
-                if unjittered_vp.is_finite() { self.prev_view_projection = Some(unjittered_vp); }
+                if unjittered_vp.is_finite() {
+                    self.prev_view_projection = Some(unjittered_vp);
+                }
                 self.dlss_rr_error = None;
                 true
             }
@@ -7653,7 +7845,14 @@ impl RaywatcherGpu {
         let env_frame = self.sky_env_frame;
         self.sky_env_frame = self.sky_env_frame.wrapping_add(1);
         let (face_buf, face_count): ([u32; 6], usize) = if !self.sky_env_initialized {
-            if self.sky_env_scratch.is_none() || !self.blit_pipeline.iter().any(|(fmt, _)| *fmt == COLOUR_FORMAT) { return; }
+            if self.sky_env_scratch.is_none()
+                || !self
+                    .blit_pipeline
+                    .iter()
+                    .any(|(fmt, _)| *fmt == COLOUR_FORMAT)
+            {
+                return;
+            }
             self.sky_env_initialized = true;
             self.sky_env_dirty = true;
             ([0, 1, 2, 3, 4, 5], 6)
@@ -7742,7 +7941,11 @@ impl RaywatcherGpu {
                 sky.draw(&mut pass, false);
             }
             if let Some(cloud) = cloud {
-                let safe_cam = if camera_pos.is_finite() { camera_pos } else { glam::Vec3::ZERO };
+                let safe_cam = if camera_pos.is_finite() {
+                    camera_pos
+                } else {
+                    glam::Vec3::ZERO
+                };
                 let cloud_view = ::glam::camera::rh::view::look_to_mat4(safe_cam, dir, up);
                 let cloud_mat = cloud_proj * cloud_view;
                 cloud.draw(
@@ -7754,7 +7957,11 @@ impl RaywatcherGpu {
                     yaw,
                     pitch,
                     cloud_detail,
-                    if daylight.is_finite() { daylight.clamp(0.0, 1.0) } else { 1.0 },
+                    if daylight.is_finite() {
+                        daylight.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    },
                     fog,
                     [0.0; 4],
                     false,
@@ -7779,20 +7986,24 @@ impl RaywatcherGpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if SKY_ENV_FACE > 0 { blit_pass.set_viewport(
-                (col * SKY_ENV_FACE) as f32,
-                (row * SKY_ENV_FACE) as f32,
-                SKY_ENV_FACE as f32,
-                SKY_ENV_FACE as f32,
-                0.0,
-                1.0,
-            ); }
-            if SKY_ENV_FACE > 0 { blit_pass.set_scissor_rect(
-                col * SKY_ENV_FACE,
-                row * SKY_ENV_FACE,
-                SKY_ENV_FACE,
-                SKY_ENV_FACE,
-            ); }
+            if SKY_ENV_FACE > 0 {
+                blit_pass.set_viewport(
+                    (col * SKY_ENV_FACE) as f32,
+                    (row * SKY_ENV_FACE) as f32,
+                    SKY_ENV_FACE as f32,
+                    SKY_ENV_FACE as f32,
+                    0.0,
+                    1.0,
+                );
+            }
+            if SKY_ENV_FACE > 0 {
+                blit_pass.set_scissor_rect(
+                    col * SKY_ENV_FACE,
+                    row * SKY_ENV_FACE,
+                    SKY_ENV_FACE,
+                    SKY_ENV_FACE,
+                );
+            }
             blit_pass.set_pipeline(blit_pipe);
             blit_pass.set_bind_group(0, blit_bg, &[]);
             blit_pass.draw(0..3, 0..1);
@@ -7931,8 +8142,12 @@ impl RaywatcherGpu {
                     ],
                 }));
         }
-        if ext.0 == 0 || ext.1 == 0 { return; }
-        let Some(copy_bg) = self.screen_raster_copy_bind_group.as_ref() else { return; };
+        if ext.0 == 0 || ext.1 == 0 {
+            return;
+        }
+        let Some(copy_bg) = self.screen_raster_copy_bind_group.as_ref() else {
+            return;
+        };
         let mut copy_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("raywatcher full-resolution raster conversion"),
             timestamp_writes: None,

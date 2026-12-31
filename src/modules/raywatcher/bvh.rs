@@ -541,10 +541,7 @@ impl SceneGeometry {
                 });
                 let right_result =
                     partition_sah(tb, ct, right_half, root_split.right_bounds, cancel);
-                (
-                    left_handle.join().unwrap_or(None),
-                    right_result,
-                )
+                (left_handle.join().unwrap_or(None), right_result)
             });
             let left_split = left_split?;
             let right_split = right_split?;

@@ -1364,7 +1364,9 @@ mod dlss_rr {
         /// its first native use.
         fn initialize_first_frame_validation_pixels(&self, queue: &wgpu::Queue) {
             let (width, height) = self.output_extent;
-            if width == 0 || height == 0 { return; }
+            if width == 0 || height == 0 {
+                return;
+            }
             for (index, (grid_x, grid_y)) in RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate()
             {
                 let x = (width.saturating_mul(grid_x) / 4).min(width.saturating_sub(1));
@@ -1591,7 +1593,11 @@ mod dlss_rr {
             let guide_valid = (0..SAMPLE_COUNT)
                 .filter(|&sample| {
                     let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
-                    let depth = bytes.get(depth_at..depth_at + 4).and_then(|s| s.try_into().ok()).map(f32::from_ne_bytes).unwrap_or(0.0);
+                    let depth = bytes
+                        .get(depth_at..depth_at + 4)
+                        .and_then(|s| s.try_into().ok())
+                        .map(f32::from_ne_bytes)
+                        .unwrap_or(0.0);
                     let normals_alpha = read_half(2, sample, 3);
                     let diffuse_alpha = read_half(3, sample, 3);
                     let specular_alpha = read_half(4, sample, 3);

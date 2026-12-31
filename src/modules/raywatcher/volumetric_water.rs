@@ -122,7 +122,11 @@ pub fn beer_absorption(column_depth: f32, clarity: f32) -> Vec3 {
     let d = column_depth.max(0.0);
     let inv_c = 1.0 / clarity.max(0.1);
     let sigma = Vec3::new(0.42, 0.13, 0.06) * inv_c;
-    Vec3::new((-d * sigma.x).exp(), (-d * sigma.y).exp(), (-d * sigma.z).exp())
+    Vec3::new(
+        (-d * sigma.x).exp(),
+        (-d * sigma.y).exp(),
+        (-d * sigma.z).exp(),
+    )
 }
 
 /// Schlick Fresnel approximation for water (`F0 = 0.02`, IOR `1.333`).
@@ -137,7 +141,12 @@ pub fn intersect_water_plane(eye_y: f32, dir_y: f32, plane_y: f32) -> Option<f32
     if dir_y.abs() < 1e-5 {
         return None;
     }
-    let t = (plane_y - eye_y) / if dir_y >= 0.0 { dir_y.max(1e-6) } else { dir_y.min(-1e-6) };
+    let t = (plane_y - eye_y)
+        / if dir_y >= 0.0 {
+            dir_y.max(1e-6)
+        } else {
+            dir_y.min(-1e-6)
+        };
     if t > 0.0 && t.is_finite() {
         Some(t)
     } else {
@@ -562,22 +571,38 @@ mod gpu {
 
             let quality = settings.volumetric_water_quality;
             let target_extent = resolution_extent(render_extent, quality);
-            if target_extent.0 == 0 || target_extent.1 == 0 { self.invalidate_history(); return; }
+            if target_extent.0 == 0 || target_extent.1 == 0 {
+                self.invalidate_history();
+                return;
+            }
             if target_extent != self.target.extent || quality != self.quality {
                 self.target = OpticalTarget::new(device, target_extent);
                 self.quality = quality;
             }
 
-            if !self.time_seconds.is_finite() || self.time_seconds > 86400.0 { self.time_seconds = 0.0; }
+            if !self.time_seconds.is_finite() || self.time_seconds > 86400.0 {
+                self.time_seconds = 0.0;
+            }
             self.time_seconds += 1.0 / 60.0;
 
-            let raw_anchor = walker_pos.map(|(p, _)| p).filter(|p| p.is_finite()).unwrap_or(frame.eye);
-            let anchor = if raw_anchor.is_finite() { raw_anchor } else { Vec3::ZERO };
+            let raw_anchor = walker_pos
+                .map(|(p, _)| p)
+                .filter(|p| p.is_finite())
+                .unwrap_or(frame.eye);
+            let anchor = if raw_anchor.is_finite() {
+                raw_anchor
+            } else {
+                Vec3::ZERO
+            };
             let snapped = snap_sim_center(anchor.x, anchor.z);
-            let (scroll_dx, scroll_dz, clear_flag) = if self.sim_initialized && self.sim_center.0.is_finite() && self.sim_center.1.is_finite() {
+            let (scroll_dx, scroll_dz, clear_flag) = if self.sim_initialized
+                && self.sim_center.0.is_finite()
+                && self.sim_center.1.is_finite()
+            {
                 let dx = (snapped.0 - self.sim_center.0) / SIM_TEXEL_WORLD.max(1e-4);
                 let dz = (snapped.1 - self.sim_center.1) / SIM_TEXEL_WORLD.max(1e-4);
-                if !dx.is_finite() || !dz.is_finite()
+                if !dx.is_finite()
+                    || !dz.is_finite()
                     || dx.abs() > SIM_SIZE as f32 * 0.5
                     || dz.abs() > SIM_SIZE as f32 * 0.5
                 {
@@ -610,7 +635,11 @@ mod gpu {
                             .prev_walker_pos
                             .map(|prev| Vec3::new(wp.x - prev.x, 0.0, wp.z - prev.z))
                             .unwrap_or(Vec3::ZERO);
-                        let speed = if delta.is_finite() { (delta.length() * 60.0).min(16.0) } else { 0.0 };
+                        let speed = if delta.is_finite() {
+                            (delta.length() * 60.0).min(16.0)
+                        } else {
+                            0.0
+                        };
                         if speed > 0.15 && delta.length_squared() < 400.0 {
                             let fwd = delta.normalize_or_zero();
                             // Resolve bow crest & stern trough across 3-4 sim texels (0.375 u/texel) for physical displacement.
@@ -689,54 +718,188 @@ mod gpu {
                 }
             }
 
-            let Some(bg_view) = raster_copy_view else { self.active = false; return; };
-            let sun_dir = if frame.sun.direction.is_finite() { frame.sun.direction.normalize_or_zero() } else { Vec3::Y };
+            let Some(bg_view) = raster_copy_view else {
+                self.active = false;
+                return;
+            };
+            let sun_dir = if frame.sun.direction.is_finite() {
+                frame.sun.direction.normalize_or_zero()
+            } else {
+                Vec3::Y
+            };
             // Use unjittered VP / inverse VP so physical water planes & reflections stay rock-solid world-locked.
-            if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 { self.active = false; return; }
-            let unjittered_inv_vp = glam::Mat4::from_cols_array_2d(&glam::DMat4::from_cols_array_2d(&unjittered_vp.to_cols_array_2d().map(|c| c.map(f64::from))).inverse().to_cols_array_2d().map(|c| c.map(|v| v as f32)));
-            if !unjittered_inv_vp.is_finite() { self.active = false; return; }
+            if !unjittered_vp.is_finite() || unjittered_vp.determinant().abs() <= 1e-12 {
+                self.active = false;
+                return;
+            }
+            let unjittered_inv_vp = glam::Mat4::from_cols_array_2d(
+                &glam::DMat4::from_cols_array_2d(
+                    &unjittered_vp.to_cols_array_2d().map(|c| c.map(f64::from)),
+                )
+                .inverse()
+                .to_cols_array_2d()
+                .map(|c| c.map(|v| v as f32)),
+            );
+            if !unjittered_inv_vp.is_finite() {
+                self.active = false;
+                return;
+            }
             let shade_u = WaterUniforms {
                 inv_view_projection: unjittered_inv_vp.to_cols_array_2d(),
                 view_projection: unjittered_vp.to_cols_array_2d(),
-                eye: if frame.eye.is_finite() { [frame.eye.x, frame.eye.y, frame.eye.z, 1.0] } else { [0.0, 0.0, 0.0, 1.0] },
-                sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, if frame.lighting.daylight.is_finite() { frame.lighting.daylight.clamp(0.0, 1.0) } else { 1.0 }],
+                eye: if frame.eye.is_finite() {
+                    [frame.eye.x, frame.eye.y, frame.eye.z, 1.0]
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                },
+                sun_dir: [
+                    sun_dir.x,
+                    sun_dir.y,
+                    sun_dir.z,
+                    if frame.lighting.daylight.is_finite() {
+                        frame.lighting.daylight.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    },
+                ],
                 sun_color: [
-                    if frame.sun.colour.x.is_finite() { frame.sun.colour.x.max(0.0) } else { 0.0 },
-                    if frame.sun.colour.y.is_finite() { frame.sun.colour.y.max(0.0) } else { 0.0 },
-                    if frame.sun.colour.z.is_finite() { frame.sun.colour.z.max(0.0) } else { 0.0 },
-                    if frame.sun.intensity.is_finite() { frame.sun.intensity.max(0.0) } else { 0.0 },
+                    if frame.sun.colour.x.is_finite() {
+                        frame.sun.colour.x.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.sun.colour.y.is_finite() {
+                        frame.sun.colour.y.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.sun.colour.z.is_finite() {
+                        frame.sun.colour.z.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.sun.intensity.is_finite() {
+                        frame.sun.intensity.max(0.0)
+                    } else {
+                        0.0
+                    },
                 ],
                 ambient_color: [
-                    if frame.fog_ambient.x.is_finite() { frame.fog_ambient.x.max(0.0) } else { 0.0 },
-                    if frame.fog_ambient.y.is_finite() { frame.fog_ambient.y.max(0.0) } else { 0.0 },
-                    if frame.fog_ambient.z.is_finite() { frame.fog_ambient.z.max(0.0) } else { 0.0 },
+                    if frame.fog_ambient.x.is_finite() {
+                        frame.fog_ambient.x.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.fog_ambient.y.is_finite() {
+                        frame.fog_ambient.y.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.fog_ambient.z.is_finite() {
+                        frame.fog_ambient.z.max(0.0)
+                    } else {
+                        0.0
+                    },
                     1.0,
                 ],
                 fog_color: [
-                    if frame.lighting.fog_colour.x.is_finite() { frame.lighting.fog_colour.x.max(0.0) } else { 0.0 },
-                    if frame.lighting.fog_colour.y.is_finite() { frame.lighting.fog_colour.y.max(0.0) } else { 0.0 },
-                    if frame.lighting.fog_colour.z.is_finite() { frame.lighting.fog_colour.z.max(0.0) } else { 0.0 },
+                    if frame.lighting.fog_colour.x.is_finite() {
+                        frame.lighting.fog_colour.x.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.lighting.fog_colour.y.is_finite() {
+                        frame.lighting.fog_colour.y.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if frame.lighting.fog_colour.z.is_finite() {
+                        frame.lighting.fog_colour.z.max(0.0)
+                    } else {
+                        0.0
+                    },
                     1.0,
                 ],
                 optics: [
-                    if settings.volumetric_water_wave_height.is_finite() { settings.volumetric_water_wave_height.max(0.0) } else { 1.0 },
-                    if settings.volumetric_water_clarity.is_finite() { settings.volumetric_water_clarity.max(0.05) } else { 1.0 },
-                    if settings.volumetric_water_caustics.is_finite() { settings.volumetric_water_caustics.max(0.0) } else { 1.0 },
-                    if settings.volumetric_water_foam.is_finite() { settings.volumetric_water_foam.max(0.0) } else { 1.0 },
+                    if settings.volumetric_water_wave_height.is_finite() {
+                        settings.volumetric_water_wave_height.max(0.0)
+                    } else {
+                        1.0
+                    },
+                    if settings.volumetric_water_clarity.is_finite() {
+                        settings.volumetric_water_clarity.max(0.05)
+                    } else {
+                        1.0
+                    },
+                    if settings.volumetric_water_caustics.is_finite() {
+                        settings.volumetric_water_caustics.max(0.0)
+                    } else {
+                        1.0
+                    },
+                    if settings.volumetric_water_foam.is_finite() {
+                        settings.volumetric_water_foam.max(0.0)
+                    } else {
+                        1.0
+                    },
                 ],
                 params: [
-                    if settings.volumetric_water_sss.is_finite() { settings.volumetric_water_sss.max(0.0) } else { 1.0 },
+                    if settings.volumetric_water_sss.is_finite() {
+                        settings.volumetric_water_sss.max(0.0)
+                    } else {
+                        1.0
+                    },
                     self.time_seconds,
-                    if snapped.0.is_finite() { snapped.0 } else { 0.0 },
-                    if snapped.1.is_finite() { snapped.1 } else { 0.0 },
+                    if snapped.0.is_finite() {
+                        snapped.0
+                    } else {
+                        0.0
+                    },
+                    if snapped.1.is_finite() {
+                        snapped.1
+                    } else {
+                        0.0
+                    },
                 ],
                 color: [
-                    if settings.volumetric_water_brightness.is_finite() { settings.volumetric_water_brightness.max(0.0) } else { 1.0 },
-                    if settings.volumetric_water_blue_tint.is_finite() { settings.volumetric_water_blue_tint.clamp(0.0, 2.0) } else { 1.0 },
+                    if settings.volumetric_water_brightness.is_finite() {
+                        settings.volumetric_water_brightness.max(0.0)
+                    } else {
+                        1.0
+                    },
+                    if settings.volumetric_water_blue_tint.is_finite() {
+                        settings.volumetric_water_blue_tint.clamp(0.0, 2.0)
+                    } else {
+                        1.0
+                    },
                     if cloud_view.is_some() { 1.0 } else { 0.0 },
-                    if cloud_weather_view.is_some() && cloud_shadow_params[3] > 0.02 { 1.0 } else { 0.0 },
+                    if cloud_weather_view.is_some() && cloud_shadow_params[3] > 0.02 {
+                        1.0
+                    } else {
+                        0.0
+                    },
                 ],
-                cloud_shadow: [if cloud_shadow_params[0].is_finite() { cloud_shadow_params[0] } else { 0.0 }, if cloud_shadow_params[1].is_finite() { cloud_shadow_params[1] } else { 0.0 }, if cloud_shadow_params[2].is_finite() { cloud_shadow_params[2] } else { 0.0 }, if cloud_shadow_params[3].is_finite() { cloud_shadow_params[3].clamp(0.0, 1.0) } else { 0.0 }],
+                cloud_shadow: [
+                    if cloud_shadow_params[0].is_finite() {
+                        cloud_shadow_params[0]
+                    } else {
+                        0.0
+                    },
+                    if cloud_shadow_params[1].is_finite() {
+                        cloud_shadow_params[1]
+                    } else {
+                        0.0
+                    },
+                    if cloud_shadow_params[2].is_finite() {
+                        cloud_shadow_params[2]
+                    } else {
+                        0.0
+                    },
+                    if cloud_shadow_params[3].is_finite() {
+                        cloud_shadow_params[3].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                ],
                 extents: [
                     render_extent.0.max(1),
                     render_extent.1.max(1),
@@ -808,7 +971,9 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.sim_pipeline);
                 pass.set_bind_group(0, &sim_bg, &[]);
-                if SIM_SIZE >= 8 { pass.dispatch_workgroups(SIM_SIZE / 8, SIM_SIZE / 8, 1); }
+                if SIM_SIZE >= 8 {
+                    pass.dispatch_workgroups(SIM_SIZE / 8, SIM_SIZE / 8, 1);
+                }
 
                 pass.set_pipeline(&self.shade_pipeline);
                 pass.set_bind_group(0, &shade_bg, &[]);
@@ -2122,7 +2287,10 @@ mod tests {
         for q in WaterQuality::ALL {
             assert_eq!(WaterQuality::parse(q.token()), Some(q));
         }
-        assert_eq!(resolution_extent((1920, 1080), WaterQuality::Low), (960, 540));
+        assert_eq!(
+            resolution_extent((1920, 1080), WaterQuality::Low),
+            (960, 540)
+        );
         assert_eq!(
             resolution_extent((1920, 1080), WaterQuality::Medium),
             (1920, 1080)

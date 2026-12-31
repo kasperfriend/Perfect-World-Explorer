@@ -1448,8 +1448,8 @@ impl Raywatcher {
         if let Some(v) = get("volumetric_clouds_enabled").and_then(parse_flag) {
             s.volumetric_clouds_enabled = v;
         }
-        if let Some(v) = get("volumetric_clouds_quality")
-            .and_then(|v| clouds::CloudQuality::parse(&v))
+        if let Some(v) =
+            get("volumetric_clouds_quality").and_then(|v| clouds::CloudQuality::parse(&v))
         {
             s.volumetric_clouds_quality = v;
         }
@@ -1474,8 +1474,8 @@ impl Raywatcher {
         if let Some(v) = get("volumetric_water_enabled").and_then(parse_flag) {
             s.volumetric_water_enabled = v;
         }
-        if let Some(v) = get("volumetric_water_quality")
-            .and_then(|v| volumetric_water::WaterQuality::parse(&v))
+        if let Some(v) =
+            get("volumetric_water_quality").and_then(|v| volumetric_water::WaterQuality::parse(&v))
         {
             s.volumetric_water_quality = v;
         }
