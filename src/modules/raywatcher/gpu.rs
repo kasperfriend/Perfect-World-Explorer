@@ -8392,17 +8392,33 @@ impl RaywatcherGpu {
                 &self.depth,
             );
         }
-        if let Some(clouds) = self.clouds.as_mut() {
-            clouds.composite_to_view(
-                device,
-                encoder,
-                destination,
-                destination_format,
-                &self.depth,
-            );
-        }
-        if let Some(vw) = self.volumetric_water.as_mut() {
-            vw.composite_to_view(device, encoder, destination, destination_format);
+        let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
+        if clouds_above {
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite_to_view(device, encoder, destination, destination_format);
+            }
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite_to_view(
+                    device,
+                    encoder,
+                    destination,
+                    destination_format,
+                    &self.depth,
+                );
+            }
+        } else {
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite_to_view(
+                    device,
+                    encoder,
+                    destination,
+                    destination_format,
+                    &self.depth,
+                );
+            }
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite_to_view(device, encoder, destination, destination_format);
+            }
         }
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.composite(
@@ -8444,11 +8460,21 @@ impl RaywatcherGpu {
                     &self.depth,
                 );
             }
-            if let Some(clouds) = self.clouds.as_mut() {
-                clouds.composite(device, encoder, destination, &self.depth);
-            }
-            if let Some(vw) = self.volumetric_water.as_mut() {
-                vw.composite(device, encoder, destination);
+            let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
+            if clouds_above {
+                if let Some(vw) = self.volumetric_water.as_mut() {
+                    vw.composite(device, encoder, destination);
+                }
+                if let Some(clouds) = self.clouds.as_mut() {
+                    clouds.composite(device, encoder, destination, &self.depth);
+                }
+            } else {
+                if let Some(clouds) = self.clouds.as_mut() {
+                    clouds.composite(device, encoder, destination, &self.depth);
+                }
+                if let Some(vw) = self.volumetric_water.as_mut() {
+                    vw.composite(device, encoder, destination);
+                }
             }
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.composite(
@@ -8477,11 +8503,21 @@ impl RaywatcherGpu {
                     &self.depth,
                 );
             }
-            if let Some(clouds) = self.clouds.as_mut() {
-                clouds.composite(device, encoder, destination, &self.depth);
-            }
-            if let Some(vw) = self.volumetric_water.as_mut() {
-                vw.composite(device, encoder, destination);
+            let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
+            if clouds_above {
+                if let Some(vw) = self.volumetric_water.as_mut() {
+                    vw.composite(device, encoder, destination);
+                }
+                if let Some(clouds) = self.clouds.as_mut() {
+                    clouds.composite(device, encoder, destination, &self.depth);
+                }
+            } else {
+                if let Some(clouds) = self.clouds.as_mut() {
+                    clouds.composite(device, encoder, destination, &self.depth);
+                }
+                if let Some(vw) = self.volumetric_water.as_mut() {
+                    vw.composite(device, encoder, destination);
+                }
             }
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.composite(
@@ -8557,11 +8593,21 @@ impl RaywatcherGpu {
                 &self.depth,
             );
         }
-        if let Some(clouds) = self.clouds.as_mut() {
-            clouds.composite(device, encoder, destination, &self.depth);
-        }
-        if let Some(vw) = self.volumetric_water.as_mut() {
-            vw.composite(device, encoder, destination);
+        let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
+        if clouds_above {
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite(device, encoder, destination);
+            }
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite(device, encoder, destination, &self.depth);
+            }
+        } else {
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite(device, encoder, destination, &self.depth);
+            }
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite(device, encoder, destination);
+            }
         }
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.composite(

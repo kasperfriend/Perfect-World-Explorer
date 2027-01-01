@@ -301,6 +301,7 @@ mod gpu {
         time_seconds: f32,
         active: bool,
         last_shadow_params: [f32; 4],
+        last_eye_y: f32,
         quality: CloudQuality,
     }
 
@@ -688,6 +689,7 @@ mod gpu {
                 time_seconds: 0.0,
                 active: false,
                 last_shadow_params: [0.0; 4],
+                last_eye_y: 0.0,
                 quality,
             }
         }
@@ -707,6 +709,10 @@ mod gpu {
             } else {
                 [0.0; 4]
             }
+        }
+
+        pub(crate) fn camera_above_base(&self) -> bool {
+            self.active && self.last_eye_y > self.last_shadow_params[0]
         }
 
         pub(crate) fn invalidate_history(&mut self) {
@@ -1116,6 +1122,7 @@ mod gpu {
             if unjittered_vp.is_finite() {
                 self.previous_vp = unjittered_vp;
             }
+            self.last_eye_y = frame.camera_position[1];
             self.active = true;
         }
 
@@ -1271,8 +1278,8 @@ fn tileable_worley(uvw: vec3<f32>, freq: f32) -> f32 {
             }
         }
     }
-    // Rounded hemisphere dome profile creates genuine bulbous cumulus cauliflower lobes.
-    return sqrt(saturate(1.0 - min_d * 1.42));
+    // Full-range spherical billow profile (1.0 at center, 0.0 deep valley) for crisp cauliflower domes.
+    return saturate(1.0 - sqrt(max(min_d, 0.0)) * 1.32);
 }
 
 fn tileable_cell_hash(id: vec3<f32>, off: vec3<f32>, freq: f32) -> f32 {
@@ -1464,32 +1471,31 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let shear = vec3<f32>(h * 115.0, 0.0, -h * 72.0);
     let shape_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00068;
     let s = textureSampleLevel(shape_tex, linear_samp, shape_uv, 0.0);
-    // Bold stacked spherical Worley domes unioned with max() (no washout averaging) for sharp puffy cauliflower turrets.
-    let dome_1 = pow(max(saturate(s.g * 1.26), 1e-4), 1.20);
-    let dome_2 = pow(max(saturate(s.b * 1.28), 1e-4), 1.35);
-    let dome_3 = pow(max(saturate(s.a * 1.22), 1e-4), 1.40);
-    let cauli = saturate(max(dome_1 * 0.98, dome_2 * 0.90) + (dome_3 - 0.45) * 0.18);
-    // Modulate dome height so cloud tops read as 3D billowing mounds from above as well as below.
-    let turret_h = h_grad * (0.72 + 0.48 * dome_1);
-    let env = local_cov * turret_h * 1.32;
-    var base = saturate(env - (1.0 - cauli) * 0.92);
-    base = max(base - 0.055, 0.0) * (1.0 / 0.945);
+    // Multi-scale full-range Worley cauliflower domes: sharp puffy crowns, cohesive rounded lobes (never chopped).
+    let dome_1 = saturate(s.g * 1.12);
+    let dome_2 = saturate(s.b * 1.15);
+    let dome_3 = saturate(s.a * 1.18);
+    let cauli = saturate(dome_1 * 0.54 + dome_2 * 0.32 + dome_3 * 0.14);
+    let turret_h = h_grad * (0.76 + 0.44 * dome_1);
+    let env = local_cov * turret_h * 1.38;
+    var base = saturate(env - (1.0 - cauli) * 0.88);
+    base = max(base - 0.040, 0.0) * (1.0 / 0.960);
     if (base <= 0.004) { return 0.0; }
 
-    // Coherent scalloped contour bite keeps puff skin smooth while sharpening silhouettes and crevices.
+    // Coherent rounded puff scalloping along outer lobes only (smooth dense interior, sharp silhouette).
     let safe_df = saturate(detail_fade);
     if (safe_df > 0.01 && base > 0.010) {
-        let detail_uv = (pos + shear * 1.08 + vec3<f32>(drift.x * 1.2, time * wind * 0.85, drift.y * 1.2)) * 0.00145;
+        let detail_uv = (pos + shear * 1.04 + vec3<f32>(drift.x * 1.15, time * wind * 0.7, drift.y * 1.15)) * 0.00125;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
-        let scallop = pow(max(saturate(d.r * 0.65 + d.g * 0.35), 1e-4), 1.32);
-        let edge_band = (1.0 - smoothstep(0.18, 0.54, base)) * smoothstep(0.01, 0.10, base);
-        let erode = (1.0 - scallop) * 0.24 * safe_df * edge_band;
+        let puff = saturate(d.r * 0.62 + d.g * 0.28 + d.b * 0.10);
+        let edge_band = (1.0 - smoothstep(0.22, 0.60, base)) * smoothstep(0.01, 0.10, base);
+        let erode = (1.0 - puff) * 0.22 * safe_df * edge_band;
         base = saturate(base - erode);
     }
 
-    // Razor-crisp opaque cumulus congestus shell against clear blue sky.
-    let crisp = smoothstep(0.04, 0.15, base);
-    return crisp * base * u.layer.w * 0.195;
+    // Solid opaque cumulonimbus shell prevents sky or distant whitened terrain from bleeding through.
+    let crisp = smoothstep(0.03, 0.16, base);
+    return crisp * base * u.layer.w * 0.24;
 }
 
 // Upper altocumulus / cirrocumulus volumetric deck (independent wind shear & altitude).
@@ -1617,7 +1623,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Rich sunlit white-cream tops vs crisp atmospheric blue-slate undersides (never muddy grey).
     let sun_elev = saturate(sun_dir.y);
     let night_w = 1.0 - smoothstep(0.0, 0.14, max(sun_dir.y + 0.04, 0.0));
-    let day_sun = vec3<f32>(1.0, 0.985, 0.95);
+    let day_sun = vec3<f32>(1.0, 0.96, 0.88);
     let sunset_sun = vec3<f32>(1.0, 0.50, 0.24);
     let moon_col = vec3<f32>(0.46, 0.58, 0.82);
     let sun_tint = mix(mix(sunset_sun, day_sun, smoothstep(0.06, 0.34, sun_elev)), moon_col, night_w * 0.78);
@@ -1627,7 +1633,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Earth-shadow twilight belt dims cloud bottoms slightly as sun sinks below horizon.
     let earth_shadow = 1.0 - smoothstep(-0.02, 0.10, sun_dir.y);
     let twilight_dim = mix(0.68, 1.0, smoothstep(0.01, 0.16, sun_dir.y));
-    let shadow_blue = mix(vec3<f32>(0.12, 0.19, 0.34), vec3<f32>(0.24, 0.38, 0.59), smoothstep(0.04, 0.42, sun_elev));
+    let shadow_blue = mix(vec3<f32>(0.14, 0.21, 0.36), vec3<f32>(0.20, 0.29, 0.44), smoothstep(0.04, 0.42, sun_elev));
     let warm_bounce = mix(sunset_sun * 0.28, vec3<f32>(0.48, 0.53, 0.60), smoothstep(0.06, 0.35, sun_elev));
     let bottom_fill = mix(warm_bounce, shadow_blue, 0.62) * max(daylight, 0.14) * twilight_dim;
     let top_fill = mix(vec3<f32>(0.68, 0.78, 0.92), sun_tint * 0.85, 0.40) * max(daylight, 0.16) * (0.95 + 0.05 * earth_shadow);
@@ -2087,7 +2093,10 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
                 peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
             }
-            out_col = vec4<f32>(max(bi_col.rgb * peak_soft, vec3<f32>(0.0)), saturate(bi_col.a * peak_soft));
+            let solid_a = mix(bi_col.a, 1.0, smoothstep(0.62, 0.90, bi_col.a));
+            let final_a = saturate(solid_a * peak_soft);
+            let solid_scale = select(1.0, final_a / max(bi_col.a, 1e-4), bi_col.a > 0.01);
+            out_col = vec4<f32>(max(bi_col.rgb * solid_scale, vec3<f32>(0.0)), final_a);
         }
     }
     if (z > 0.00001 && out_col.a < 0.05 && u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {

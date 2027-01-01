@@ -1359,13 +1359,16 @@ fn eval_trochoid_band(
 }
 
 fn swell_height(xz: vec2<f32>, w_amp: f32, time: f32) -> f32 {
-    let k0 = max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.916, 0.401)) * 0.44 + time * 1.65), 0.0001);
-    let k1 = max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.520, 0.854)) * 0.68 + time * 2.05), 0.0001);
-    let k2 = max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.640, -0.768)) * 1.12 + time * 2.55), 0.0001);
-    let k3 = max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.820, -0.572)) * 1.92 + time * 3.20), 0.0001);
+    let wx = (grad_noise(xz * 0.032 + vec2<f32>(time * 0.03, -time * 0.02)) - 0.5) * 9.5;
+    let wz = (grad_noise(xz * 0.030 + vec2<f32>(-time * 0.02 + 11.7, time * 0.03 + 4.3)) - 0.5) * 9.5;
+    let pw = xz + vec2<f32>(wx, wz);
+    let k0 = max(0.5 + 0.5 * sin(dot(pw, vec2<f32>(0.966, 0.259)) * 0.34 + time * 1.55), 0.0001);
+    let k1 = max(0.5 + 0.5 * sin(dot(pw, vec2<f32>(0.996, -0.087)) * 0.51 + time * 1.92), 0.0001);
+    let k2 = max(0.5 + 0.5 * sin(dot(pw, vec2<f32>(0.848, 0.530)) * 0.84 + time * 2.38), 0.0001);
+    let k3 = max(0.5 + 0.5 * sin(dot(pw, vec2<f32>(0.927, -0.375)) * 1.38 + time * 2.95), 0.0001);
     var h = 0.0;
-    h += (k0 * pow(k0, 0.65) * 2.0 - 1.0) * 0.56 * w_amp;
-    h += (k1 * pow(k1, 0.65) * 2.0 - 1.0) * 0.30 * w_amp;
+    h += (k0 * pow(k0, 0.65) * 2.0 - 1.0) * 0.58 * w_amp;
+    h += (k1 * pow(k1, 0.65) * 2.0 - 1.0) * 0.28 * w_amp;
     h += (k2 * pow(k2, 0.65) * 2.0 - 1.0) * 0.16 * w_amp;
     h += (k3 * pow(k3, 0.65) * 2.0 - 1.0) * 0.08 * w_amp;
     return h;
@@ -1381,15 +1384,15 @@ fn curl_barrel_sdf(
 ) -> f32 {
     let s_perp = vec2<f32>(-shore_dir.y, shore_dir.x);
     let across = dot(p.xz, s_perp);
-    let section_mask = smoothstep(0.18, 0.72, 0.5 + 0.5 * sin(across * 0.095 + time * 0.12));
-    if (section_mask <= 0.01) { return 4.0; }
-
-    let peak_wave = 0.5 + 0.5 * sin(across * 0.22 + time * 0.14);
-    let h = max(barrel_h * section_mask * (0.45 + 0.68 * peak_wave * peak_wave), 0.08);
-    let curve = 1.65 * sin(across * 0.26 + 0.3) + 0.72 * cos(across * 0.61 - 0.7);
-    let along = dot(p.xz, shore_dir) + time * 5.0 - curve;
-    let period = 20.0;
-    let s = fract(along / period) * period - period * 0.5;
+    let section_mask = smoothstep(0.08, 0.78, 0.5 + 0.5 * sin(across * 0.085 + time * 0.12));
+    let peak_wave = 0.5 + 0.5 * sin(across * 0.20 + time * 0.14);
+    let h = max(barrel_h * section_mask * (0.48 + 0.62 * peak_wave * peak_wave), 0.06);
+    let curve = 1.55 * sin(across * 0.24 + 0.3) + 0.68 * cos(across * 0.57 - 0.7);
+    let along = dot(p.xz, shore_dir) + time * 4.5 - curve;
+    let period = 24.0;
+    // Continuous triangle-periodic coordinate eliminates hard fract() wrap seam walls.
+    let phase_u = along / period;
+    let s = (abs(fract(phase_u) * 2.0 - 1.0) - 0.5) * period;
     let y_rel = p.y - water_y;
 
     let y_norm = saturate(y_rel / max(h, 0.08));
@@ -1426,21 +1429,21 @@ fn eval_waves_gerstner(
     slope: ptr<function, vec2<f32>>,
     jacobian: ptr<function, f32>,
 ) -> f32 {
-    // Smooth low-frequency world-space warp keeps waves organic without orthogonal grid lines.
-    let wx = sin(xz.y * 0.041 + time * 0.11) * 1.8 + cos(xz.x * 0.029 - time * 0.09) * 1.2;
-    let wz = cos(xz.x * 0.037 - time * 0.10) * 1.8 + sin(xz.y * 0.031 + time * 0.08) * 1.2;
+    // Organic world-space flow warp bends coherent wave trains gently (zero grid, zero broken directions).
+    let wx = (grad_noise(xz * 0.032 + vec2<f32>(time * 0.03, -time * 0.02)) - 0.5) * 9.5;
+    let wz = (grad_noise(xz * 0.030 + vec2<f32>(-time * 0.02 + 11.7, time * 0.03 + 4.3)) - 0.5) * 9.5;
     let p_warp = xz + vec2<f32>(wx, wz);
 
-    // Blend primary wave heading smoothly toward shore_dir in shallow water.
-    let d0_raw = mix(vec2<f32>(0.916, 0.401), shore_dir, saturate(shore_blend * 0.55));
+    // Coherent directional ocean swell fan (all bands within +-27 deg -> zero checkerboard interference).
+    let d0_raw = mix(vec2<f32>(0.966, 0.259), shore_dir, saturate(shore_blend * 0.45));
     let d0 = d0_raw * inverseSqrt(max(dot(d0_raw, d0_raw), 1e-8));
 
     var fold = 0.0;
     var h = 0.0;
-    h += eval_trochoid_band(p_warp, d0, 0.44, 1.65, 0.56, 0.42, w_amp, time, slope, &fold);
-    h += eval_trochoid_band(p_warp, vec2<f32>(-0.520, 0.854), 0.68, 2.05, 0.30, 0.36, w_amp, time, slope, &fold);
-    h += eval_trochoid_band(p_warp, vec2<f32>(0.640, -0.768), 1.12, 2.55, 0.16, 0.30, w_amp, time, slope, &fold);
-    h += eval_trochoid_band(p_warp, vec2<f32>(-0.820, -0.572), 1.92, 3.20, 0.08, 0.22, w_amp, time, slope, &fold);
+    h += eval_trochoid_band(p_warp, d0, 0.34, 1.55, 0.58, 0.38, w_amp, time, slope, &fold);
+    h += eval_trochoid_band(p_warp, vec2<f32>(0.996, -0.087), 0.51, 1.92, 0.28, 0.30, w_amp, time, slope, &fold);
+    h += eval_trochoid_band(p_warp, vec2<f32>(0.848, 0.530), 0.84, 2.38, 0.16, 0.24, w_amp, time, slope, &fold);
+    h += eval_trochoid_band(p_warp, vec2<f32>(0.927, -0.375), 1.38, 2.95, 0.08, 0.18, w_amp, time, slope, &fold);
     (*jacobian) = clamp(1.0 - fold, -0.4, 1.0);
 
     // Lightweight 1-octave capillary micro-ripples for crisp close-up sparkle.
@@ -1467,12 +1470,14 @@ fn eval_waves(
     return eval_waves_gerstner(xz, w_amp, time, dist, vec2<f32>(0.916, 0.401), 0.0, slope, &unused_j);
 }
 
-// Fast analytic world-locked refracted solar caustics (zero 3x3 Voronoi, zero camera sliding).
+// Organic world-locked refracted solar caustics using rotated noise ridges (zero checkerboard grid).
 fn caustic_pattern(xz: vec2<f32>, time: f32) -> f32 {
-    let p1 = sin(xz.x * 1.15 + xz.y * 0.48 + time * 0.9 + sin(xz.y * 0.72 - time * 0.6) * 1.1);
-    let p2 = sin(xz.y * 1.32 - xz.x * 0.64 - time * 0.8 + cos(xz.x * 0.85 + time * 0.7) * 1.0);
-    let c = saturate(0.5 + 0.5 * (p1 * 0.55 + p2 * 0.45));
-    return pow(max(c, 1e-4), 2.8);
+    let n1 = grad_noise(xz * 0.58 + vec2<f32>(time * 0.14, -time * 0.10));
+    let rx = xz.x * 0.768 - xz.y * 0.576;
+    let rz = xz.x * 0.576 + xz.y * 0.768;
+    let n2 = grad_noise(vec2<f32>(rx - time * 0.12 + 13.7, rz + time * 0.11 + 5.1));
+    let ridge = 1.0 - abs(n1 + n2 - 1.0);
+    return pow(max(saturate(ridge), 1e-4), 3.2);
 }
 
 fn fresnel_water(cos_t: f32) -> f32 {
@@ -2230,8 +2235,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             b_col = mix(b_col, b_foam_col, total_b_foam);
 
             // Smooth blend into underlying heightfield water so there is zero hard base seam.
-            let b_blend = smoothstep(0.10, 0.42, shore_prox) * smoothstep(0.02, 0.16, b_h) * (1.0 - smoothstep(80.0, 115.0, best_t));
-            final_col = mix(final_col, b_col, b_blend * 0.96);
+            let b_blend = smoothstep(0.12, 0.48, shore_prox) * smoothstep(0.0, 0.24, b_h) * (1.0 - smoothstep(75.0, 115.0, best_t));
+            final_col = mix(final_col, b_col, b_blend * 0.92);
         }
 
         // True airborne crest mist & sparkling droplets radiating off the breaking lip into the sky.
