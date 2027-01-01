@@ -846,8 +846,11 @@ mod gpu {
             });
             let fft_compute_pipeline =
                 make_comp("raywatcher fft compute", FFT_COMPUTE_SHADER, &fft_layout);
-            let fft_transpose_pipeline =
-                make_comp("raywatcher fft transpose", FFT_TRANSPOSE_SHADER, &fft_layout);
+            let fft_transpose_pipeline = make_comp(
+                "raywatcher fft transpose",
+                FFT_TRANSPOSE_SHADER,
+                &fft_layout,
+            );
             let fft_compute_bgs: [wgpu::BindGroup; FFT_CASCADES as usize] =
                 std::array::from_fn(|i| {
                     device.create_bind_group(&wgpu::BindGroupDescriptor {
