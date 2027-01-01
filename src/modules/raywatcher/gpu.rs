@@ -527,11 +527,10 @@ impl RayParams {
             }
             visible_lights.push(*l);
         }
-        // Decompose large portals, ring beams, and mount/flight-gear auras into multi-emitter
-        // clusters using only spare BVH slots up to MAX_RAY_LIGHTS.
-        let expanded_lights = super::frame::expand_effect_lights(&visible_lights, MAX_RAY_LIGHTS);
+        // Preserve exact real lights (including multi-colour Walker flight lights) without
+        // blind tripling that pushes pixels over the exact-eval cap and triggers resampling flicker.
         let mut pl_count = 0usize;
-        for l in &expanded_lights {
+        for l in &visible_lights {
             if pl_count == MAX_RAY_LIGHTS {
                 break;
             }
@@ -2674,7 +2673,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     // Sun/moon volumetric shafts and point-light halo spheres are intentionally
     // removed. Point-light illumination still comes from ReSTIR DI below and
     // from the traced point-light reflections, so placed lights stay lit.
-    let point_light_halos = select(vec3<f32>(0.0), eval_point_light_halos(params.eye.xyz, view_dir, dist, fog_t, pl_count), bits_lighting && pl_count > 0u);
+    let point_light_halos = vec3<f32>(0.0);
 
     // Enhancement #18: Water-to-Wall caustic indirect bounce onto bridges, piers & cliffs.
 
@@ -2798,9 +2797,15 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         var res1_w = 0.0;
 
         var cand_count = 0u;
-        var exact_idxs = array<u32, 4>(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu);
-        var exact_ws = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-        var exact_cols = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+        var exact_idxs = array<u32, 8>(
+            0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+            0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+        );
+        var exact_ws = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        var exact_cols = array<vec3<f32>, 8>(
+            vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+            vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+        );
 
         // Traverse only light-BVH leaves whose conservative influence bounds
         // contain this receiver. This preserves every exact sphere test and
@@ -2868,7 +2873,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     if (p_hat <= 1e-6) {
                         continue;
                     }
-                    if (cand_count < 4u) {
+                    if (cand_count < 8u) {
                         exact_idxs[cand_count] = li;
                         exact_ws[cand_count] = w;
                         exact_cols[cand_count] = eff_col;
@@ -2899,7 +2904,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
 
-        if (cand_count > 0u && cand_count <= 4u) {
+        if (cand_count > 0u && cand_count <= 8u) {
             for (var ci = 0u; ci < cand_count; ci = ci + 1u) {
                 let idx = exact_idxs[ci];
                 let pl_pr = params.point_lights_pos_rad[idx];
@@ -2917,16 +2922,18 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let y_spread = select(0.0, clamp(pl_pr.w * 0.08, 0.50, 2.60), is_area);
                     let l_onb = orthonormal_basis(l_dir);
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    let area_taps = select(1u, 2u, is_area && dist < 90.0);
+                    // Temporally stable spatial hash prevents shadow flicker while moving closer.
+                    let stable_ang = fract(sin(dot(vec2<f32>(id.xy), vec2<f32>(12.9898, 78.233)) + f32(idx) * 1.37) * 43758.5453) * (2.0 * PI);
+                    let area_taps = select(1u, 2u, is_area);
                     var vis_acc = 0.0;
                     for (var ai = 0u; ai < area_taps; ai = ai + 1u) {
-                        let ang = rot_angle + f32(ci) * 2.39996323 + f32(ai) * 3.14159265;
-                        let rad_s = r_emit * sqrt(next_f32(&state));
-                        let y_off = (next_f32(&state) - 0.5) * 2.0 * y_spread;
+                        let ang = stable_ang + f32(ci) * 2.39996323 + f32(ai) * 3.14159265;
+                        let rad_s = r_emit * select(0.58, 0.72, ai == 0u);
+                        let y_off = select(-0.35, 0.35, ai == 0u) * y_spread;
                         let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * rad_s + vec3<f32>(0.0, y_off, 0.0);
                         let j_vec = jitter_pt - ray_origin;
                         let j_dist = length(j_vec);
-                        if (j_dist <= self_clear + bias || !occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 17u + ai * 53u))) {
+                        if (j_dist <= self_clear + bias || !occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, 0u)) {
                             vis_acc = vis_acc + 1.0;
                         }
                     }
@@ -2938,7 +2945,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 pl_debug_shadow = pl_debug_shadow + exact_ws[ci] * (1.0 - pl_vis);
                 point_lighting = point_lighting + exact_cols[ci] * (exact_ws[ci] * pl_vis * 2.4);
             }
-        } else if (cand_count > 4u) {
+        } else if (cand_count > 8u) {
             var r_idxs = array<u32, 2>(res0_idx, res1_idx);
             var r_wsums = array<f32, 2>(res0_wsum, res1_wsum);
             var r_phats = array<f32, 2>(res0_phat, res1_phat);
@@ -2965,19 +2972,20 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let y_spread_r = select(0.0, clamp(pl_pr.w * 0.08, 0.45, 2.40), is_area_r);
                     let l_onb = orthonormal_basis(l_dir);
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    let taps_r = select(1u, 2u, is_area_r && dist < 85.0);
+                    let stable_ang_r = fract(sin(dot(vec2<f32>(id.xy), vec2<f32>(12.9898, 78.233)) + f32(idx) * 1.91) * 43758.5453) * (2.0 * PI);
+                    let taps_r = select(1u, 2u, is_area_r);
                     var vis_acc_r = 0.0;
                     for (var ai = 0u; ai < taps_r; ai = ai + 1u) {
-                        let ang = rot_angle + f32(ri) * 2.39996323 + 1.1 + f32(ai) * 3.14159265;
-                        let rad_s = r_emit_base * sqrt(next_f32(&state));
-                        let y_off = (next_f32(&state) - 0.5) * 2.0 * y_spread_r;
+                        let ang = stable_ang_r + f32(ri) * 2.39996323 + 1.1 + f32(ai) * 3.14159265;
+                        let rad_s = r_emit_base * select(0.58, 0.72, ai == 0u);
+                        let y_off = select(-0.35, 0.35, ai == 0u) * y_spread_r;
                         let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * rad_s + vec3<f32>(0.0, y_off, 0.0);
                         let j_vec = jitter_pt - ray_origin;
                         let j_dist = length(j_vec);
                         if (j_dist <= self_clear + bias) {
                             vis_acc_r = vis_acc_r + 1.0;
                         } else {
-                            let hit_t = occluded_point_light_dist(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 29u + ai * 61u));
+                            let hit_t = occluded_point_light_dist(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, 0u);
                             if (hit_t < 0.0) {
                                 vis_acc_r = vis_acc_r + 1.0;
                             } else {

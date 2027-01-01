@@ -163,6 +163,93 @@ fn add_effect_light_sample(
     entry.7 += 1;
 }
 
+/// Classifies an RGB colour into a compact hue bucket (`0..=7`) so multi-colour
+/// Walker flight gear / mount effects preserve each distinct real light colour
+/// instead of averaging everything inside one 8x8x8 cell into a single muddy hue.
+fn walker_effect_hue_bucket(rgb: glam::Vec3) -> i32 {
+    let r = rgb.x.max(0.0);
+    let g = rgb.y.max(0.0);
+    let b = rgb.z.max(0.0);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    if max_c <= 1e-4 || delta / max_c < 0.18 {
+        return 7; // Neutral white / silver
+    }
+    let hue = if (max_c - r).abs() <= 1e-5 {
+        ((g - b) / delta).rem_euclid(6.0)
+    } else if (max_c - g).abs() <= 1e-5 {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    };
+    // 0: red/crimson, 1: orange/gold, 2: yellow-green, 3: green, 4: cyan/aqua, 5: blue, 6: violet/magenta
+    ((hue * (7.0 / 6.0)).floor() as i32).clamp(0, 6)
+}
+
+/// Inserts a Walker flight/equipment effect quad into a hue-separated cluster cell
+/// so multi-colour wings, swords, and mount auras emit distinct real-colour point lights.
+#[allow(clippy::too_many_arguments)]
+fn add_walker_effect_light_sample(
+    camera_pos: glam::Vec3,
+    max_eff_d_sq: f32,
+    grid: &mut ahash::AHashMap<(i32, i32, i32), EffectLightCluster>,
+    center: glam::Vec3,
+    extent: f32,
+    vert_rgba: [f32; 4],
+    tex_rgb: glam::Vec3,
+    is_additive: bool,
+) {
+    if !center.is_finite() || center.distance_squared(camera_pos) > max_eff_d_sq {
+        return;
+    }
+    let a = vert_rgba[3].clamp(0.0, 1.0);
+    if a < (if is_additive { 0.02 } else { 0.03 }) {
+        return;
+    }
+    let v_rgb = glam::Vec3::new(
+        vert_rgba[0].max(0.0),
+        vert_rgba[1].max(0.0),
+        vert_rgba[2].max(0.0),
+    );
+    let mut col = v_rgb * tex_rgb * a.max(0.35);
+    let peak = col.x.max(col.y).max(col.z);
+    if peak < (if is_additive { 0.015 } else { 0.025 }) {
+        return;
+    }
+    if !is_additive {
+        col *= 0.85;
+    }
+    let bucket = walker_effect_hue_bucket(col);
+    // Offset the cell Y index well above world coords so hue-split Walker clusters
+    // never collide with world-space static effect bins, while still smoothing via EMA.
+    let cell = (
+        (center.x / 10.0).floor() as i32,
+        1_000_000 + bucket,
+        (center.z / 10.0).floor() as i32,
+    );
+    let radius = (extent * 3.8).clamp(14.0, 42.0);
+    let entry = grid.entry(cell).or_insert((
+        glam::Vec3::ZERO,
+        glam::Vec3::splat(f32::INFINITY),
+        glam::Vec3::splat(f32::NEG_INFINITY),
+        glam::Vec3::ZERO,
+        0.0,
+        0.0,
+        0.0,
+        0,
+    ));
+    let w_col = peak * extent.sqrt();
+    entry.0 += center;
+    entry.1 = entry.1.min(center);
+    entry.2 = entry.2.max(center);
+    entry.3 += col * w_col;
+    entry.4 += w_col;
+    entry.5 = entry.5.max(radius);
+    entry.6 = entry.6.max(peak);
+    entry.7 += 1;
+}
+
 /// Rasterises moving actors' world-space triangles into the shared object-motion
 /// attachments so temporal upscalers and Raywatcher stop ghosting them.
 const ACTOR_MOTION_SHADER: &str = r#"
@@ -8203,7 +8290,7 @@ impl Renderer {
                                     raw
                                 }
                             });
-                            add_effect_light_sample(
+                            add_walker_effect_light_sample(
                                 camera.pos,
                                 max_eff_d_sq,
                                 grid,
@@ -8211,8 +8298,6 @@ impl Renderer {
                                 extent,
                                 rgba,
                                 tex_rgb,
-                                glam::Vec3::ZERO,
-                                false,
                                 is_additive,
                             );
                         }
@@ -8254,7 +8339,7 @@ impl Renderer {
                             let is_additive = q.destination_blend == 2
                                 || q.source_blend == 2
                                 || q.destination_blend == 4;
-                            add_effect_light_sample(
+                            add_walker_effect_light_sample(
                                 camera.pos,
                                 max_eff_d_sq,
                                 grid,
@@ -8262,8 +8347,6 @@ impl Renderer {
                                 extent,
                                 rgba,
                                 glam::Vec3::ONE,
-                                glam::Vec3::ZERO,
-                                false,
                                 is_additive,
                             );
                         }

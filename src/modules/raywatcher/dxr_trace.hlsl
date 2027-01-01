@@ -1891,7 +1891,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     // Sun/moon volumetric shafts and point-light halo spheres are intentionally
     // removed. Point-light illumination still comes from ReSTIR DI below and
     // from the traced point-light reflections, so placed lights stay lit.
-    float3 point_light_halos = (bits_lighting && pl_count > 0u) ? eval_point_light_halos(params.eye.xyz, view_dir, dist, fog_t, pl_count) : float3(0.0, 0.0, 0.0);
+    float3 point_light_halos = float3(0.0, 0.0, 0.0);
 
     // Feature #5: ReSTIR DI (2-Reservoir Weighted Importance Resampling) across up to 128
     // scene point lights + luminous world effects (Archosaur ring beams, portals, lanterns).
@@ -2012,9 +2012,15 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         float res1_w = 0.0;
 
         uint cand_count = 0u;
-        uint exact_idxs[4] = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu };
-        float exact_ws[4] = { 0.0, 0.0, 0.0, 0.0 };
-        float3 exact_cols[4] = { float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0) };
+        uint exact_idxs[8] = {
+            0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+            0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu
+        };
+        float exact_ws[8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        float3 exact_cols[8] = {
+            float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0),
+            float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)
+        };
 
         uint light_stack[16];
         uint light_sp = 0u;
@@ -2075,7 +2081,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             if (p_hat <= 1e-6) {
                 continue;
             }
-            if (cand_count < 4u) {
+            if (cand_count < 8u) {
                 exact_idxs[cand_count] = li;
                 exact_ws[cand_count] = w;
                 exact_cols[cand_count] = eff_col;
@@ -2103,7 +2109,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             }
         }
 
-        if (cand_count > 0u && cand_count <= 4u) {
+        if (cand_count > 0u && cand_count <= 8u) {
             // Exact evaluation when 1..=4 lights touch this pixel (zero resampling flicker).
             for (uint ci = 0u; ci < cand_count; ci = ci + 1u) {
                 uint idx = exact_idxs[ci];
@@ -2124,14 +2130,15 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     float3 l_t = normalize(cross(l_up, l_dir));
                     float3 l_b = cross(l_dir, l_t);
                     float self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    uint area_taps = (is_area && dist < 90.0) ? 2u : 1u;
+                    float stable_ang = frac(sin(dot(float2(id.xy), float2(12.9898, 78.233)) + float(idx) * 1.37) * 43758.5453) * 6.2831853;
+                    uint area_taps = is_area ? 2u : 1u;
                     float vis_acc = 0.0;
                     for (uint ai = 0u; ai < area_taps; ai = ai + 1u) {
-                        float ang = rot_angle + float(ci) * 2.39996323 + float(ai) * 3.14159265;
+                        float ang = stable_ang + float(ci) * 2.39996323 + float(ai) * 3.14159265;
                         float sa, ca;
                         sincos(ang, sa, ca);
-                        float rad_s = r_emit * sqrt(rand01(state));
-                        float y_off = (rand01(state) - 0.5) * 2.0 * y_spread;
+                        float rad_s = r_emit * ((ai == 0u) ? 0.72 : 0.58);
+                        float y_off = ((ai == 0u) ? 0.35 : -0.35) * y_spread;
                         float3 jitter_pt = pl_pr.xyz + (l_t * ca + l_b * sa) * rad_s + float3(0.0, y_off, 0.0);
                         float3 j_vec = jitter_pt - ray_origin;
                         float j_dist = length(j_vec);
@@ -2148,7 +2155,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 pl_debug_shadow += exact_ws[ci] * (1.0 - pl_vis);
                 point_lighting += exact_cols[ci] * (exact_ws[ci] * pl_vis * 2.4);
             }
-        } else if (cand_count > 4u) {
+        } else if (cand_count > 8u) {
             // ReSTIR DI unbiased 2-reservoir RIS evaluation (2 shadow rays total for 5..128 lights).
             uint r_idxs[2] = { res0_idx, res1_idx };
             float r_wsums[2] = { res0_wsum, res1_wsum };
@@ -2178,14 +2185,15 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     float3 l_b = cross(l_dir, l_t);
                     float self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
                     float pl_dyn_skip2 = (normal.y > 0.72) ? 0.14 : 0.62;
-                    uint taps_r = (is_area_r && dist < 85.0) ? 2u : 1u;
+                    float stable_ang_r = frac(sin(dot(float2(id.xy), float2(12.9898, 78.233)) + float(idx) * 1.91) * 43758.5453) * 6.2831853;
+                    uint taps_r = is_area_r ? 2u : 1u;
                     float vis_acc_r = 0.0;
                     for (uint ai = 0u; ai < taps_r; ai = ai + 1u) {
-                        float ang = rot_angle + float(ri) * 2.39996323 + 1.1 + float(ai) * 3.14159265;
+                        float ang = stable_ang_r + float(ri) * 2.39996323 + 1.1 + float(ai) * 3.14159265;
                         float sa, ca;
                         sincos(ang, sa, ca);
-                        float rad_s = r_emit_base * sqrt(rand01(state));
-                        float y_off = (rand01(state) - 0.5) * 2.0 * y_spread_r;
+                        float rad_s = r_emit_base * ((ai == 0u) ? 0.72 : 0.58);
+                        float y_off = ((ai == 0u) ? 0.35 : -0.35) * y_spread_r;
                         float3 jitter_pt = pl_pr.xyz + (l_t * ca + l_b * sa) * rad_s + float3(0.0, y_off, 0.0);
                         float3 j_vec = jitter_pt - ray_origin;
                         float j_dist = length(j_vec);
