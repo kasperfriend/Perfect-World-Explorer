@@ -1438,22 +1438,22 @@ fn point_light_anim(pos: vec3<f32>, kind: u32, time_phase: f32) -> vec4<f32> {
     let h = abs(fract(seed));
     let t = time_phase + h * 19.73;
     if (kind == 1u) {
-        // Torch: multi-octave flicker + incandescent warm shift when dimming.
-        let n = (sin(t * 7.3) + sin(t * 13.7 + 1.4) * 0.5 + sin(t * 23.1 + 2.9) * 0.25) / 1.75;
-        let mult = clamp(1.0 + n * 0.14, 0.80, 1.18);
-        let wd = clamp((1.0 - mult) * 1.4, -0.2, 0.35);
-        return vec4<f32>(1.0 + wd * 0.25, 1.0 - wd * 0.18, 1.0 - wd * 0.42, mult);
+        // Gentle warm firelight breathing without harsh frame-to-frame strobe.
+        let n = (sin(t * 2.6) + sin(t * 4.9 + 1.4) * 0.45) / 1.45;
+        let mult = clamp(1.0 + n * 0.075, 0.90, 1.10);
+        let wd = clamp((1.0 - mult) * 1.2, -0.12, 0.22);
+        return vec4<f32>(1.0 + wd * 0.18, 1.0 - wd * 0.12, 1.0 - wd * 0.28, mult);
     } else if (kind == 0u) {
-        let sway = sin(t * 2.4) * 0.045 + sin(t * 5.1 + 0.8) * 0.02;
+        let sway = sin(t * 1.4) * 0.025;
         return vec4<f32>(1.0, 1.0, 1.0, 1.0 + sway);
     } else if (kind == 2u || kind == 3u) {
-        let pulse = sin(t * 1.85) * 0.11 + sin(t * 3.7 + 0.5) * 0.04;
-        return vec4<f32>(1.0 - pulse * 0.2, 1.0 + pulse * 0.08, 1.0 + pulse * 0.22, 1.0 + pulse);
+        let pulse = sin(t * 1.25) * 0.065;
+        return vec4<f32>(1.0 - pulse * 0.14, 1.0 + pulse * 0.05, 1.0 + pulse * 0.16, 1.0 + pulse);
     } else if (kind == 4u) {
-        let shim = sin(t * 4.2) * 0.09 + sin(t * 8.9 + 1.7) * 0.04;
-        return vec4<f32>(1.0 + shim * 0.10, 1.0 + shim * 0.05, 1.0 - shim * 0.08, 1.0 + shim);
+        let shim = sin(t * 1.9) * 0.045;
+        return vec4<f32>(1.0 + shim * 0.06, 1.0 + shim * 0.03, 1.0 - shim * 0.05, 1.0 + shim);
     } else if (kind == 5u) {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0 + sin(t * 3.1) * 0.13);
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0 + sin(t * 1.6) * 0.06);
     }
     return vec4<f32>(1.0, 1.0, 1.0, 1.0);
 }
@@ -1464,13 +1464,39 @@ fn point_light_falloff(dist: f32, radius: f32) -> f32 {
         return 0.0;
     }
     let ratio = clamp(dist / radius, 0.0, 1.0);
-    let r2 = ratio * ratio;
-    let r4 = r2 * r2;
-    let win = max(1.0 - r4, 0.0);
-    let win_c2 = win * win;
-    let r_emit = clamp(radius * 0.085, 0.45, 2.8);
-    let denom = 1.0 + (dist * dist) / (r_emit * r_emit * 4.5);
-    return win_c2 / denom;
+    let s = 1.0 - ratio;
+    // Soft extended tail fades imperceptibly into darkness instead of stamping a hard circle edge.
+    let win = s * s * (3.0 - 2.0 * s);
+    let r_emit = clamp(radius * 0.095, 0.65, 3.4);
+    let nd = dist / max(r_emit * 2.2, 1.0);
+    let phys_tail = 1.0 / (1.0 + nd * nd * 1.45);
+    return (win * win) * phys_tail * exp(-ratio * 1.15);
+}
+
+// IES-inspired vertical shaping eliminates flat circular ground bullseyes.
+fn point_light_ies_shape(kind: u32, l_dir: vec3<f32>) -> f32 {
+    // l_dir points from surface TO light; negative y means light is above surface.
+    let elev = l_dir.y;
+    if (kind == 0u || kind == 1u) {
+        // Lanterns & torches: natural cage/flame spread — softer straight down, richer washing walls.
+        return mix(0.68, 1.22, clamp(1.0 - abs(elev), 0.0, 1.0));
+    } else if (kind == 2u || kind == 3u) {
+        // Portals & ring beams: broad horizontal wash across ground and nearby arches.
+        return mix(0.75, 1.28, smoothstep(0.0, 0.85, 1.0 - abs(elev)));
+    } else if (kind == 4u) {
+        // Flight gear / mount auras: feathered downward glow following wings gently.
+        return mix(0.62, 1.12, clamp(elev * 0.5 + 0.5, 0.0, 1.0));
+    }
+    return 1.0;
+}
+
+// World-space smooth organic scatter modulation (zero screen-space swim!) so ground light
+// breaks naturally across soil, stone, and grass rather than forming sterile rings.
+fn world_scatter_breakup(world_pos: vec3<f32>) -> f32 {
+    let p = world_pos.xz * 0.27;
+    let w1 = sin(p.x * 1.1 + sin(p.y * 0.83) * 1.35);
+    let w2 = cos(p.y * 1.47 - sin(p.x * 0.91) * 1.12);
+    return clamp(1.0 + (w1 * w2) * 0.14, 0.82, 1.16);
 }
 
 // Karis sphere-area-light modified GGX specular microfacet lobe.
@@ -2844,10 +2870,11 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let pl_dist = sqrt(pl_d2);
                     let l_dir = to_l / pl_dist;
                     let raw_cos = dot(pl_normal, l_dir);
-                    if (raw_cos <= -0.28) {
+                    if (raw_cos <= -0.04) {
                         continue;
                     }
-                    let pl_ndl = clamp((raw_cos + 0.32) / 1.32, 0.0, 1.0);
+                    // Natural Oren-Nayar-inspired falloff removes flat circular wrap blobs on ground.
+                    let pl_ndl = pow(clamp((raw_cos + 0.04) / 1.04, 0.0, 1.0), 1.12);
                     if (pl_ndl <= 0.001) {
                         continue;
                     }
@@ -2867,7 +2894,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let spec_lobe = eval_point_light_ggx(pl_normal, -view_dir, l_dir, pl_rough, r_emit_s, pl_dist);
                     // Round 3 #6: Energy-conserving diffuse/specular split (k_d reduced by specular Fresnel).
                     let k_d = max(1.0 - min(spec_lobe * 0.45, 0.65), 0.35);
-                    let w = eff_int * atten * (pl_ndl * k_d + spec_lobe * select(0.75, 1.15, is_water));
+                    let ies_w = point_light_ies_shape(pl_kind, l_dir);
+                    let scatter_w = select(world_scatter_breakup(point), 1.0, is_water);
+                    let w = eff_int * atten * ies_w * scatter_w * (pl_ndl * k_d + spec_lobe * select(0.85, 1.25, is_water));
                     let arch_boost = select(1.0, 1.25, pl_kind == 2u || pl_kind == 3u || pl_kind == 4u);
                     let p_hat = max(luminance(eff_col), 0.05) * w * arch_boost;
                     if (p_hat <= 1e-6) {
@@ -2879,15 +2908,17 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         exact_cols[cand_count] = eff_col;
                     }
                     cand_count = cand_count + 1u;
+                    let pl_ws_hash = fract(sin(dot(floor(point.xyz * 1.5), vec3<f32>(12.9898, 78.233, 37.719)) + f32(li) * 2.71) * 43758.5453);
+                    let pl_ws_hash2 = fract(sin(dot(floor(point.xyz * 1.5), vec3<f32>(39.346, 11.135, 83.155)) + f32(li) * 4.19) * 43758.5453);
                     res0_wsum = res0_wsum + p_hat;
-                    if (next_f32(&state) * res0_wsum <= p_hat) {
+                    if (pl_ws_hash * res0_wsum <= p_hat) {
                         res0_idx = li;
                         res0_phat = p_hat;
                         res0_col = eff_col;
                         res0_w = w;
                     }
                     res1_wsum = res1_wsum + p_hat;
-                    if (next_f32(&state) * res1_wsum <= p_hat) {
+                    if (pl_ws_hash2 * res1_wsum <= p_hat) {
                         res1_idx = li;
                         res1_phat = p_hat;
                         res1_col = eff_col;
@@ -2923,7 +2954,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let l_onb = orthonormal_basis(l_dir);
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
                     // Temporally stable spatial hash prevents shadow flicker while moving closer.
-                    let stable_ang = fract(sin(dot(vec2<f32>(id.xy), vec2<f32>(12.9898, 78.233)) + f32(idx) * 1.37) * 43758.5453) * (2.0 * PI);
+                    let stable_ang = fract(sin(dot(floor(point.xz * 2.0), vec2<f32>(12.9898, 78.233)) + f32(idx) * 1.37) * 43758.5453) * (2.0 * PI);
                     let area_taps = select(1u, 2u, is_area);
                     var vis_acc = 0.0;
                     for (var ai = 0u; ai < area_taps; ai = ai + 1u) {
@@ -2972,7 +3003,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let y_spread_r = select(0.0, clamp(pl_pr.w * 0.08, 0.45, 2.40), is_area_r);
                     let l_onb = orthonormal_basis(l_dir);
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    let stable_ang_r = fract(sin(dot(vec2<f32>(id.xy), vec2<f32>(12.9898, 78.233)) + f32(idx) * 1.91) * 43758.5453) * (2.0 * PI);
+                    let stable_ang_r = fract(sin(dot(floor(point.xz * 2.0), vec2<f32>(12.9898, 78.233)) + f32(idx) * 1.91) * 43758.5453) * (2.0 * PI);
                     let taps_r = select(1u, 2u, is_area_r);
                     var vis_acc_r = 0.0;
                     for (var ai = 0u; ai < taps_r; ai = ai + 1u) {

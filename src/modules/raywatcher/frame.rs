@@ -542,14 +542,12 @@ pub fn point_light_falloff(distance: f32, radius: f32) -> f32 {
         return 0.0;
     }
     let ratio = (distance / radius).clamp(0.0, 1.0);
-    let r2 = ratio * ratio;
-    let r4 = r2 * r2;
-    let window = (1.0 - r4).max(0.0);
-    let window_c2 = window * window;
-    // Physical emitter core radius avoids near-field singularities without flattening torches.
-    let r_emit = (radius * 0.085).clamp(0.45, 2.8);
-    let denom = 1.0 + (distance * distance) / (r_emit * r_emit * 4.5);
-    window_c2 / denom
+    let s = 1.0 - ratio;
+    let win = s * s * (3.0 - 2.0 * s);
+    let r_emit = (radius * 0.095).clamp(0.65, 3.4);
+    let nd = distance / (r_emit * 2.2).max(1.0);
+    let phys_tail = 1.0 / (1.0 + nd * nd * 1.45);
+    (win * win) * phys_tail * (-ratio * 1.15).exp()
 }
 
 /// Phase 2 sun/ambient energy split: decomposes the raster surface's lighting
