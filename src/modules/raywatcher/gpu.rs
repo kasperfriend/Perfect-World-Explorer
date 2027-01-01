@@ -2001,7 +2001,10 @@ fn adaptive_ray_samples(pixel: vec2<i32>, dist: f32, normal: vec3<f32>, roughnes
         let neighbour_luma = luminance(textureLoad(src_gbuf_raster, q, 0).rgb);
         colour_edge = max(colour_edge, abs(neighbour_luma - centre_luma));
     }
-    var complexity = max(normal_edge * 2.0, max(depth_edge * 5.0, colour_edge * 2.0));
+    // Avoid spiking thin geometry (grass/leaves/railings) straight to max samples,
+    // which magnifies reservoir firefly variance against smoother neighbours.
+    var complexity = max(normal_edge * 1.4, max(depth_edge * 2.5, colour_edge * 1.6));
+    complexity = min(complexity, 0.72);
     complexity = max(complexity, (1.0 - smoothstep(0.0, 320.0, dist)) * 0.20);
     complexity = max(complexity, clamp((0.36 - roughness) / 0.36, 0.0, 1.0) * 0.20);
     let gi_enabled = (u32(round(params.effects.y)) & 16u) != 0u
@@ -2490,7 +2493,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         if (bits_gi && !is_water && max_bounces >= 1u && params.tuning.w > 0.0 && gi_fade > 0.01) {
             let gi_shadow_max_t = min(params.lens.y, 200.0);
             let day_gi_scale = 0.08 + 0.92 * sun_strength;
-            let bounce_norm_gain = 1.28 / (1.0 + f32(max_bounces - 1u) * 0.085);
+            let bounce_norm_gain = 1.25;
             var cur_origin = ray_origin;
             var cur_onb = onb;
             var cur_bias = bias;
@@ -2506,10 +2509,11 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
 
             for (var bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
                 // Improvement #10: Golden-ratio decorrelated bounce azimuth + adaptive per-bounce horizon (#7).
-                let cur_max_t = min(params.lens.y, select(select(28.0, 46.0, bounce == 1u), 90.0, bounce == 0u));
-                let u1 = fract(next_f32(&state) + f32(bounce) * 0.61803399);
-                let phi = rot_angle + 1.0471975 + f32(s) * 1.61803399
-                    + f32(bounce) * 2.39996323 + next_f32(&state) * 0.45;
+                let cur_max_t = min(params.lens.y, select(select(38.0, 48.0, bounce == 2u), select(64.0, 90.0, bounce == 0u), bounce <= 1u));
+                let inv_s = 1.0 / max(f32(samples), 1.0);
+                let u1 = fract((f32(s) + 0.5) * inv_s + next_f32(&state) * (0.45 * inv_s) + f32(bounce) * 0.61803399);
+                let phi = rot_angle + 1.0471975 + f32(s) * 2.39996323
+                    + f32(bounce) * 1.61803399 + next_f32(&state) * 0.28;
                 let r = sqrt(u1);
                 let d = cur_onb * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
                 if (bounce == 0u) { gi_first_direction = d; }
@@ -2645,21 +2649,23 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                             incoming = incoming + b_chroma * min(cached.rgb, vec3<f32>(2.4)) * 0.44;
                         }
                     }
-                    if (bounce <= 2u && b_cam_d > 8.5 && luminance(incoming) > 0.025 && ((id.x + id.y + u32(params.frame.x) + bounce) & 3u) == 0u) {
-                        rc_update(bhit_world, bhit.normal, path_dist, incoming * select(1.0, 0.65, bounce > 0u));
+                    // Idea #2: gentle hemisphere colour-bleed bias (grass below, warm eaves/sky above).
+                    let hemi_bias = select(1.0, mix(1.08, 0.96, clamp(d.y * 0.5 + 0.5, 0.0, 1.0)), bounce == 0u);
+                    if (bounce <= 5u && b_cam_d > 8.5 && luminance(incoming) > 0.025 && ((id.x + id.y + u32(params.frame.x) + bounce) & 3u) == 0u) {
+                        rc_update(bhit_world, bhit.normal, path_dist, incoming * select(1.0, 0.68, bounce > 0u));
                     }
-                    gi_sample = gi_sample + throughput * min(incoming, vec3<f32>(3.2));
-                    // Improvement #6: Physically grounded bounce reflectance conditioned on metalness & depth.
-                    let dielectric = 1.0 - clamp(bmaterial.surface.y, 0.0, 1.0) * 0.65;
-                    let depth_decay = select(select(0.76, 0.82, bounce == 1u), 0.88, bounce == 0u);
+                    gi_sample = gi_sample + throughput * min(incoming * hemi_bias, vec3<f32>(3.2));
+                    // Physically grounded bounce reflectance that preserves real energy across bounces 1..6.
+                    let dielectric = 1.0 - clamp(bmaterial.surface.y, 0.0, 1.0) * 0.60;
+                    let depth_decay = select(select(0.82, 0.86, bounce == 2u), select(0.90, 0.94, bounce == 0u), bounce <= 1u);
                     let bounce_albedo = clamp(
-                        pow(max(b_chroma, vec3<f32>(0.02)), vec3<f32>(0.66)) * (depth_decay * dielectric),
-                        vec3<f32>(0.14),
-                        vec3<f32>(0.86));
+                        pow(max(b_chroma, vec3<f32>(0.02)), vec3<f32>(0.62)) * (depth_decay * dielectric),
+                        vec3<f32>(0.18),
+                        vec3<f32>(0.90));
                     throughput = throughput * bounce_albedo;
-                    // Improvement #4: Unbiased Russian Roulette termination for deep bounces (bounce >= 2).
-                    if (bounce >= 2u) {
-                        let p_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.15, 0.92);
+                    // Delay Russian Roulette to bounce >= 4 so bounces 1..4 are always traced when requested.
+                    if (bounce >= 4u) {
+                        let p_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.30, 0.94);
                         if (next_f32(&state) > p_survive) {
                             let tail_c = rc_query(bhit_world, bhit.normal, path_dist);
                             if (tail_c.w >= 2.0) {
@@ -2694,7 +2700,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         vivid_sky = vivid_sky * mix(vec3<f32>(1.0), warm_cool, golden_w * 0.55);
                     }
                     // Improvement #8: Preserve cool moonlit sky bounce on night scenes when open sky is hit.
-                    let moon_floor = select(vec3<f32>(0.0), vec3<f32>(0.06, 0.09, 0.16) * (1.0 - smoothstep(0.05, 0.35, sun_strength)), bits_moonlit_night);
+                    let horizon_t = 1.0 - clamp(abs(d.y), 0.0, 1.0);
+                    let moon_grad = mix(vec3<f32>(0.04, 0.06, 0.13), vec3<f32>(0.09, 0.14, 0.24), horizon_t * horizon_t);
+                    let moon_floor = select(vec3<f32>(0.0), moon_grad * (1.0 - smoothstep(0.05, 0.35, sun_strength)), bits_moonlit_night);
                     let sky_gain = select(0.34, 0.36, bounce == 0u);
                     gi_sample = gi_sample + throughput * (vivid_sky * (sky_gain * day_gi_scale) + moon_floor);
                     break;
@@ -2707,7 +2715,11 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let comp = 2.2 + (gi_peak - 2.2) / (1.0 + (gi_peak - 2.2) * 0.65);
                 gi_sample = gi_sample * (comp / gi_peak);
             }
-            let gi_candidate = min(gi_sample * gi_fade, vec3<f32>(3.2));
+            // Idea #1: distance-aware firefly clamp prevents single bright hits from hijacking ReSTIR.
+            let ff_cap = mix(1.45, 2.80, smoothstep(0.0, 40.0, dist));
+            let gi_candidate_raw = gi_sample * gi_fade;
+            let ff_lum = luminance(gi_candidate_raw);
+            let gi_candidate = select(gi_candidate_raw, gi_candidate_raw * (ff_cap / max(ff_lum, 1e-4)), ff_lum > ff_cap);
             if (params.restir.x > 0.5) {
                 let candidate_cosine = max(dot(normal, gi_first_direction), 0.001);
                 let candidate_target = max(luminance(gi_candidate) * candidate_cosine, 1e-5);
@@ -2946,8 +2958,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let eff_sat = max(eff_col.r, max(eff_col.g, eff_col.b)) - min(eff_col.r, min(eff_col.g, eff_col.b));
                     let wet_fx_boost = select(1.0, 1.0 + eff_sat * 0.55, is_water || wet_gloss < 0.85);
                     // Disable high-frequency GGX spikes on grass/foliage/thin cards so they never pixelate.
+                    let coat_lobe = select(
+                        0.0,
+                        eval_point_light_ggx(spec_n, -view_dir, l_dir, max(pl_rough * 0.45, 0.04), r_emit_s * 0.65, pl_dist) * 0.28,
+                        !is_water && !is_thin_fol && pl_rough < 0.35,
+                    );
                     let spec_lobe = select(
-                        eval_point_light_ggx(spec_n, -view_dir, l_dir, pl_rough, r_emit_s, pl_dist) * wet_fx_boost,
+                        eval_point_light_ggx(spec_n, -view_dir, l_dir, pl_rough, r_emit_s, pl_dist) * wet_fx_boost + coat_lobe,
                         0.0,
                         is_thin_fol,
                     );
@@ -3164,7 +3181,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let avg_refl = accum_reflection * inv + point_light_halos;
     let bent_normal = select(normal, normalize(accum_bent_n), dot(accum_bent_n, accum_bent_n) > 1e-4);
     let avg_refl_dist = accum_refl_dist * inv;
-    var avg_gi = accum_gi * inv + sss_light;
+    let cavity_boost = mix(1.22, 1.0, clamp(avg_open, 0.0, 1.0));
+    var avg_gi = accum_gi * (inv * cavity_boost) + sss_light;
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce.
     let walker_center_y = params.sun_colour.w;
