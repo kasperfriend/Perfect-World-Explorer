@@ -1533,6 +1533,16 @@ fn thermal_core_to_rim(kind: u32, dist: f32, radius: f32) -> vec3<f32> {
 }
 
 // Karis sphere-area-light modified GGX specular microfacet lobe.
+// Subtle animated ripple-normal perturbation so direct point lights shimmer across water.
+fn water_ripple_normal(pos: vec3<f32>, base_n: vec3<f32>, time_phase: f32) -> vec3<f32> {
+    let w1 = sin(pos.x * 0.62 + pos.z * 0.37 + time_phase * 2.1);
+    let w2 = cos(pos.x * 0.41 - pos.z * 0.78 + time_phase * 1.7);
+    let w3 = sin((pos.x + pos.z) * 1.15 - time_phase * 2.8);
+    let dx = (w1 * 0.045 + w3 * 0.025);
+    let dz = (w2 * 0.045 - w3 * 0.025);
+    return normalize(base_n + vec3<f32>(dx, 0.0, dz));
+}
+
 fn eval_point_light_ggx(
     normal: vec3<f32>,
     v_to_cam: vec3<f32>,
@@ -2928,19 +2938,23 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let pl_anim = point_light_anim(pl_pr.xyz, pl_kind, params.point_light_bvh_meta.y);
                     let eff_col = pl_ci.rgb * pl_anim.rgb * air_extinction_rgb(pl_dist) * thermal_core_to_rim(pl_kind, pl_dist, pl_pr.w);
                     let eff_int = pl_ci.w * pl_anim.a;
-                    let r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
+                    let flame_breath = select(1.0, clamp(0.86 + (pl_anim.a - 0.95) * 0.65, 0.72, 1.28), pl_kind == 0u || pl_kind == 1u);
+                    let r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80) * flame_breath;
                     let wet_gloss = select(1.0, mix(1.0, 0.42, smoothstep(0.60, 0.92, pl_normal.y)), bits_weather);
-                    let pl_rough = clamp(roughness * wet_gloss, 0.08, 1.0);
+                    let pl_rough = clamp(roughness * wet_gloss, select(0.08, 0.045, is_water), 1.0);
+                    let spec_n = select(pl_normal, water_ripple_normal(point, pl_normal, params.point_light_bvh_meta.y), is_water);
+                    let eff_sat = max(eff_col.r, max(eff_col.g, eff_col.b)) - min(eff_col.r, min(eff_col.g, eff_col.b));
+                    let wet_fx_boost = select(1.0, 1.0 + eff_sat * 0.55, is_water || wet_gloss < 0.85);
                     // Disable high-frequency GGX spikes on grass/foliage/thin cards so they never pixelate.
                     let spec_lobe = select(
-                        eval_point_light_ggx(pl_normal, -view_dir, l_dir, pl_rough, r_emit_s, pl_dist),
+                        eval_point_light_ggx(spec_n, -view_dir, l_dir, pl_rough, r_emit_s, pl_dist) * wet_fx_boost,
                         0.0,
                         is_thin_fol,
                     );
                     let k_d = max(1.0 - min(spec_lobe * 0.45, 0.65), 0.35);
                     let ies_w = point_light_ies_shape(pl_kind, l_dir);
                     let scatter_w = select(world_scatter_breakup(point), 1.0, is_water || is_thin_fol);
-                    let w = eff_int * atten * ies_w * scatter_w * (pl_ndl * k_d + spec_lobe * select(0.85, 1.25, is_water));
+                    let w = eff_int * atten * ies_w * scatter_w * (pl_ndl * k_d + spec_lobe * select(0.85, 1.45, is_water));
                     let arch_boost = select(1.0, 1.25, pl_kind == 2u || pl_kind == 3u || pl_kind == 4u);
                     let p_hat = max(luminance(eff_col), 0.05) * w * arch_boost;
                     if (p_hat <= 1e-6) {

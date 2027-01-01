@@ -8300,19 +8300,31 @@ impl Renderer {
                                     q.vertex_colors,
                                     q.color,
                                 );
+                                let q_u = p1 - p0;
+                                let q_v = p3 - p0;
+                                let mut q_n = q_u.cross(q_v).normalize_or_zero();
+                                // Bias horizontal floor rings/decals slightly upward so they ground nicely.
+                                if q_n.y < -0.35 { q_n = -q_n; }
+                                let normal_bias = if q_n.length_squared() > 0.25 {
+                                    q_n * (extent * 0.12).clamp(0.15, 1.2)
+                                } else {
+                                    glam::Vec3::ZERO
+                                };
                                 for &(center, sub_ext, vert_rgba) in &samples[..sample_count] {
-                                    for &(pal_rgb, pal_w) in palette.as_slice() {
+                                    for (pi, &(pal_rgb, pal_w)) in palette.as_slice().iter().enumerate() {
                                         let raw_tex = glam::Vec3::from_array(pal_rgb);
                                         let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
                                             glam::Vec3::ONE
                                         } else {
                                             raw_tex
                                         };
+                                        let uv_off = palette.uv_offset(pi);
+                                        let pal_pos = center + q_u * (uv_off[0] * 0.65) + q_v * (uv_off[1] * 0.65) + normal_bias;
                                         add_effect_light_sample(
                                             camera.pos,
                                             max_eff_d_sq,
                                             grid,
-                                            center,
+                                            pal_pos,
                                             sub_ext,
                                             vert_rgba,
                                             tex_rgb,
@@ -8358,19 +8370,30 @@ impl Renderer {
                                 q.vertex_colors,
                                 q.color,
                             );
+                            let q_u = p1 - p0;
+                            let q_v = p3 - p0;
+                            let mut q_n = q_u.cross(q_v).normalize_or_zero();
+                            if q_n.y < -0.35 { q_n = -q_n; }
+                            let normal_bias = if q_n.length_squared() > 0.25 {
+                                q_n * (extent * 0.12).clamp(0.15, 1.0)
+                            } else {
+                                glam::Vec3::ZERO
+                            };
                             for &(center, sub_ext, vert_rgba) in &samples[..sample_count] {
-                                for &(pal_rgb, pal_w) in palette.as_slice() {
+                                for (pi, &(pal_rgb, pal_w)) in palette.as_slice().iter().enumerate() {
                                     let raw = glam::Vec3::from_array(pal_rgb);
                                     let tex_rgb = if raw.x.max(raw.y).max(raw.z) < 0.05 {
                                         glam::Vec3::ONE
                                     } else {
                                         raw
                                     };
+                                    let uv_off = palette.uv_offset(pi);
+                                    let pal_pos = center + q_u * (uv_off[0] * 0.65) + q_v * (uv_off[1] * 0.65) + normal_bias;
                                     add_walker_effect_light_sample(
                                         camera.pos,
                                         max_eff_d_sq,
                                         grid,
-                                        center,
+                                        pal_pos,
                                         sub_ext,
                                         vert_rgba,
                                         tex_rgb,
@@ -8412,19 +8435,30 @@ impl Renderer {
                                 Some(vc),
                                 vc[0],
                             );
+                            let q_u = p1 - p0;
+                            let q_v = p3 - p0;
+                            let mut q_n = q_u.cross(q_v).normalize_or_zero();
+                            if q_n.y < -0.35 { q_n = -q_n; }
+                            let normal_bias = if q_n.length_squared() > 0.25 {
+                                q_n * (extent * 0.12).clamp(0.15, 1.0)
+                            } else {
+                                glam::Vec3::ZERO
+                            };
                             for &(center, sub_ext, vert_rgba) in &samples[..sample_count] {
-                                for &(pal_rgb, pal_w) in palette.as_slice() {
+                                for (pi, &(pal_rgb, pal_w)) in palette.as_slice().iter().enumerate() {
                                     let raw = glam::Vec3::from_array(pal_rgb);
                                     let tex_rgb = if raw.x.max(raw.y).max(raw.z) < 0.05 {
                                         glam::Vec3::ONE
                                     } else {
                                         raw
                                     };
+                                    let uv_off = palette.uv_offset(pi);
+                                    let pal_pos = center + q_u * (uv_off[0] * 0.65) + q_v * (uv_off[1] * 0.65) + normal_bias;
                                     add_walker_effect_light_sample(
                                         camera.pos,
                                         max_eff_d_sq,
                                         grid,
-                                        center,
+                                        pal_pos,
                                         sub_ext,
                                         vert_rgba,
                                         tex_rgb,
@@ -8493,14 +8527,20 @@ impl Renderer {
                     });
                     let eff_lights = &mut self.raywatcher_effect_light_candidates;
                     eff_lights.clear();
-                    eff_lights.extend(self.raywatcher_eff_light_cache.values().filter_map(|c| {
+                    eff_lights.extend(self.raywatcher_eff_light_cache.iter().filter_map(|(cell, c)| {
                         let dist_sq = c.pos.distance_squared(camera.pos);
                         let max_d = params.far + c.radius;
                         if dist_sq > max_d * max_d {
                             return None;
                         }
+                        let dist = dist_sq.sqrt();
+                        // Score by perceived colour energy instead of pure distance;
+                        // protect Walker's own flight/mount lights (cell.1 >= 900_000) in top slots.
+                        let is_walker = cell.1 >= 500_000;
+                        let energy = (c.intensity * c.radius) / (dist + 4.0);
+                        let sort_key = if is_walker { -1e6 - energy } else { -energy };
                         Some((
-                            dist_sq,
+                            sort_key,
                             crate::modules::raywatcher::frame::PointLight {
                                 position: c.pos,
                                 radius: c.radius,

@@ -1068,17 +1068,28 @@ pub fn upload_solid_rgba8(
 #[derive(Copy, Clone, Debug)]
 pub struct EmissivePalette {
     pub colors: [([f32; 3], f32); 3],
+    /// Weighted UV centroid offset per colour cluster, centered at `0.0` (range `-0.5..=0.5`).
+    pub uv_offsets: [[f32; 2]; 3],
     pub len: u8,
 }
 
 impl EmissivePalette {
     pub const DEFAULT_WHITE: Self = Self {
         colors: [([1.0, 1.0, 1.0], 1.0), ([0.0, 0.0, 0.0], 0.0), ([0.0, 0.0, 0.0], 0.0)],
+        uv_offsets: [[0.0, 0.0]; 3],
         len: 1,
     };
 
     pub fn as_slice(&self) -> &[([f32; 3], f32)] {
         &self.colors[..self.len as usize]
+    }
+
+    pub fn uv_offset(&self, index: usize) -> [f32; 2] {
+        if index < self.len as usize {
+            self.uv_offsets[index]
+        } else {
+            [0.0, 0.0]
+        }
     }
 
     pub fn primary(&self) -> [f32; 3] {
@@ -1143,12 +1154,16 @@ pub fn sample_emissive_palette(bytes: &[u8]) -> EmissivePalette {
     }
     let step_x = (w / 24).max(1);
     let step_y = (h / 24).max(1);
-    let mut bins = [([0.0f32; 3], 0.0f32); 8];
+    let mut bins = [([0.0f32; 3], [0.0f32; 2], 0.0f32); 8];
     let mut total_w = 0.0f32;
+    let inv_w = 1.0 / (w.max(1) as f32);
+    let inv_h = 1.0 / (h.max(1) as f32);
     let mut y = 0usize;
     while y < h {
+        let v_off = (y as f32 + 0.5) * inv_h - 0.5;
         let mut x = 0usize;
         while x < w {
+            let u_off = (x as f32 + 0.5) * inv_w - 0.5;
             let idx = (y * w + x) * 4;
             let sr = rgba[idx] as f32 / 255.0;
             let sg = rgba[idx + 1] as f32 / 255.0;
@@ -1164,7 +1179,9 @@ pub fn sample_emissive_palette(bytes: &[u8]) -> EmissivePalette {
                 bins[b_idx].0[0] += r * weight;
                 bins[b_idx].0[1] += g * weight;
                 bins[b_idx].0[2] += b * weight;
-                bins[b_idx].1 += weight;
+                bins[b_idx].1[0] += u_off * weight;
+                bins[b_idx].1[1] += v_off * weight;
+                bins[b_idx].2 += weight;
                 total_w += weight;
             }
             x += step_x;
@@ -1174,12 +1191,11 @@ pub fn sample_emissive_palette(bytes: &[u8]) -> EmissivePalette {
     if total_w <= 1e-5 {
         return EmissivePalette::DEFAULT_WHITE;
     }
-    let mut ranked: Vec<([f32; 3], f32)> = bins
+    let mut ranked: Vec<([f32; 3], [f32; 2], f32)> = bins
         .iter()
-        .filter(|(_, bw)| *bw > 1e-5)
-        .map(|(sum, bw)| {
+        .filter(|(_, _, bw)| *bw > 1e-5)
+        .map(|(sum, uv_sum, bw)| {
             let mut rgb = [sum[0] / bw, sum[1] / bw, sum[2] / bw];
-            // Keep natural saturation and gentle peak lift only if very dark.
             let peak = rgb[0].max(rgb[1]).max(rgb[2]).max(1e-4);
             if peak > 1.0 {
                 rgb[0] /= peak;
@@ -1191,21 +1207,26 @@ pub fn sample_emissive_palette(bytes: &[u8]) -> EmissivePalette {
                 rgb[1] *= lift;
                 rgb[2] *= lift;
             }
-            (rgb, *bw / total_w)
+            let uv_off = [
+                (uv_sum[0] / bw).clamp(-0.45, 0.45),
+                (uv_sum[1] / bw).clamp(-0.45, 0.45),
+            ];
+            (rgb, uv_off, *bw / total_w)
         })
         .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
     let mut out = EmissivePalette {
         colors: [([0.0, 0.0, 0.0], 0.0); 3],
+        uv_offsets: [[0.0, 0.0]; 3],
         len: 0,
     };
     let mut kept_w = 0.0f32;
-    for (i, (rgb, w_frac)) in ranked.into_iter().take(3).enumerate() {
-        // Always keep dominant colour; include secondary/tertiary hues when meaningful (>= 12%).
+    for (i, (rgb, uv_off, w_frac)) in ranked.into_iter().take(3).enumerate() {
         if i > 0 && w_frac < 0.12 {
             break;
         }
         out.colors[i] = (rgb, w_frac);
+        out.uv_offsets[i] = uv_off;
         out.len += 1;
         kept_w += w_frac;
     }

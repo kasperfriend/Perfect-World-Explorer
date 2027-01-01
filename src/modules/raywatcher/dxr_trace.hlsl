@@ -623,6 +623,16 @@ float3 thermal_core_to_rim(uint kind, float dist, float radius) {
 }
 
 // Karis sphere-area-light modified GGX specular microfacet lobe.
+// Subtle animated ripple-normal perturbation so direct point lights shimmer across water.
+float3 water_ripple_normal(float3 pos, float3 base_n, float time_phase) {
+    float w1 = sin(pos.x * 0.62 + pos.z * 0.37 + time_phase * 2.1);
+    float w2 = cos(pos.x * 0.41 - pos.z * 0.78 + time_phase * 1.7);
+    float w3 = sin((pos.x + pos.z) * 1.15 - time_phase * 2.8);
+    float dx = (w1 * 0.045 + w3 * 0.025);
+    float dz = (w2 * 0.045 - w3 * 0.025);
+    return normalize(base_n + float3(dx, 0.0, dz));
+}
+
 float eval_point_light_ggx(
     float3 normal,
     float3 v_to_cam,
@@ -2123,14 +2133,18 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float3 eff_col = pl_ci.rgb * pl_anim.rgb * air_extinction_rgb(pl_dist) * thermal_core_to_rim(pl_kind, pl_dist, pl_pr.w);
             float eff_int = pl_ci.w * pl_anim.a;
             float3 l_dir_eval = to_l * inv_pl_dist;
-            float r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
+            float flame_breath = (pl_kind == 0u || pl_kind == 1u) ? clamp(0.86 + (pl_anim.a - 0.95) * 0.65, 0.72, 1.28) : 1.0;
+            float r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80) * flame_breath;
             float wet_gloss = bits_weather ? lerp(1.0, 0.42, smoothstep(0.60, 0.92, pl_normal.y)) : 1.0;
-            float pl_rough = clamp(roughness * wet_gloss, 0.08, 1.0);
-            float spec_lobe = is_thin_fol ? 0.0 : eval_point_light_ggx(pl_normal, -view_dir, l_dir_eval, pl_rough, r_emit_s, pl_dist);
+            float pl_rough = clamp(roughness * wet_gloss, is_water ? 0.045 : 0.08, 1.0);
+            float3 spec_n = is_water ? water_ripple_normal(world_pos, pl_normal, params.point_light_bvh_meta.y) : pl_normal;
+            float eff_sat = max(eff_col.r, max(eff_col.g, eff_col.b)) - min(eff_col.r, min(eff_col.g, eff_col.b));
+            float wet_fx_boost = (is_water || wet_gloss < 0.85) ? (1.0 + eff_sat * 0.55) : 1.0;
+            float spec_lobe = is_thin_fol ? 0.0 : eval_point_light_ggx(spec_n, -view_dir, l_dir_eval, pl_rough, r_emit_s, pl_dist) * wet_fx_boost;
             float k_d = max(1.0 - min(spec_lobe * 0.45, 0.65), 0.35);
             float ies_w = point_light_ies_shape(pl_kind, l_dir_eval);
             float scatter_w = (is_water || is_thin_fol) ? 1.0 : world_scatter_breakup(world_pos);
-            float w = eff_int * atten * ies_w * scatter_w * (pl_ndl * k_d + spec_lobe * (is_water ? 1.25 : 0.85));
+            float w = eff_int * atten * ies_w * scatter_w * (pl_ndl * k_d + spec_lobe * (is_water ? 1.45 : 0.85));
             float arch_boost = (pl_kind == 2u || pl_kind == 3u || pl_kind == 4u) ? 1.25 : 1.0;
             float p_hat = max(luma(eff_col), 0.05) * w * arch_boost;
             if (p_hat <= 1e-6) {
