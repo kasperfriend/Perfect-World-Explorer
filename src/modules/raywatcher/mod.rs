@@ -200,6 +200,7 @@ impl Raywatcher {
             || settings.godrays_moon_enabled != self.settings.godrays_moon_enabled
             || settings.volumetric_clouds_enabled != self.settings.volumetric_clouds_enabled
             || settings.volumetric_clouds_quality != self.settings.volumetric_clouds_quality
+            || settings.volumetric_clouds_style != self.settings.volumetric_clouds_style
             || settings.volumetric_clouds_coverage != self.settings.volumetric_clouds_coverage
             || settings.volumetric_clouds_density != self.settings.volumetric_clouds_density
             || settings.volumetric_clouds_altitude != self.settings.volumetric_clouds_altitude
@@ -637,14 +638,28 @@ impl Raywatcher {
         });
         ui.checkbox(&mut settings.godrays_moon_enabled, "Moon god rays at night");
         ui.separator();
-        ui.heading("Volumetric clouds (RDR2-style)");
+        ui.heading("Volumetric clouds");
         ui.checkbox(
             &mut settings.volumetric_clouds_enabled,
             "Enable volumetric clouds",
         )
         .on_hover_text(
-            "Procedural Perlin-Worley cumulus/stratus/cumulonimbus cloudscape with dual-lobe Henyey-Greenstein silver lining, Beer-Powder multi-scattering, and temporal sky reprojection. Requires Raywatcher mode Software or Hardware.",
+            "Switch between Style 1 (evroon/bevy-volumetric-clouds: Horizon Zero Dawn + Frostbite) and Style 2 (joshbrew/webgpu_realtime_clouds: convective billow banks & anvils). Requires Raywatcher mode Software or Hardware.",
         );
+        ui.horizontal(|ui| {
+            ui.label("Cloud style");
+            egui::ComboBox::from_id_salt("raywatcher_clouds_style")
+                .selected_text(settings.volumetric_clouds_style.label())
+                .show_ui(ui, |ui| {
+                    for style in clouds::CloudStyle::ALL {
+                        ui.selectable_value(
+                            &mut settings.volumetric_clouds_style,
+                            style,
+                            style.label(),
+                        );
+                    }
+                });
+        });
         ui.horizontal(|ui| {
             ui.label("Cloud quality");
             egui::ComboBox::from_id_salt("raywatcher_clouds_quality")
@@ -709,6 +724,104 @@ impl Raywatcher {
                 .step_by(0.05),
             );
         });
+        match settings.volumetric_clouds_style {
+            clouds::CloudStyle::Style1 => {
+                ui.collapsing("Style 1 settings (Bevy / HZD)", |ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_base_scale,
+                            clouds::BASE_SCALE_RANGE.0..=clouds::BASE_SCALE_RANGE.1,
+                        )
+                        .text("Base scale")
+                        .step_by(0.05),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_detail_scale,
+                            clouds::DETAIL_SCALE_RANGE.0..=clouds::DETAIL_SCALE_RANGE.1,
+                        )
+                        .text("Detail scale")
+                        .step_by(1.0),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_detail_strength,
+                            clouds::DETAIL_STRENGTH_RANGE.0..=clouds::DETAIL_STRENGTH_RANGE.1,
+                        )
+                        .text("Detail strength")
+                        .step_by(0.01),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_edge_softness,
+                            clouds::EDGE_SOFTNESS_RANGE.0..=clouds::EDGE_SOFTNESS_RANGE.1,
+                        )
+                        .text("Edge softness")
+                        .step_by(0.01),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_bottom_softness,
+                            clouds::BOTTOM_SOFTNESS_RANGE.0..=clouds::BOTTOM_SOFTNESS_RANGE.1,
+                        )
+                        .text("Bottom softness")
+                        .step_by(0.01),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_scattering_lerp,
+                            clouds::SCATTERING_LERP_RANGE.0..=clouds::SCATTERING_LERP_RANGE.1,
+                        )
+                        .text("Scattering blend")
+                        .step_by(0.02),
+                    );
+                });
+            }
+            clouds::CloudStyle::Style2 => {
+                ui.collapsing("Style 2 settings (WebGPU Realtime)", |ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_puff_scale,
+                            clouds::PUFF_SCALE_RANGE.0..=clouds::PUFF_SCALE_RANGE.1,
+                        )
+                        .text("Puff scale")
+                        .step_by(0.05),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_fluff_factor,
+                            clouds::FLUFF_FACTOR_RANGE.0..=clouds::FLUFF_FACTOR_RANGE.1,
+                        )
+                        .text("Fluff factor")
+                        .step_by(0.05),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_definition,
+                            clouds::DEFINITION_RANGE.0..=clouds::DEFINITION_RANGE.1,
+                        )
+                        .text("Definition")
+                        .step_by(0.02),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_sparsity,
+                            clouds::SPARSITY_RANGE.0..=clouds::SPARSITY_RANGE.1,
+                        )
+                        .text("Sparsity")
+                        .step_by(0.02),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.volumetric_clouds_anvil_amount,
+                            clouds::ANVIL_AMOUNT_RANGE.0..=clouds::ANVIL_AMOUNT_RANGE.1,
+                        )
+                        .text("Anvil amount")
+                        .step_by(0.02),
+                    );
+                });
+            }
+        }
         ui.separator();
         ui.heading("Volumetric interactable physical water");
         ui.checkbox(
@@ -1211,6 +1324,28 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
+            "volumetric_clouds_style={}",
+            self.settings.volumetric_clouds_style.token()
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        for (k, v) in [
+            ("volumetric_clouds_base_scale", self.settings.volumetric_clouds_base_scale),
+            ("volumetric_clouds_detail_scale", self.settings.volumetric_clouds_detail_scale),
+            ("volumetric_clouds_detail_strength", self.settings.volumetric_clouds_detail_strength),
+            ("volumetric_clouds_edge_softness", self.settings.volumetric_clouds_edge_softness),
+            ("volumetric_clouds_bottom_softness", self.settings.volumetric_clouds_bottom_softness),
+            ("volumetric_clouds_scattering_lerp", self.settings.volumetric_clouds_scattering_lerp),
+            ("volumetric_clouds_puff_scale", self.settings.volumetric_clouds_puff_scale),
+            ("volumetric_clouds_fluff_factor", self.settings.volumetric_clouds_fluff_factor),
+            ("volumetric_clouds_definition", self.settings.volumetric_clouds_definition),
+            ("volumetric_clouds_sparsity", self.settings.volumetric_clouds_sparsity),
+            ("volumetric_clouds_anvil_amount", self.settings.volumetric_clouds_anvil_amount),
+        ] {
+            writeln!(out, "{k}={v}")
+                .expect("writing Raywatcher settings into String is infallible");
+        }
+        writeln!(
+            out,
             "volumetric_water_enabled={}",
             u8::from(self.settings.volumetric_water_enabled)
         )
@@ -1484,6 +1619,43 @@ impl Raywatcher {
         if let Some(v) = get("volumetric_clouds_silver_lining").and_then(|v| v.parse().ok()) {
             s.volumetric_clouds_silver_lining = v;
         }
+        if let Some(v) = get("volumetric_clouds_style").and_then(|v| clouds::CloudStyle::parse(&v))
+        {
+            s.volumetric_clouds_style = v;
+        }
+        if let Some(v) = get("volumetric_clouds_base_scale").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_base_scale = v;
+        }
+        if let Some(v) = get("volumetric_clouds_detail_scale").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_detail_scale = v;
+        }
+        if let Some(v) = get("volumetric_clouds_detail_strength").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_detail_strength = v;
+        }
+        if let Some(v) = get("volumetric_clouds_edge_softness").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_edge_softness = v;
+        }
+        if let Some(v) = get("volumetric_clouds_bottom_softness").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_bottom_softness = v;
+        }
+        if let Some(v) = get("volumetric_clouds_scattering_lerp").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_scattering_lerp = v;
+        }
+        if let Some(v) = get("volumetric_clouds_puff_scale").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_puff_scale = v;
+        }
+        if let Some(v) = get("volumetric_clouds_fluff_factor").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_fluff_factor = v;
+        }
+        if let Some(v) = get("volumetric_clouds_definition").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_definition = v;
+        }
+        if let Some(v) = get("volumetric_clouds_sparsity").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_sparsity = v;
+        }
+        if let Some(v) = get("volumetric_clouds_anvil_amount").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_anvil_amount = v;
+        }
         if let Some(v) = get("volumetric_water_enabled").and_then(parse_flag) {
             s.volumetric_water_enabled = v;
         }
@@ -1630,6 +1802,7 @@ impl Raywatcher {
             || s.godrays_moon_enabled != self.settings.godrays_moon_enabled
             || s.volumetric_clouds_enabled != self.settings.volumetric_clouds_enabled
             || s.volumetric_clouds_quality != self.settings.volumetric_clouds_quality
+            || s.volumetric_clouds_style != self.settings.volumetric_clouds_style
             || s.volumetric_water_enabled != self.settings.volumetric_water_enabled
             || s.volumetric_water_quality != self.settings.volumetric_water_quality;
         self.settings = s;

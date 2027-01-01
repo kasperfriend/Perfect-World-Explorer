@@ -437,6 +437,30 @@ pub struct Settings {
     pub volumetric_clouds_wind_speed: f32,
     /// Forward silver-lining scattering intensity (0.0..=2.0).
     pub volumetric_clouds_silver_lining: f32,
+    /// Active volumetric cloud implementation (`Style1` Bevy / `Style2` WebGPU Realtime).
+    pub volumetric_clouds_style: super::clouds::CloudStyle,
+    /// Style 1 (Bevy): base cloud map scale.
+    pub volumetric_clouds_base_scale: f32,
+    /// Style 1 (Bevy): 3D Worley detail scale.
+    pub volumetric_clouds_detail_scale: f32,
+    /// Style 1 (Bevy): detail erosion strength.
+    pub volumetric_clouds_detail_strength: f32,
+    /// Style 1 (Bevy): edge softness.
+    pub volumetric_clouds_edge_softness: f32,
+    /// Style 1 (Bevy): bottom layer softness.
+    pub volumetric_clouds_bottom_softness: f32,
+    /// Style 1 (Bevy): forward/backward scattering blend.
+    pub volumetric_clouds_scattering_lerp: f32,
+    /// Style 2 (WebGPU): convective cell puff scale.
+    pub volumetric_clouds_puff_scale: f32,
+    /// Style 2 (WebGPU): billow fluffiness multiplier.
+    pub volumetric_clouds_fluff_factor: f32,
+    /// Style 2 (WebGPU): scallop & ridge sharpness.
+    pub volumetric_clouds_definition: f32,
+    /// Style 2 (WebGPU): spacing between cloud banks.
+    pub volumetric_clouds_sparsity: f32,
+    /// Style 2 (WebGPU): cumulonimbus anvil cap spread.
+    pub volumetric_clouds_anvil_amount: f32,
     /// Volumetric interactable physical water over active water planes.
     pub volumetric_water_enabled: bool,
     /// Resolution and optical detail tier for volumetric physical water.
@@ -530,6 +554,18 @@ impl Default for Settings {
             volumetric_clouds_thickness: 420.0,
             volumetric_clouds_wind_speed: 1.0,
             volumetric_clouds_silver_lining: 1.0,
+            volumetric_clouds_style: super::clouds::CloudStyle::Style1,
+            volumetric_clouds_base_scale: 1.5,
+            volumetric_clouds_detail_scale: 42.0,
+            volumetric_clouds_detail_strength: 0.27,
+            volumetric_clouds_edge_softness: 0.10,
+            volumetric_clouds_bottom_softness: 0.25,
+            volumetric_clouds_scattering_lerp: 0.50,
+            volumetric_clouds_puff_scale: 1.0,
+            volumetric_clouds_fluff_factor: 1.0,
+            volumetric_clouds_definition: 0.70,
+            volumetric_clouds_sparsity: 0.30,
+            volumetric_clouds_anvil_amount: 0.40,
             volumetric_water_enabled: false,
             volumetric_water_quality: super::volumetric_water::WaterQuality::Medium,
             volumetric_water_wave_height: 0.75,
@@ -631,6 +667,60 @@ impl Settings {
             .clamp(
                 super::clouds::SILVER_LINING_RANGE.0,
                 super::clouds::SILVER_LINING_RANGE.1,
+            );
+        self.volumetric_clouds_base_scale = finite_or(self.volumetric_clouds_base_scale, 1.5)
+            .clamp(
+                super::clouds::BASE_SCALE_RANGE.0,
+                super::clouds::BASE_SCALE_RANGE.1,
+            );
+        self.volumetric_clouds_detail_scale = finite_or(self.volumetric_clouds_detail_scale, 42.0)
+            .clamp(
+                super::clouds::DETAIL_SCALE_RANGE.0,
+                super::clouds::DETAIL_SCALE_RANGE.1,
+            );
+        self.volumetric_clouds_detail_strength =
+            finite_or(self.volumetric_clouds_detail_strength, 0.27).clamp(
+                super::clouds::DETAIL_STRENGTH_RANGE.0,
+                super::clouds::DETAIL_STRENGTH_RANGE.1,
+            );
+        self.volumetric_clouds_edge_softness =
+            finite_or(self.volumetric_clouds_edge_softness, 0.10).clamp(
+                super::clouds::EDGE_SOFTNESS_RANGE.0,
+                super::clouds::EDGE_SOFTNESS_RANGE.1,
+            );
+        self.volumetric_clouds_bottom_softness =
+            finite_or(self.volumetric_clouds_bottom_softness, 0.25).clamp(
+                super::clouds::BOTTOM_SOFTNESS_RANGE.0,
+                super::clouds::BOTTOM_SOFTNESS_RANGE.1,
+            );
+        self.volumetric_clouds_scattering_lerp =
+            finite_or(self.volumetric_clouds_scattering_lerp, 0.50).clamp(
+                super::clouds::SCATTERING_LERP_RANGE.0,
+                super::clouds::SCATTERING_LERP_RANGE.1,
+            );
+        self.volumetric_clouds_puff_scale = finite_or(self.volumetric_clouds_puff_scale, 1.0)
+            .clamp(
+                super::clouds::PUFF_SCALE_RANGE.0,
+                super::clouds::PUFF_SCALE_RANGE.1,
+            );
+        self.volumetric_clouds_fluff_factor = finite_or(self.volumetric_clouds_fluff_factor, 1.0)
+            .clamp(
+                super::clouds::FLUFF_FACTOR_RANGE.0,
+                super::clouds::FLUFF_FACTOR_RANGE.1,
+            );
+        self.volumetric_clouds_definition = finite_or(self.volumetric_clouds_definition, 0.70)
+            .clamp(
+                super::clouds::DEFINITION_RANGE.0,
+                super::clouds::DEFINITION_RANGE.1,
+            );
+        self.volumetric_clouds_sparsity = finite_or(self.volumetric_clouds_sparsity, 0.30).clamp(
+            super::clouds::SPARSITY_RANGE.0,
+            super::clouds::SPARSITY_RANGE.1,
+        );
+        self.volumetric_clouds_anvil_amount = finite_or(self.volumetric_clouds_anvil_amount, 0.40)
+            .clamp(
+                super::clouds::ANVIL_AMOUNT_RANGE.0,
+                super::clouds::ANVIL_AMOUNT_RANGE.1,
             );
         self.volumetric_water_wave_height = finite_or(self.volumetric_water_wave_height, 0.75)
             .clamp(
