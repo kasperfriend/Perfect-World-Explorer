@@ -228,14 +228,236 @@ pub fn point_light_shadow_modulation(point_vis: f32, light_weight: f32) -> f32 {
     1.0 - influence * (1.0 - vis)
 }
 
+/// Physical emitter archetype inferred solely inside Raywatcher from an incoming
+/// [`PointLight`]'s radius, colour chromaticity/temperature, and intensity.
+/// Keeps the public `PointLight` struct ABI untouched for external modules.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PointLightKind {
+    /// Small warm lantern or brazier (tight soft sphere emitter).
+    Lantern,
+    /// Flickering torch / campfire (warm orange-red, lively multi-octave flicker).
+    Torch,
+    /// Large arcane portal or dungeon entry circle (vertical column + cool pulse).
+    ArcanePortal,
+    /// Tall Archosaur ring beam or landmark pillar (extended vertical capsule).
+    RingBeam,
+    /// Mount or flight-gear / aerogear wing aura (dual-lobe horizontal shimmer).
+    FlightAura,
+    /// Wandering spirit wisp or small magic mote.
+    Wisp,
+    /// General world effect or camera utility light.
+    GeneralEffect,
+}
+
+impl PointLightKind {
+    /// Numeric tag matching the WGSL/HLSL `classify_point_light` shader helper.
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Lantern => 0,
+            Self::Torch => 1,
+            Self::ArcanePortal => 2,
+            Self::RingBeam => 3,
+            Self::FlightAura => 4,
+            Self::Wisp => 5,
+            Self::GeneralEffect => 6,
+        }
+    }
+}
+
+/// Deterministic Raywatcher-side emitter classification from radius, colour, and intensity.
+pub fn classify_point_light(light: &PointLight) -> PointLightKind {
+    let r = light.radius.max(0.0);
+    let c = light.colour.max(Vec3::ZERO);
+    let max_c = c.x.max(c.y).max(c.z);
+    let min_c = c.x.min(c.y).min(c.z);
+    let sat = if max_c > 1e-4 {
+        (max_c - min_c) / max_c
+    } else {
+        0.0
+    };
+    let warm = c.x > c.z * 1.28 && c.x >= c.y * 0.92;
+    let cool_arcane = c.z > c.x * 1.12 || (c.y > c.x * 1.08 && c.z > c.x * 0.95);
+    let magenta_arcane = c.x > c.y * 1.25 && c.z > c.y * 1.18;
+
+    if r >= 24.0 {
+        if warm && sat > 0.25 {
+            PointLightKind::RingBeam
+        } else {
+            PointLightKind::ArcanePortal
+        }
+    } else if r >= 14.0 {
+        if cool_arcane || magenta_arcane {
+            PointLightKind::ArcanePortal
+        } else if warm {
+            PointLightKind::RingBeam
+        } else {
+            PointLightKind::GeneralEffect
+        }
+    } else if r >= 6.5 && (cool_arcane || magenta_arcane || sat > 0.42) && light.intensity >= 0.85 {
+        PointLightKind::FlightAura
+    } else if r < 6.5 && (cool_arcane || magenta_arcane) {
+        PointLightKind::Wisp
+    } else if warm && sat > 0.45 && light.intensity <= 3.6 {
+        PointLightKind::Torch
+    } else if warm && r < 14.0 {
+        PointLightKind::Lantern
+    } else {
+        PointLightKind::GeneralEffect
+    }
+}
+
+/// Decomposes hero/effect lights into multi-emitter clusters inside Raywatcher using
+/// ONLY spare slots up to `max_lights`, so no real input scene light is ever evicted.
+/// - `ArcanePortal` / `RingBeam`: adds vertical upper/lower column lobes for rich multi-angle shadows.
+/// - `FlightAura` (mounts / aerogear wings): adds subtle horizontal twin wing lobes.
+pub fn expand_effect_lights(input: &[PointLight], max_lights: usize) -> Vec<PointLight> {
+    let base_count = input.len().min(max_lights);
+    let mut out = Vec::with_capacity(max_lights.min(input.len().saturating_mul(2)));
+    out.extend_from_slice(&input[..base_count]);
+    if out.len() >= max_lights {
+        return out;
+    }
+    let spare_limit = max_lights;
+    for l in &input[..base_count] {
+        if out.len() >= spare_limit {
+            break;
+        }
+        if !l.position.is_finite() || !l.radius.is_finite() || l.radius <= 0.05 || l.intensity <= 0.05 {
+            continue;
+        }
+        match classify_point_light(l) {
+            PointLightKind::RingBeam if out.len() + 2 <= spare_limit => {
+                let h_off = (l.radius * 0.14).clamp(1.6, 5.2);
+                let sub_r = (l.radius * 0.78).max(4.0);
+                let sub_i = (l.intensity * 0.42).max(0.15);
+                out.push(PointLight {
+                    position: l.position + Vec3::new(0.0, h_off, 0.0),
+                    radius: sub_r,
+                    colour: (l.colour * Vec3::new(1.04, 1.0, 0.94)).clamp(Vec3::ZERO, Vec3::splat(4.0)),
+                    intensity: sub_i,
+                    casts_shadow: l.casts_shadow,
+                });
+                out.push(PointLight {
+                    position: l.position - Vec3::new(0.0, h_off * 0.7, 0.0),
+                    radius: sub_r,
+                    colour: (l.colour * Vec3::new(1.0, 0.95, 1.05)).clamp(Vec3::ZERO, Vec3::splat(4.0)),
+                    intensity: sub_i * 0.85,
+                    casts_shadow: l.casts_shadow,
+                });
+            }
+            PointLightKind::ArcanePortal if out.len() + 2 <= spare_limit => {
+                let spread = (l.radius * 0.12).clamp(1.2, 3.8);
+                let sub_r = (l.radius * 0.75).max(3.5);
+                let sub_i = (l.intensity * 0.40).max(0.15);
+                // Complementary cool-shift vertical/lateral halo emitters for portal depth.
+                let cool_shift = Vec3::new(0.90, 1.02, 1.12);
+                out.push(PointLight {
+                    position: l.position + Vec3::new(0.0, spread * 1.15, 0.0),
+                    radius: sub_r,
+                    colour: (l.colour * cool_shift).clamp(Vec3::ZERO, Vec3::splat(4.0)),
+                    intensity: sub_i,
+                    casts_shadow: l.casts_shadow,
+                });
+                out.push(PointLight {
+                    position: l.position + Vec3::new(spread * 0.55, spread * 0.15, -spread * 0.55),
+                    radius: sub_r * 0.9,
+                    colour: (l.colour * Vec3::new(1.06, 0.96, 1.08)).clamp(Vec3::ZERO, Vec3::splat(4.0)),
+                    intensity: sub_i * 0.82,
+                    casts_shadow: l.casts_shadow,
+                });
+            }
+            PointLightKind::FlightAura if out.len() + 2 <= spare_limit => {
+                // Twin horizontal wing/aura lobes derived deterministically from world position.
+                let angle = (l.position.x * 0.37 + l.position.z * 0.53).sin() * std::f32::consts::PI;
+                let side = Vec3::new(angle.cos(), 0.0, angle.sin());
+                let wing_span = (l.radius * 0.16).clamp(0.85, 2.2);
+                let sub_r = (l.radius * 0.72).max(3.0);
+                let sub_i = (l.intensity * 0.38).max(0.12);
+                out.push(PointLight {
+                    position: l.position + side * wing_span + Vec3::new(0.0, 0.25, 0.0),
+                    radius: sub_r,
+                    colour: (l.colour * Vec3::new(0.96, 1.03, 1.08)).clamp(Vec3::ZERO, Vec3::splat(4.0)),
+                    intensity: sub_i,
+                    casts_shadow: l.casts_shadow,
+                });
+                out.push(PointLight {
+                    position: l.position - side * wing_span + Vec3::new(0.0, 0.25, 0.0),
+                    radius: sub_r,
+                    colour: (l.colour * Vec3::new(1.05, 1.0, 0.96)).clamp(Vec3::ZERO, Vec3::splat(4.0)),
+                    intensity: sub_i,
+                    casts_shadow: l.casts_shadow,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Converts the frame counter into a continuous animation phase in radians (assuming ~60 fps).
+pub fn point_light_temporal_phase(frame_index: u32) -> f32 {
+    (frame_index as f32) * (1.0 / 60.0)
+}
+
+/// Computes organic per-light temporal modulation `(intensity_scale, colour_tint)` for
+/// CPU verification and parity with the WGSL/HLSL shaders.
+pub fn point_light_anim_modulation(
+    position: Vec3,
+    kind: PointLightKind,
+    time_phase: f32,
+) -> (f32, Vec3) {
+    let seed = (position.x * 12.9898 + position.y * 78.233 + position.z * 37.719).sin() * 43758.5453;
+    let h = seed.fract().abs();
+    let t = time_phase + h * 19.73;
+    match kind {
+        PointLightKind::Torch => {
+            let f1 = (t * 7.3).sin();
+            let f2 = (t * 13.7 + 1.4).sin() * 0.5;
+            let f3 = (t * 23.1 + 2.9).sin() * 0.25;
+            let n = (f1 + f2 + f3) / 1.75;
+            let mult = (1.0 + n * 0.14).clamp(0.80, 1.18);
+            // Subtle incandescent temperature shift: warmer/redder as flame dips.
+            let warm_dip = ((1.0 - mult) * 1.4).clamp(-0.2, 0.35);
+            let tint = Vec3::new(1.0 + warm_dip * 0.25, 1.0 - warm_dip * 0.18, 1.0 - warm_dip * 0.42);
+            (mult, tint)
+        }
+        PointLightKind::Lantern => {
+            let sway = (t * 2.4).sin() * 0.045 + (t * 5.1 + 0.8).sin() * 0.02;
+            (1.0 + sway, Vec3::ONE)
+        }
+        PointLightKind::ArcanePortal | PointLightKind::RingBeam => {
+            let pulse = (t * 1.85).sin() * 0.11 + (t * 3.7 + 0.5).sin() * 0.04;
+            let tint = Vec3::new(1.0 - pulse * 0.2, 1.0 + pulse * 0.08, 1.0 + pulse * 0.22);
+            (1.0 + pulse, tint)
+        }
+        PointLightKind::FlightAura => {
+            let shimmer = (t * 4.2).sin() * 0.09 + (t * 8.9 + 1.7).sin() * 0.04;
+            let tint = Vec3::new(1.0 + shimmer * 0.10, 1.0 + shimmer * 0.05, 1.0 - shimmer * 0.08);
+            (1.0 + shimmer, tint)
+        }
+        PointLightKind::Wisp => {
+            let bob = (t * 3.1).sin() * 0.13;
+            (1.0 + bob, Vec3::ONE)
+        }
+        PointLightKind::GeneralEffect => (1.0, Vec3::ONE),
+    }
+}
+
+/// Unified Karis/Frostbite smooth windowed inverse-square falloff with emitter-core
+/// radius clamping (matches WGSL `gpu.rs` and HLSL `dxr_trace.hlsl`).
 pub fn point_light_falloff(distance: f32, radius: f32) -> f32 {
     if radius <= 1e-4 || distance >= radius {
         return 0.0;
     }
     let ratio = (distance / radius).clamp(0.0, 1.0);
     let r2 = ratio * ratio;
-    let window = (1.0 - r2 * r2).max(0.0);
-    (window * window) / (1.0 + distance * distance * 0.08)
+    let r4 = r2 * r2;
+    let window = (1.0 - r4).max(0.0);
+    let window_c2 = window * window;
+    // Physical emitter core radius avoids near-field singularities without flattening torches.
+    let r_emit = (radius * 0.085).clamp(0.45, 2.8);
+    let denom = 1.0 + (distance * distance) / (r_emit * r_emit * 4.5);
+    window_c2 / denom
 }
 
 /// Phase 2 sun/ambient energy split: decomposes the raster surface's lighting
@@ -1386,6 +1608,68 @@ mod tests {
         assert_eq!(f_at, 0.0);
         assert_eq!(f_out, 0.0);
         assert_eq!(point_light_falloff(1.0, 0.0), 0.0);
+        // Near-field core clamp keeps distance=0 finite and bounded.
+        let f_zero = point_light_falloff(0.0, r);
+        assert!(f_zero.is_finite() && f_zero >= f_near);
+    }
+
+    #[test]
+    fn classify_point_light_identifies_perfect_world_archetypes() {
+        let mk = |r, c: Vec3, i| PointLight {
+            position: Vec3::ZERO,
+            radius: r,
+            colour: c,
+            intensity: i,
+            casts_shadow: true,
+        };
+        assert_eq!(classify_point_light(&mk(8.0, Vec3::new(1.0, 0.42, 0.12), 1.8)), PointLightKind::Torch);
+        assert_eq!(classify_point_light(&mk(10.0, Vec3::new(1.0, 0.78, 0.55), 1.5)), PointLightKind::Lantern);
+        assert_eq!(classify_point_light(&mk(20.0, Vec3::new(0.2, 0.65, 1.0), 2.5)), PointLightKind::ArcanePortal);
+        assert_eq!(classify_point_light(&mk(30.0, Vec3::new(1.0, 0.78, 0.25), 3.0)), PointLightKind::RingBeam);
+        assert_eq!(classify_point_light(&mk(9.5, Vec3::new(0.25, 0.85, 1.0), 1.6)), PointLightKind::FlightAura);
+        assert_eq!(classify_point_light(&mk(4.5, Vec3::new(0.5, 0.4, 1.0), 1.2)), PointLightKind::Wisp);
+    }
+
+    #[test]
+    fn expand_effect_lights_preserves_inputs_and_respects_budget() {
+        let hero_portal = PointLight {
+            position: Vec3::new(10.0, 5.0, 20.0),
+            radius: 22.0,
+            colour: Vec3::new(0.2, 0.6, 1.0),
+            intensity: 2.4,
+            casts_shadow: true,
+        };
+        let aura = PointLight {
+            position: Vec3::new(3.0, 2.0, 4.0),
+            radius: 9.0,
+            colour: Vec3::new(0.3, 0.9, 1.0),
+            intensity: 1.5,
+            casts_shadow: true,
+        };
+        let expanded = expand_effect_lights(&[hero_portal, aura], 128);
+        assert_eq!(expanded.len(), 6);
+        assert_eq!(expanded[0], hero_portal);
+        assert_eq!(expanded[1], aura);
+        // Tight budget must never evict or exceed max_lights.
+        let capped = expand_effect_lights(&[hero_portal, aura], 2);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0], hero_portal);
+        assert_eq!(capped[1], aura);
+    }
+
+    #[test]
+    fn point_light_animation_stays_bounded_and_shifts_torch_temperature() {
+        let pos = Vec3::new(12.3, 4.5, -7.8);
+        let mut min_m = f32::MAX;
+        let mut max_m = f32::MIN;
+        for f in 0..240 {
+            let (m, tint) = point_light_anim_modulation(pos, PointLightKind::Torch, point_light_temporal_phase(f));
+            assert!(m >= 0.79 && m <= 1.19);
+            assert!(tint.x.is_finite() && tint.y.is_finite() && tint.z.is_finite());
+            min_m = min_m.min(m);
+            max_m = max_m.max(m);
+        }
+        assert!(max_m > min_m + 0.05);
     }
 
     #[test]

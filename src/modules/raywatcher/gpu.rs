@@ -512,9 +512,9 @@ impl RayParams {
         // A light can affect a visible receiver only when its influence sphere intersects
         // the camera's far-distance sphere. This conservative test removes no contributing light.
         let far = params.far.max(0.0);
-        let mut pl_count = 0usize;
+        let mut visible_lights = Vec::with_capacity(point_lights.len().min(MAX_RAY_LIGHTS));
         for l in point_lights {
-            if pl_count == MAX_RAY_LIGHTS {
+            if visible_lights.len() == MAX_RAY_LIGHTS {
                 break;
             }
             if !l.position.is_finite() || !l.radius.is_finite() {
@@ -525,7 +525,17 @@ impl RayParams {
             if (l.position - params.eye).length_squared() > reach * reach {
                 continue;
             }
-            pl_pos_rad[pl_count] = [l.position.x, l.position.y, l.position.z, radius];
+            visible_lights.push(*l);
+        }
+        // Decompose large portals, ring beams, and mount/flight-gear auras into multi-emitter
+        // clusters using only spare BVH slots up to MAX_RAY_LIGHTS.
+        let expanded_lights = super::frame::expand_effect_lights(&visible_lights, MAX_RAY_LIGHTS);
+        let mut pl_count = 0usize;
+        for l in &expanded_lights {
+            if pl_count == MAX_RAY_LIGHTS {
+                break;
+            }
+            pl_pos_rad[pl_count] = [l.position.x, l.position.y, l.position.z, l.radius.max(0.0)];
             pl_col_int[pl_count] = [l.colour.x, l.colour.y, l.colour.z, l.intensity.max(0.0)];
             pl_count += 1;
         }
@@ -597,7 +607,7 @@ impl RayParams {
             point_lights_col_int: pl_col_int,
             point_light_bvh_meta: [
                 light_bvh.nodes().len() as f32,
-                0.0,
+                super::frame::point_light_temporal_phase(params.frame),
                 0.0,
                 params.water_fog_end.max(1e-6),
             ],
@@ -1389,16 +1399,106 @@ fn point_light_node_contains(node_index: u32, point: vec3<f32>) -> bool {
     return all(point >= minimum) && all(point <= maximum);
 }
 
+// Archetype tags matching CPU `frame::PointLightKind::as_u32`:
+// 0=Lantern, 1=Torch, 2=ArcanePortal, 3=RingBeam, 4=FlightAura, 5=Wisp, 6=GeneralEffect
+fn classify_point_light(radius: f32, col: vec3<f32>, intensity: f32) -> u32 {
+    let r = max(radius, 0.0);
+    let c = max(col, vec3<f32>(0.0));
+    let max_c = max(c.r, max(c.g, c.b));
+    let min_c = min(c.r, min(c.g, c.b));
+    let sat = select(0.0, (max_c - min_c) / max_c, max_c > 1e-4);
+    let warm = (c.r > c.b * 1.28) && (c.r >= c.g * 0.92);
+    let cool_arcane = (c.b > c.r * 1.12) || (c.g > c.r * 1.08 && c.b > c.r * 0.95);
+    let magenta_arcane = (c.r > c.g * 1.25) && (c.b > c.g * 1.18);
+    if (r >= 24.0) {
+        return select(2u, 3u, warm && sat > 0.25);
+    } else if (r >= 14.0) {
+        if (cool_arcane || magenta_arcane) { return 2u; }
+        if (warm) { return 3u; }
+        return 6u;
+    } else if (r >= 6.5 && (cool_arcane || magenta_arcane || sat > 0.42) && intensity >= 0.85) {
+        return 4u;
+    } else if (r < 6.5 && (cool_arcane || magenta_arcane)) {
+        return 5u;
+    } else if (warm && sat > 0.45 && intensity <= 3.6) {
+        return 1u;
+    } else if (warm && r < 14.0) {
+        return 0u;
+    }
+    return 6u;
+}
+
+// Organic per-light temporal modulation: returns (tint.rgb, intensity_mult).
+fn point_light_anim(pos: vec3<f32>, kind: u32, time_phase: f32) -> vec4<f32> {
+    let seed = sin(pos.x * 12.9898 + pos.y * 78.233 + pos.z * 37.719) * 43758.5453;
+    let h = abs(fract(seed));
+    let t = time_phase + h * 19.73;
+    if (kind == 1u) {
+        // Torch: multi-octave flicker + incandescent warm shift when dimming.
+        let n = (sin(t * 7.3) + sin(t * 13.7 + 1.4) * 0.5 + sin(t * 23.1 + 2.9) * 0.25) / 1.75;
+        let mult = clamp(1.0 + n * 0.14, 0.80, 1.18);
+        let wd = clamp((1.0 - mult) * 1.4, -0.2, 0.35);
+        return vec4<f32>(1.0 + wd * 0.25, 1.0 - wd * 0.18, 1.0 - wd * 0.42, mult);
+    } else if (kind == 0u) {
+        let sway = sin(t * 2.4) * 0.045 + sin(t * 5.1 + 0.8) * 0.02;
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0 + sway);
+    } else if (kind == 2u || kind == 3u) {
+        let pulse = sin(t * 1.85) * 0.11 + sin(t * 3.7 + 0.5) * 0.04;
+        return vec4<f32>(1.0 - pulse * 0.2, 1.0 + pulse * 0.08, 1.0 + pulse * 0.22, 1.0 + pulse);
+    } else if (kind == 4u) {
+        let shim = sin(t * 4.2) * 0.09 + sin(t * 8.9 + 1.7) * 0.04;
+        return vec4<f32>(1.0 + shim * 0.10, 1.0 + shim * 0.05, 1.0 - shim * 0.08, 1.0 + shim);
+    } else if (kind == 5u) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0 + sin(t * 3.1) * 0.13);
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
+
+// Unified Karis/Frostbite smooth windowed inverse-square falloff with emitter-core radius clamping.
 fn point_light_falloff(dist: f32, radius: f32) -> f32 {
     if (radius <= 1e-4 || dist >= radius) {
         return 0.0;
     }
-    let ratio = dist / radius;
-    let s = max(1.0 - ratio, 0.0);
-    let sw = s * s * (3.0 - 2.0 * s);
-    let fade = sw * sw;
-    let norm_d = dist / max(radius * 0.28, 3.0);
-    return fade / (1.0 + norm_d * norm_d);
+    let ratio = clamp(dist / radius, 0.0, 1.0);
+    let r2 = ratio * ratio;
+    let r4 = r2 * r2;
+    let win = max(1.0 - r4, 0.0);
+    let win_c2 = win * win;
+    let r_emit = clamp(radius * 0.085, 0.45, 2.8);
+    let denom = 1.0 + (dist * dist) / (r_emit * r_emit * 4.5);
+    return win_c2 / denom;
+}
+
+// Karis sphere-area-light modified GGX specular microfacet lobe.
+fn eval_point_light_ggx(
+    normal: vec3<f32>,
+    v_to_cam: vec3<f32>,
+    l_dir: vec3<f32>,
+    roughness: f32,
+    emit_rad: f32,
+    dist: f32,
+) -> f32 {
+    let ndl = max(dot(normal, l_dir), 0.0);
+    let ndv = max(dot(normal, v_to_cam), 1e-4);
+    if (ndl <= 0.0) {
+        return 0.0;
+    }
+    let h = normalize(v_to_cam + l_dir);
+    let ndh = max(dot(normal, h), 0.0);
+    let vdh = max(dot(v_to_cam, h), 0.0);
+    let r = clamp(roughness, 0.08, 1.0);
+    let a = r * r;
+    // Sphere-area-light representative roughness broadening (energy-conserving norm).
+    let a_prime = clamp(a + emit_rad / max(2.0 * dist, 1.0), a, 1.0);
+    let a2 = a_prime * a_prime;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d_ggx = a2 / max(PI * denom * denom, 1e-5);
+    let energy_norm = (a * a) / max(a2, 1e-5);
+    let fresnel = 0.04 + 0.96 * pow(clamp(1.0 - vdh, 0.0, 1.0), 5.0);
+    let k = (r + 1.0) * (r + 1.0) * 0.125;
+    let g_v = ndv / max(ndv * (1.0 - k) + k, 1e-4);
+    let g_l = ndl / max(ndl * (1.0 - k) + k, 1e-4);
+    return min(d_ggx * energy_norm * fresnel * g_v * g_l * ndl, 2.5);
 }
 
 // Phase 4: Reproject a world-space hit point into the current frame's 1:1
@@ -1595,9 +1695,13 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
-fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, pl_count: u32) -> vec3<f32> {
+// Shape-aware analytical ray-emitter intersection for reflected lanterns, portals, ring beams, and wing auras.
+fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, pl_count: u32, roughness: f32) -> vec3<f32> {
     var glow_sum = vec3<f32>(0.0);
+    let time_phase = params.point_light_bvh_meta.y;
     let inv_dir = safe_inv_dir(dir);
+    let rough_spread = mix(1.0, 2.35, clamp(roughness, 0.0, 1.0));
+    let rough_energy = mix(1.0, 0.42, clamp(roughness, 0.0, 1.0));
     var stack: array<u32, 8>;
     var stack_len = 0u;
     if (pl_count > 0u && params.point_light_bvh_meta.x > 0.5) {
@@ -1628,23 +1732,38 @@ fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32,
                 if (dot(d_eye, d_eye) < 12.25) {
                     continue;
                 }
+                let ci = params.point_lights_col_int[li];
+                if (ci.w < 0.05) {
+                    continue;
+                }
+                let kind = classify_point_light(pr.w, ci.rgb, ci.w);
                 let to_l = pr.xyz - origin;
                 let t_proj = dot(to_l, dir);
                 if (t_proj <= 0.8 || t_proj >= max_t) {
                     continue;
                 }
-                let d2 = max(dot(to_l, to_l) - t_proj * t_proj, 0.0);
-                let r_core = clamp(pr.w * 0.11, 0.50, 3.2);
+                let closest = origin + dir * t_proj;
+                var delta = closest - pr.xyz;
+                // Shape-space anisotropic stretching: vertical capsules for RingBeam/Portal,
+                // wide horizontal halo disc for FlightAura/mounts, compact orb for Torch/Lantern.
+                if (kind == 2u || kind == 3u) {
+                    let h_stretch = select(2.6, 3.8, kind == 3u);
+                    delta.y = delta.y / h_stretch;
+                } else if (kind == 4u) {
+                    delta.x = delta.x * 0.62;
+                    delta.z = delta.z * 0.62;
+                    delta.y = delta.y * 1.45;
+                }
+                let d2 = dot(delta, delta);
+                let base_core = select(clamp(pr.w * 0.09, 0.42, 2.2), clamp(pr.w * 0.13, 0.65, 3.6), kind == 2u || kind == 3u);
+                let r_core = base_core * rough_spread;
                 let r2_out = r_core * r_core * 6.0;
                 if (d2 < r2_out) {
-                    let ci = params.point_lights_col_int[li];
-                    if (ci.w < 0.05) {
-                        continue;
-                    }
+                    let anim = point_light_anim(pr.xyz, kind, time_phase);
                     let u = clamp(d2 / max(r2_out, 0.1), 0.0, 1.0);
                     let win = 1.0 - u;
-                    let orb = (win * win * win) * exp(-u * 3.5) / (1.0 + t_proj * 0.014);
-                    glow_sum = glow_sum + ci.rgb * (ci.w * orb * 0.28);
+                    let orb = (win * win * win) * exp(-u * 3.2) / (1.0 + t_proj * 0.012);
+                    glow_sum = glow_sum + (ci.rgb * anim.rgb) * (ci.w * anim.a * orb * rough_energy * 0.34);
                 }
             }
         } else {
@@ -1656,7 +1775,80 @@ fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32,
             stack_len = stack_len + 1u;
         }
     }
-    return min(glow_sum, vec3<f32>(2.2));
+    return min(glow_sum, vec3<f32>(2.4));
+}
+
+// Analytical single-scattering volumetric halo integral for lanterns, portals, and wing auras.
+fn eval_point_light_halos(eye: vec3<f32>, view_dir: vec3<f32>, surface_dist: f32, fog_t: f32, pl_count: u32) -> vec3<f32> {
+    if (pl_count == 0u || surface_dist <= 1.2 || params.point_light_bvh_meta.x <= 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let max_t = min(surface_dist, 160.0);
+    let time_phase = params.point_light_bvh_meta.y;
+    let inv_dir = safe_inv_dir(view_dir);
+    let media_density = mix(0.010, 0.032, clamp(fog_t * 1.4, 0.0, 1.0));
+    var halo = vec3<f32>(0.0);
+    var stack: array<u32, 10>;
+    var stack_len = 1u;
+    stack[0] = 0u;
+    loop {
+        if (stack_len == 0u) {
+            break;
+        }
+        stack_len = stack_len - 1u;
+        let node_index = stack[stack_len];
+        let node_min = params.point_light_bvh_min[node_index];
+        let node_max = params.point_light_bvh_max[node_index];
+        if (box_hit(node_min.xyz, node_max.xyz, eye, inv_dir, 0.4, max_t) < 0.0) {
+            continue;
+        }
+        if (node_min.w >= 0.0) {
+            let leaf_count = u32(node_min.w);
+            let leaf_first = u32(node_max.w);
+            for (var offset = 0u; offset < leaf_count; offset = offset + 1u) {
+                let li = point_light_order_at(leaf_first + offset);
+                let pr = params.point_lights_pos_rad[li];
+                if (pr.w < 2.0) {
+                    continue;
+                }
+                let to_l = pr.xyz - eye;
+                let t_proj = clamp(dot(to_l, view_dir), 0.0, max_t);
+                if (t_proj <= 1.2) {
+                    continue;
+                }
+                let closest = eye + view_dir * t_proj;
+                let d2 = dot(closest - pr.xyz, closest - pr.xyz);
+                let halo_r = pr.w * 0.55;
+                if (d2 >= halo_r * halo_r) {
+                    continue;
+                }
+                let ci = params.point_lights_col_int[li];
+                if (ci.w < 0.12) {
+                    continue;
+                }
+                let kind = classify_point_light(pr.w, ci.rgb, ci.w);
+                let anim = point_light_anim(pr.xyz, kind, time_phase);
+                let d = sqrt(max(d2, 0.25));
+                let soften = max(pr.w * 0.09, 0.8);
+                // Closed-form airlight integral approximated along ray segment [0, max_t].
+                let a_start = atan2(-t_proj, d + soften);
+                let a_end = atan2(max_t - t_proj, d + soften);
+                let integral = max(a_end - a_start, 0.0) / (d + soften);
+                let win = 1.0 - clamp(d / halo_r, 0.0, 1.0);
+                let kind_boost = select(1.0, 1.35, kind == 2u || kind == 3u || kind == 4u);
+                let dist_fade = 1.0 / (1.0 + t_proj * 0.028);
+                halo = halo + (ci.rgb * anim.rgb) * (ci.w * anim.a * integral * win * win * media_density * kind_boost * dist_fade);
+            }
+        } else {
+            let left = node_index + 1u;
+            let right = u32(node_max.w);
+            stack[stack_len] = right;
+            stack_len = stack_len + 1u;
+            stack[stack_len] = left;
+            stack_len = stack_len + 1u;
+        }
+    }
+    return min(halo, vec3<f32>(0.65));
 }
 
 // Enhancement #4: High-Precision Micro-Contact Shadows (4-step depth-anchored screen-space ray).
@@ -2203,7 +2395,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 refl_col = sky_col * (fresnel * trim_scale * sky_reflection_scale * (1.0 - fog_t));
             }
             if (bits_lighting && pl_count > 0u && fog_t < 0.92) {
-                let fx_refl = trace_effect_light_reflections(ray_origin, reflect_dir, eff_max_t, pl_count);
+                let fx_refl = trace_effect_light_reflections(ray_origin, reflect_dir, eff_max_t, pl_count, roughness);
                 refl_col = refl_col + fx_refl * (fresnel * trim_scale * (1.0 - fog_t));
             }
             // One deterministic mirror ray is enough for a flat water plane.
@@ -2267,28 +2459,58 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         vec3<f32>(0.05),
                         vec3<f32>(0.94));
                     var gi_pl_direct = vec3<f32>(0.0);
-                    if (bits_lighting && pl_count > 0u) {
-                        let pl_cap = min(pl_count, select(4u, 8u, bounce < 2u));
-                        for (var pli = 0u; pli < pl_cap; pli = pli + 1u) {
-                            let pr = params.point_lights_pos_rad[pli];
-                            let to_pl = pr.xyz - bhit_world;
-                            if (abs(to_pl.x) >= pr.w || abs(to_pl.z) >= pr.w || abs(to_pl.y) >= pr.w) {
+                    if (bits_lighting && pl_count > 0u && params.point_light_bvh_meta.x > 0.5) {
+                        let gi_time = params.point_light_bvh_meta.y;
+                        var gi_stack: array<u32, 12>;
+                        var gi_sp = 1u;
+                        gi_stack[0] = 0u;
+                        var gi_hits = 0u;
+                        let gi_cap = select(6u, 12u, bounce < 2u);
+                        loop {
+                            if (gi_sp == 0u || gi_hits >= gi_cap) {
+                                break;
+                            }
+                            gi_sp = gi_sp - 1u;
+                            let gnode = gi_stack[gi_sp];
+                            let gmin = params.point_light_bvh_min[gnode];
+                            let gmax = params.point_light_bvh_max[gnode];
+                            if (any(bhit_world < gmin.xyz) || any(bhit_world > gmax.xyz)) {
                                 continue;
                             }
-                            let r_ndl = dot(bhit.normal, to_pl);
-                            if (r_ndl <= 0.0) {
-                                continue;
+                            if (gmin.w >= 0.0) {
+                                let lcnt = u32(gmin.w);
+                                let lfirst = u32(gmax.w);
+                                for (var off = 0u; off < lcnt && gi_hits < gi_cap; off = off + 1u) {
+                                    let pli = point_light_order_at(lfirst + off);
+                                    let pr = params.point_lights_pos_rad[pli];
+                                    let to_pl = pr.xyz - bhit_world;
+                                    if (abs(to_pl.x) >= pr.w || abs(to_pl.z) >= pr.w || abs(to_pl.y) >= pr.w) {
+                                        continue;
+                                    }
+                                    let r_ndl = dot(bhit.normal, to_pl);
+                                    if (r_ndl <= 0.0) {
+                                        continue;
+                                    }
+                                    let d2 = dot(to_pl, to_pl);
+                                    if (d2 <= 1e-4 || d2 >= pr.w * pr.w) {
+                                        continue;
+                                    }
+                                    let d_l = sqrt(d2);
+                                    let att = point_light_falloff(d_l, pr.w);
+                                    let ci = params.point_lights_col_int[pli];
+                                    let pkind = classify_point_light(pr.w, ci.rgb, ci.w);
+                                    let anim = point_light_anim(pr.xyz, pkind, gi_time);
+                                    gi_pl_direct = gi_pl_direct + (ci.rgb * anim.rgb) * (ci.w * anim.a * att * (r_ndl / d_l) * 2.25);
+                                    gi_hits = gi_hits + 1u;
+                                }
+                            } else {
+                                gi_stack[gi_sp] = u32(gmax.w);
+                                gi_sp = gi_sp + 1u;
+                                gi_stack[gi_sp] = gnode + 1u;
+                                gi_sp = gi_sp + 1u;
                             }
-                            let d2 = dot(to_pl, to_pl);
-                            if (d2 <= 1e-4 || d2 >= pr.w * pr.w) {
-                                continue;
-                            }
-                            let d_l = sqrt(d2);
-                            let att = point_light_falloff(d_l, pr.w);
-                            let ci = params.point_lights_col_int[pli];
-                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.15);
                         }
-                        gi_pl_direct = min(gi_pl_direct, vec3<f32>(3.2));
+                        gi_pl_direct = min(gi_pl_direct, vec3<f32>(3.4));
                     }
                     let off_in = b_chroma * (
                         params.sun_colour.xyz * (b_ndl * b_shadow * 2.40)
@@ -2384,7 +2606,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     // Sun/moon volumetric shafts and point-light halo spheres are intentionally
     // removed. Point-light illumination still comes from ReSTIR DI below and
     // from the traced point-light reflections, so placed lights stay lit.
-    let point_light_halos = vec3<f32>(0.0);
+    let point_light_halos = select(vec3<f32>(0.0), eval_point_light_halos(params.eye.xyz, view_dir, dist, fog_t, pl_count), bits_lighting && pl_count > 0u);
 
     // Enhancement #18: Water-to-Wall caustic indirect bounce onto bridges, piers & cliffs.
 
@@ -2561,29 +2783,36 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         continue;
                     }
                     let pl_ci = params.point_lights_col_int[li];
-                    let w = pl_ci.w * atten * pl_ndl;
-                    let p_hat = max(luminance(pl_ci.rgb), 0.05) * w;
+                    let pl_kind = classify_point_light(pl_pr.w, pl_ci.rgb, pl_ci.w);
+                    let pl_anim = point_light_anim(pl_pr.xyz, pl_kind, params.point_light_bvh_meta.y);
+                    let eff_col = pl_ci.rgb * pl_anim.rgb;
+                    let eff_int = pl_ci.w * pl_anim.a;
+                    let r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
+                    let spec_lobe = eval_point_light_ggx(pl_normal, -view_dir, l_dir, roughness, r_emit_s, pl_dist);
+                    let w = eff_int * atten * (pl_ndl + spec_lobe * select(0.55, 0.90, is_water));
+                    let arch_boost = select(1.0, 1.25, pl_kind == 2u || pl_kind == 3u || pl_kind == 4u);
+                    let p_hat = max(luminance(eff_col), 0.05) * w * arch_boost;
                     if (p_hat <= 1e-6) {
                         continue;
                     }
                     if (cand_count < 4u) {
                         exact_idxs[cand_count] = li;
                         exact_ws[cand_count] = w;
-                        exact_cols[cand_count] = pl_ci.rgb;
+                        exact_cols[cand_count] = eff_col;
                     }
                     cand_count = cand_count + 1u;
                     res0_wsum = res0_wsum + p_hat;
                     if (next_f32(&state) * res0_wsum <= p_hat) {
                         res0_idx = li;
                         res0_phat = p_hat;
-                        res0_col = pl_ci.rgb;
+                        res0_col = eff_col;
                         res0_w = w;
                     }
                     res1_wsum = res1_wsum + p_hat;
                     if (next_f32(&state) * res1_wsum <= p_hat) {
                         res1_idx = li;
                         res1_phat = p_hat;
-                        res1_col = pl_ci.rgb;
+                        res1_col = eff_col;
                         res1_w = w;
                     }
                 }
@@ -2608,16 +2837,27 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let l_dir = to_l * inv_pl_dist;
                 var pl_vis = 1.0;
                 if (bits_shadows && pl_dist > 1.8 && exact_ws[ci] > 0.025) {
-                    let r_emit = clamp(pl_pr.w * 0.032, 0.16, 1.35);
+                    let pl_ci_s = params.point_lights_col_int[idx];
+                    let pl_kind_s = classify_point_light(pl_pr.w, pl_ci_s.rgb, pl_ci_s.w);
+                    let is_area = pl_pr.w >= 14.0 || pl_kind_s == 2u || pl_kind_s == 3u;
+                    let r_emit = select(clamp(pl_pr.w * 0.038, 0.18, 1.45), clamp(pl_pr.w * 0.12, 0.80, 3.60), is_area);
+                    let y_spread = select(0.0, clamp(pl_pr.w * 0.08, 0.50, 2.60), is_area);
                     let l_onb = orthonormal_basis(l_dir);
-                    let ang = rot_angle + f32(ci) * 2.39996323;
-                    let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(next_f32(&state)));
-                    let j_vec = jitter_pt - ray_origin;
-                    let j_dist = length(j_vec);
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 17u))) {
-                        pl_vis = 0.0;
+                    let area_taps = select(1u, 2u, is_area && dist < 90.0);
+                    var vis_acc = 0.0;
+                    for (var ai = 0u; ai < area_taps; ai = ai + 1u) {
+                        let ang = rot_angle + f32(ci) * 2.39996323 + f32(ai) * 3.14159265;
+                        let rad_s = r_emit * sqrt(next_f32(&state));
+                        let y_off = (next_f32(&state) - 0.5) * 2.0 * y_spread;
+                        let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * rad_s + vec3<f32>(0.0, y_off, 0.0);
+                        let j_vec = jitter_pt - ray_origin;
+                        let j_dist = length(j_vec);
+                        if (j_dist <= self_clear + bias || !occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 17u + ai * 53u))) {
+                            vis_acc = vis_acc + 1.0;
+                        }
                     }
+                    pl_vis = vis_acc / f32(area_taps);
                 }
                 pl_w_total = pl_w_total + exact_ws[ci];
                 pl_w_lit = pl_w_lit + exact_ws[ci] * pl_vis;
@@ -2655,8 +2895,11 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         pl_vis = 0.0;
                     }
                 }
-                let ris_scale = min(r_wsums[ri] / max(r_phats[ri], 1e-6), 8.0) * 0.5;
-                let eff_w = r_ws[ri] * ris_scale;
+                // Balance-heuristic MIS weight with anti-firefly luminance cap.
+                let other_p = select(res0_phat, res1_phat, ri == 0u);
+                let mis_w = r_phats[ri] / max(r_phats[ri] + other_p, 1e-6);
+                let ris_scale = min(r_wsums[ri] / max(r_phats[ri], 1e-6), 6.5) * mis_w;
+                let eff_w = min(r_ws[ri] * ris_scale, 3.2);
                 pl_w_total = pl_w_total + eff_w;
                 pl_w_lit = pl_w_lit + eff_w * pl_vis;
                 pl_debug_lit = pl_debug_lit + r_cols[ri] * (eff_w * pl_vis);
@@ -2670,6 +2913,14 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             point_lighting = point_lighting * (comp / pl_peak);
         }
         point_lighting = min(point_lighting * (1.0 - fog_t), vec3<f32>(2.8));
+        // Chromatic back-lit foliage/blossom subsurface glow (parity with DXR HLSL).
+        let is_green_fol = raster_rgb.g > raster_rgb.b * 1.10 && raster_rgb.g > 0.10;
+        let is_blos_fol = raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.18;
+        if ((is_green_fol || is_blos_fol) && luminance(point_lighting) > 0.04) {
+            let f_tint = select(vec3<f32>(1.10, 0.70, 0.85), vec3<f32>(0.76, 1.08, 0.28), is_green_fol);
+            let sss_dir_boost = select(0.22, 0.36, dot(view_dir, vec3<f32>(0.0, -1.0, 0.0)) > 0.2);
+            sss_light = sss_light + point_lighting * f_tint * sss_dir_boost;
+        }
         if (bits_gi && dist > 8.5 && luminance(point_lighting) > 0.08 && ((id.x + id.y + u32(params.frame.x)) & 7u) == 0u) {
             rc_update(point, pl_normal, dist, point_lighting * 0.55);
         }
