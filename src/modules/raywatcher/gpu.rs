@@ -5367,27 +5367,26 @@ impl RaywatcherGpu {
         // start with 1x1 placeholders and let record() grow them to the real
         // extent. This keeps the PSOs warm without reserving two full-screen
         // volumetric target sets for effects the user may never enable.
-        let (prewarmed_canopy, prewarmed_godrays, prewarmed_water) =
-            std::thread::scope(|scope| {
-                let canopy_h = scope.spawn(|| super::canopy::CanopyFogGpu::new(device, (1, 1), 2));
-                let water_h = scope.spawn(|| {
-                    super::volumetric_water::VolumetricWaterGpu::new(
-                        device,
-                        (1, 1),
-                        super::volumetric_water::WaterQuality::Medium,
-                    )
-                });
-                let godrays = super::godrays::GodRaysGpu::new(
+        let (prewarmed_canopy, prewarmed_godrays, prewarmed_water) = std::thread::scope(|scope| {
+            let canopy_h = scope.spawn(|| super::canopy::CanopyFogGpu::new(device, (1, 1), 2));
+            let water_h = scope.spawn(|| {
+                super::volumetric_water::VolumetricWaterGpu::new(
                     device,
                     (1, 1),
-                    super::godrays::GodRayQuality::Medium,
-                );
-                (
-                    canopy_h.join().expect("canopy precompile worker panicked"),
-                    godrays,
-                    water_h.join().expect("water precompile worker panicked"),
+                    super::volumetric_water::WaterQuality::Medium,
                 )
             });
+            let godrays = super::godrays::GodRaysGpu::new(
+                device,
+                (1, 1),
+                super::godrays::GodRayQuality::Medium,
+            );
+            (
+                canopy_h.join().expect("canopy precompile worker panicked"),
+                godrays,
+                water_h.join().expect("water precompile worker panicked"),
+            )
+        });
         eprintln!(
             "[Raywatcher] Target stage: volumetric prewarm completed; all targets ready in {:.2}s",
             constructor_started.elapsed().as_secs_f32()
