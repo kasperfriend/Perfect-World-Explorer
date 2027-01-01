@@ -1276,14 +1276,14 @@ fn tileable_worley(uvw: vec3<f32>, freq: f32) -> f32 {
                 let fi = max(i32(round(freq)), 1);
                 let ci = vec3<i32>(floor(id + off + vec3<f32>(0.5)));
                 let cell = vec3<f32>(((ci % vec3<i32>(fi)) + vec3<i32>(fi)) % vec3<i32>(fi));
-                let rnd = hash3(cell);
+                let rnd = hash3(cell) * 0.78 + vec3<f32>(0.11);
                 let diff = off + rnd - f;
                 min_d = min(min_d, dot(diff, diff));
             }
         }
     }
-    // Squared-distance dome profile: puffy rounded cauliflower crowns with steep sharp crevices between cells.
-    return saturate(1.0 - min_d * 1.48);
+    // Convex spherical dome profile: tightly packed rounded bulbs with crisp V-notch valleys at cell seams.
+    return saturate(1.0 - min_d * 1.55);
 }
 
 fn tileable_cell_hash(id: vec3<f32>, off: vec3<f32>, freq: f32) -> f32 {
@@ -1326,9 +1326,9 @@ fn bake_shape(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w1 = tileable_worley(uvw, 4.0);
     let w2 = tileable_worley(uvw, 8.0);
     let w3 = tileable_worley(uvw, 16.0);
-    let worley_fbm = w1 * 0.625 + w2 * 0.25 + w3 * 0.125;
-    // Clustered Perlin-Worley cauliflower bank mass: multiple bumpy crowns fused into cohesive bunches.
-    let perlin_worley = saturate(pf * 0.56 + worley_fbm * 0.68 - 0.18);
+    let worley_fbm = w1 * 0.56 + w2 * 0.28 + w3 * 0.16;
+    // Pure convex multi-octave cauliflower bank mass fused with broad Perlin envelope (no flat blobs).
+    let perlin_worley = saturate(pf * 0.42 + worley_fbm * 0.72 - 0.10);
     textureStore(out_3d, vec3<i32>(gid), clamp(vec4<f32>(perlin_worley, w1, w2, w3), vec4<f32>(0.0), vec4<f32>(1.0)));
 }
 
@@ -1480,35 +1480,33 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let twist = (warp_s.rgb - vec3<f32>(0.5)) * 0.26;
     let s = textureSampleLevel(shape_tex, linear_samp, base_uv + twist, 0.0);
     let s2 = textureSampleLevel(shape_tex, linear_samp, base_uv * 1.85 - twist.brg * 0.90 + vec3<f32>(0.11, 0.53, 0.29), 0.0);
-    // Start from the connected Perlin-Worley bank mass (s.r) and stack multi-scale cauliflower crowns on top.
-    let bank_mass = s.r;
-    let crowns = saturate(max(s.g * 1.08, s2.b * 1.04) * 0.72 + s.b * 0.28);
-    let sub_seam = 1.0 - smoothstep(0.10, 0.52, abs(s.g - s2.b));
-    let cluster = saturate(mix(bank_mass, crowns, 0.62) - sub_seam * (1.0 - s2.a) * 0.24);
-    let turret_h = h_grad * (0.68 + 0.58 * max(bank_mass, crowns * 0.85));
-    let env = local_cov * turret_h * 1.52;
-    var base = saturate(env - (1.0 - cluster) * 0.92);
-    base = max(base - 0.048, 0.0) * (1.0 / 0.952);
+    // Convex additive Worley displacement across 3 harmonic octaves (carves crisp V-notch cauliflower creases).
+    let b1 = s.g;
+    let b2 = s2.b;
+    let b3 = s.a;
+    let domes = max(b1 * 0.96, max(b2 * 0.90, b3 * 0.78));
+    let billow = b1 * 0.54 + b2 * 0.30 + b3 * 0.16;
+    let cauli = saturate(mix(billow, domes, 0.52));
+    let bank_mass = mix(s.r, cauli, 0.64);
+    let turret_h = h_grad * (0.68 + 0.56 * max(s.r, b1 * 0.88));
+    let env = local_cov * turret_h * 1.48;
+    // Push convex cauliflower bulbs outward from the connected bank mass (zero isolated spheres).
+    var base = saturate(env + (bank_mass - 0.52) * 1.18 - 0.06);
     if (base <= 0.004) { return 0.0; }
 
-    // Dual-frequency floret erosion carves sharp packed cauliflower bumps across BOTH rims and sunlit faces.
+    // Velvety convex micro-bulb relief on outer shell (no spiky static noise erosion).
     let safe_df = saturate(detail_fade);
-    if (safe_df > 0.01 && base > 0.006) {
-        let d_warp = (s2.brg - vec3<f32>(0.5)) * 0.22;
-        let d_pos = pos + shear * 1.06 + vec3<f32>(drift.x * 1.15, time * wind * 0.7, drift.y * 1.15);
-        let d1 = textureSampleLevel(detail_tex, linear_samp, d_pos * 0.00145 + d_warp, 0.0);
-        let d2 = textureSampleLevel(detail_tex, linear_samp, d_pos * 0.00320 - d_warp.gbr * 0.8, 0.0);
-        let head = saturate(max(d1.r, d1.g * 0.90) - (1.0 - smoothstep(0.08, 0.48, abs(d1.r - d1.g))) * 0.22);
-        let floret = saturate(d2.r * 0.55 + d2.g * 0.30 + d2.b * 0.15);
-        let puff = saturate(head * 0.62 + floret * 0.38);
-        // Erode outer 85% of the shell so visible faces break into tight crisp cauliflower knots, not smooth balloons.
-        let erode_mask = (1.0 - smoothstep(0.42, 0.95, base)) * smoothstep(0.006, 0.06, base);
-        base = saturate(base - (1.0 - puff) * 0.42 * safe_df * erode_mask);
+    if (safe_df > 0.01 && base > 0.008) {
+        let d_pos = pos + shear * 1.04 + vec3<f32>(drift.x * 1.12, time * wind * 0.6, drift.y * 1.12);
+        let d1 = textureSampleLevel(detail_tex, linear_samp, d_pos * 0.00142, 0.0);
+        let floret = saturate(d1.r * 0.56 + d1.g * 0.30 + d1.b * 0.14);
+        let shell_mask = (1.0 - smoothstep(0.38, 0.90, base)) * smoothstep(0.008, 0.07, base);
+        base = saturate(base + (floret - 0.46) * 0.28 * safe_df * shell_mask);
     }
 
-    // Crisp opaque cumulonimbus shell prevents sky or distant terrain from bleeding through.
-    let crisp = smoothstep(0.025, 0.095, base);
-    return crisp * base * u.layer.w * 0.27;
+    // Crisp velvety cumulonimbus silhouette prevents sky or distant terrain bleeding through.
+    let crisp = smoothstep(0.03, 0.12, base);
+    return crisp * base * u.layer.w * 0.26;
 }
 
 // Upper altocumulus / cirrocumulus volumetric deck (independent wind shear & altitude).
@@ -1720,7 +1718,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var bump_relief = 1.0;
         if (detail_fade > 0.05 && transmittance > 0.08) {
             let bump_d = sample_cloud_density(pos + sun_dir * 32.0, eye.xz, detail_fade * 0.75);
-            bump_relief = clamp(1.0 + (density - bump_d) * 16.5, 0.38, 1.68);
+            bump_relief = clamp(1.0 + (density - bump_d) * 12.5, 0.42, 1.54);
         }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
