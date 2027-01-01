@@ -2597,7 +2597,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                                             bpl_vis = 0.0;
                                         }
                                     }
-                                    gi_pl_direct = gi_pl_direct + (ci.rgb * anim.rgb) * (ci.w * anim.a * att * (r_ndl / d_l) * bpl_vis * 2.25);
+                                    gi_pl_direct = gi_pl_direct + (ci.rgb * anim.rgb) * (ci.w * anim.a * att * (r_ndl / d_l) * bpl_vis * 3.05);
                                     gi_hits = gi_hits + 1u;
                                 }
                             } else {
@@ -3051,7 +3051,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 pl_w_lit = pl_w_lit + exact_ws[ci] * pl_vis;
                 pl_debug_lit = pl_debug_lit + exact_cols[ci] * (exact_ws[ci] * pl_vis);
                 pl_debug_shadow = pl_debug_shadow + exact_ws[ci] * (1.0 - pl_vis);
-                point_lighting = point_lighting + exact_cols[ci] * (exact_ws[ci] * pl_vis * 2.4);
+                point_lighting = point_lighting + exact_cols[ci] * (exact_ws[ci] * pl_vis * 3.25);
             }
         } else if (cand_count > 8u) {
             var r_idxs = array<u32, 2>(res0_idx, res1_idx);
@@ -3114,13 +3114,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 pl_w_lit = pl_w_lit + eff_w * pl_vis;
                 pl_debug_lit = pl_debug_lit + r_cols[ri] * (eff_w * pl_vis);
                 pl_debug_shadow = pl_debug_shadow + eff_w * (1.0 - pl_vis);
-                point_lighting = point_lighting + r_cols[ri] * (eff_w * pl_vis * 2.4);
+                point_lighting = point_lighting + r_cols[ri] * (eff_w * pl_vis * 3.25);
             }
         }
         let pl_peak = max(point_lighting.r, max(point_lighting.g, point_lighting.b));
-        if (pl_peak > 1.25) {
-            let comp = 1.25 + (pl_peak - 1.25) / (1.0 + (pl_peak - 1.25) * 0.68);
-            let desat = clamp((pl_peak - 1.25) * 0.22, 0.0, 0.42);
+        if (pl_peak > 1.65) {
+            let comp = 1.65 + (pl_peak - 1.65) / (1.0 + (pl_peak - 1.65) * 0.68);
+            let desat = clamp((pl_peak - 1.65) * 0.22, 0.0, 0.36);
             let l_avg = dot(point_lighting, vec3<f32>(0.2126, 0.7152, 0.0722));
             point_lighting = mix(point_lighting, vec3<f32>(l_avg), desat) * (comp / pl_peak);
         }
@@ -3128,7 +3128,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         let is_fol_tint = (raster_rgb.g > raster_rgb.b * 1.08 && raster_rgb.g > 0.08)
             || (raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.16);
         let surf_tint = mix(vec3<f32>(1.0), clamp(raster_rgb * 2.0, vec3<f32>(0.38), vec3<f32>(1.28)), select(0.24, 0.08, is_fol_tint));
-        point_lighting = min(point_lighting * surf_tint * (1.0 - fog_t), vec3<f32>(2.8));
+        point_lighting = min(point_lighting * surf_tint * (1.0 - fog_t), vec3<f32>(3.6));
         // Chromatic back-lit foliage/blossom subsurface glow (parity with DXR HLSL).
         let is_green_fol = raster_rgb.g > raster_rgb.b * 1.10 && raster_rgb.g > 0.10;
         let is_blos_fol = raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.18;
