@@ -92,6 +92,80 @@ pub const SIM_WORLD_SIZE: f32 = 96.0;
 pub const SIM_TEXEL_WORLD: f32 = SIM_WORLD_SIZE / SIM_SIZE as f32;
 pub const MAX_IMPULSES: usize = 8;
 
+/// GodotOceanWaves 1:1 FFT ocean simulation constants (respecting wgpu default 256-thread limit).
+const FFT_MAP_SIZE: u32 = 128;
+const FFT_STAGES: u32 = 7;
+const FFT_CASCADES: u32 = 3;
+const FFT_SPECTRA: u32 = 4;
+const FFT_DEPTH: f32 = 20.0;
+const FFT_G: f32 = 9.81;
+
+#[derive(Clone, Copy)]
+struct FftCascadeConfig {
+    tile_x: f32,
+    tile_y: f32,
+    wind_speed: f32,
+    fetch_km: f32,
+    swell: f32,
+    spread: f32,
+    detail: f32,
+    whitecap: f32,
+    foam_amount: f32,
+    seed: [i32; 2],
+    wind_angle: f32,
+}
+
+/// Exact default cascades from GodotOceanWaves main.tscn (88, 57, 16 m tiles).
+const FFT_CASCADE_CONFIGS: [FftCascadeConfig; FFT_CASCADES as usize] = [
+    FftCascadeConfig {
+        tile_x: 88.0,
+        tile_y: 88.0,
+        wind_speed: 10.0,
+        fetch_km: 150.0,
+        swell: 0.8,
+        spread: 0.2,
+        detail: 1.0,
+        whitecap: 0.5,
+        foam_amount: 8.0,
+        seed: [1234, 5678],
+        wind_angle: 0.4126,
+    },
+    FftCascadeConfig {
+        tile_x: 57.0,
+        tile_y: 57.0,
+        wind_speed: 5.0,
+        fetch_km: 150.0,
+        swell: 0.8,
+        spread: 0.4,
+        detail: 1.0,
+        whitecap: 0.5,
+        foam_amount: 0.0,
+        seed: [-4321, 8765],
+        wind_angle: 0.4126,
+    },
+    FftCascadeConfig {
+        tile_x: 16.0,
+        tile_y: 16.0,
+        wind_speed: 20.0,
+        fetch_km: 550.0,
+        swell: 0.8,
+        spread: 0.4,
+        detail: 1.0,
+        whitecap: 0.25,
+        foam_amount: 3.0,
+        seed: [9876, -2468],
+        wind_angle: 0.4126,
+    },
+];
+
+fn jonswap_alpha(wind_speed: f32, fetch_m: f32) -> f32 {
+    0.076 * (wind_speed * wind_speed / (fetch_m * FFT_G)).powf(0.22)
+}
+
+fn jonswap_peak_omega(wind_speed: f32, fetch_m: f32) -> f32 {
+    22.0 * (FFT_G * FFT_G / (wind_speed * fetch_m)).powf(1.0 / 3.0)
+}
+
 /// One interactive splash or wake impulse injected into the GPU wave simulation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WaterImpulse {
@@ -201,6 +275,21 @@ mod gpu {
         water_heights: [[f32; 4]; 4],
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct FftUniforms {
+        /// `x` seed.x, `y` seed.y, `z` cascade_index, `w` reserved
+        seed_and_cascade: [i32; 4],
+        /// `x` tile_x, `y` tile_y, `z` depth, `w` time
+        tile_depth_time: [f32; 4],
+        /// `x` alpha, `y` peak_frequency, `z` wind_speed, `w` wind_angle
+        spectrum: [f32; 4],
+        /// `x` swell, `y` detail, `z` spread, `w` reserved
+        shape: [f32; 4],
+        /// `x` whitecap, `y` foam_grow_rate, `z` foam_decay_rate, `w` reserved
+        foam: [f32; 4],
+    }
+
     struct OpticalTarget {
         extent: (u32, u32),
         _tex: wgpu::Texture,
@@ -252,6 +341,26 @@ mod gpu {
         composite_layout: wgpu::BindGroupLayout,
         composite_module: wgpu::ShaderModule,
         composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+
+        fft_initialized: bool,
+        fft_uniforms: [wgpu::Buffer; FFT_CASCADES as usize],
+        fft_butterfly_pipeline: wgpu::ComputePipeline,
+        fft_butterfly_bg: wgpu::BindGroup,
+        fft_spectrum_pipeline: wgpu::ComputePipeline,
+        fft_spectrum_bgs: [wgpu::BindGroup; FFT_CASCADES as usize],
+        fft_modulate_pipeline: wgpu::ComputePipeline,
+        fft_modulate_bgs: [wgpu::BindGroup; FFT_CASCADES as usize],
+        fft_compute_pipeline: wgpu::ComputePipeline,
+        fft_compute_bgs: [wgpu::BindGroup; FFT_CASCADES as usize],
+        fft_transpose_pipeline: wgpu::ComputePipeline,
+        fft_transpose_bgs: [wgpu::BindGroup; FFT_CASCADES as usize],
+        fft_unpack_pipeline: wgpu::ComputePipeline,
+        fft_unpack_bgs: [wgpu::BindGroup; FFT_CASCADES as usize],
+        _fft_disp_tex: wgpu::Texture,
+        fft_disp_view: wgpu::TextureView,
+        _fft_norm_tex: wgpu::Texture,
+        fft_norm_view: wgpu::TextureView,
+        fft_sampler: wgpu::Sampler,
 
         sampler: wgpu::Sampler,
         target: OpticalTarget,
@@ -461,6 +570,32 @@ mod gpu {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 11,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
             let shade_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -505,6 +640,297 @@ mod gpu {
                     ],
                 });
 
+            // --- GodotOceanWaves 1:1 Stockham FFT Ocean Cascade Setup ---
+            let map_px = (FFT_MAP_SIZE * FFT_MAP_SIZE) as u64;
+            let butterfly_bytes = (FFT_STAGES as u64) * (FFT_MAP_SIZE as u64) * 16;
+            let spectrum_bytes = (FFT_CASCADES as u64) * map_px * 16;
+            let fft_bytes = (FFT_CASCADES as u64) * map_px * (FFT_SPECTRA as u64) * 2 * 8;
+            let foam_bytes = (FFT_CASCADES as u64) * map_px * 4;
+
+            let butterfly_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("raywatcher fft butterfly"),
+                size: butterfly_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let spectrum_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("raywatcher fft spectrum"),
+                size: spectrum_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let fft_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("raywatcher fft data"),
+                size: fft_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let foam_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("raywatcher fft foam"),
+                size: foam_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let make_fft_tex = |label: &str| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: FFT_MAP_SIZE,
+                        height: FFT_MAP_SIZE,
+                        depth_or_array_layers: FFT_CASCADES,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            };
+            let fft_disp_tex = make_fft_tex("raywatcher fft displacement");
+            let fft_norm_tex = make_fft_tex("raywatcher fft normal");
+            let fft_disp_view = fft_disp_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let fft_norm_view = fft_norm_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let fft_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("raywatcher fft repeat sampler"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            });
+            let fft_uniforms: [wgpu::Buffer; FFT_CASCADES as usize] = std::array::from_fn(|i| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(if i == 0 {
+                        "raywatcher fft uniforms 0"
+                    } else if i == 1 {
+                        "raywatcher fft uniforms 1"
+                    } else {
+                        "raywatcher fft uniforms 2"
+                    }),
+                    size: std::mem::size_of::<FftUniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+
+            let ubo_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+            let sbuf_entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+            let stex_arr_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                },
+                count: None,
+            };
+
+            let make_comp = |label: &str, wgsl: &str, layout: &wgpu::BindGroupLayout| {
+                let module = super::super::shader_cache::create_shader_module(device, label, wgsl);
+                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &[Some(layout)],
+                    immediate_size: 0,
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pl),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: pipeline_cache.as_ref(),
+                })
+            };
+
+            let bf_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raywatcher fft butterfly layout"),
+                entries: &[sbuf_entry(0, false)],
+            });
+            let fft_butterfly_pipeline =
+                make_comp("raywatcher fft butterfly", FFT_BUTTERFLY_SHADER, &bf_layout);
+            let fft_butterfly_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher fft butterfly bg"),
+                layout: &bf_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: butterfly_buf.as_entire_binding(),
+                }],
+            });
+
+            let spec_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raywatcher fft spectrum layout"),
+                entries: &[ubo_entry(0), sbuf_entry(1, false)],
+            });
+            let fft_spectrum_pipeline =
+                make_comp("raywatcher fft spectrum", FFT_SPECTRUM_SHADER, &spec_layout);
+            let fft_spectrum_bgs: [wgpu::BindGroup; FFT_CASCADES as usize] =
+                std::array::from_fn(|i| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("raywatcher fft spectrum bg"),
+                        layout: &spec_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: fft_uniforms[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: spectrum_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+                });
+
+            let mod_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raywatcher fft modulate layout"),
+                entries: &[ubo_entry(0), sbuf_entry(1, true), sbuf_entry(2, false)],
+            });
+            let fft_modulate_pipeline =
+                make_comp("raywatcher fft modulate", FFT_MODULATE_SHADER, &mod_layout);
+            let fft_modulate_bgs: [wgpu::BindGroup; FFT_CASCADES as usize] =
+                std::array::from_fn(|i| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("raywatcher fft modulate bg"),
+                        layout: &mod_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: fft_uniforms[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: spectrum_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: fft_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+                });
+
+            let fft_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raywatcher fft compute layout"),
+                entries: &[ubo_entry(0), sbuf_entry(1, true), sbuf_entry(2, false)],
+            });
+            let fft_compute_pipeline =
+                make_comp("raywatcher fft compute", FFT_COMPUTE_SHADER, &fft_layout);
+            let fft_transpose_pipeline =
+                make_comp("raywatcher fft transpose", FFT_TRANSPOSE_SHADER, &fft_layout);
+            let fft_compute_bgs: [wgpu::BindGroup; FFT_CASCADES as usize] =
+                std::array::from_fn(|i| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("raywatcher fft compute bg"),
+                        layout: &fft_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: fft_uniforms[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: butterfly_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: fft_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+                });
+            let fft_transpose_bgs: [wgpu::BindGroup; FFT_CASCADES as usize] =
+                std::array::from_fn(|i| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("raywatcher fft transpose bg"),
+                        layout: &fft_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: fft_uniforms[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: butterfly_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: fft_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+                });
+
+            let unpack_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raywatcher fft unpack layout"),
+                entries: &[
+                    ubo_entry(0),
+                    sbuf_entry(1, true),
+                    sbuf_entry(2, false),
+                    stex_arr_entry(3),
+                    stex_arr_entry(4),
+                ],
+            });
+            let fft_unpack_pipeline =
+                make_comp("raywatcher fft unpack", FFT_UNPACK_SHADER, &unpack_layout);
+            let fft_unpack_bgs: [wgpu::BindGroup; FFT_CASCADES as usize] =
+                std::array::from_fn(|i| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("raywatcher fft unpack bg"),
+                        layout: &unpack_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: fft_uniforms[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: fft_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: foam_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&fft_disp_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(&fft_norm_view),
+                            },
+                        ],
+                    })
+                });
+
             super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
 
             let target_extent = resolution_extent(render_extent, quality);
@@ -525,6 +951,25 @@ mod gpu {
                 composite_layout,
                 composite_module,
                 composite_pipelines: Vec::new(),
+                fft_initialized: false,
+                fft_uniforms,
+                fft_butterfly_pipeline,
+                fft_butterfly_bg,
+                fft_spectrum_pipeline,
+                fft_spectrum_bgs,
+                fft_modulate_pipeline,
+                fft_modulate_bgs,
+                fft_compute_pipeline,
+                fft_compute_bgs,
+                fft_transpose_pipeline,
+                fft_transpose_bgs,
+                fft_unpack_pipeline,
+                fft_unpack_bgs,
+                _fft_disp_tex: fft_disp_tex,
+                fft_disp_view,
+                _fft_norm_tex: fft_norm_tex,
+                fft_norm_view,
+                fft_sampler,
                 sampler,
                 target: OpticalTarget::new(device, target_extent),
                 quality,
@@ -962,14 +1407,89 @@ mod gpu {
                             cloud_weather_view.unwrap_or(&self.sim_views[write_idx]),
                         ),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&self.fft_disp_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&self.fft_norm_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::Sampler(&self.fft_sampler),
+                    },
                 ],
             });
+
+            // Write per-cascade GodotOceanWaves uniforms (PI * i offset avoids interference).
+            let fft_dt = 1.0_f32 / 60.0_f32;
+            for (ci, cfg) in FFT_CASCADE_CONFIGS.iter().enumerate() {
+                let fetch_m = cfg.fetch_km * 1000.0;
+                let fft_u = FftUniforms {
+                    seed_and_cascade: [cfg.seed[0], cfg.seed[1], ci as i32, 0],
+                    tile_depth_time: [
+                        cfg.tile_x,
+                        cfg.tile_y,
+                        FFT_DEPTH,
+                        self.time_seconds + 120.0 + std::f32::consts::PI * (ci as f32),
+                    ],
+                    spectrum: [
+                        jonswap_alpha(cfg.wind_speed, fetch_m),
+                        jonswap_peak_omega(cfg.wind_speed, fetch_m),
+                        cfg.wind_speed,
+                        cfg.wind_angle,
+                    ],
+                    shape: [cfg.swell, cfg.detail, cfg.spread, 0.0],
+                    foam: [
+                        cfg.whitecap,
+                        fft_dt * cfg.foam_amount * 7.5,
+                        fft_dt * (10.0 - cfg.foam_amount).max(0.5) * 1.15,
+                        0.0,
+                    ],
+                };
+                queue.write_buffer(&self.fft_uniforms[ci], 0, bytemuck::bytes_of(&fft_u));
+            }
 
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("raywatcher volumetric water pass"),
                     timestamp_writes: None,
                 });
+                if !self.fft_initialized {
+                    pass.set_pipeline(&self.fft_butterfly_pipeline);
+                    pass.set_bind_group(0, &self.fft_butterfly_bg, &[]);
+                    pass.dispatch_workgroups(FFT_MAP_SIZE / 2 / 64, FFT_STAGES, 1);
+
+                    pass.set_pipeline(&self.fft_spectrum_pipeline);
+                    for ci in 0..FFT_CASCADES as usize {
+                        pass.set_bind_group(0, &self.fft_spectrum_bgs[ci], &[]);
+                        pass.dispatch_workgroups(FFT_MAP_SIZE / 16, FFT_MAP_SIZE / 16, 1);
+                    }
+                    self.fft_initialized = true;
+                }
+                for ci in 0..FFT_CASCADES as usize {
+                    pass.set_pipeline(&self.fft_modulate_pipeline);
+                    pass.set_bind_group(0, &self.fft_modulate_bgs[ci], &[]);
+                    pass.dispatch_workgroups(FFT_MAP_SIZE / 16, FFT_MAP_SIZE / 16, 1);
+
+                    pass.set_pipeline(&self.fft_compute_pipeline);
+                    pass.set_bind_group(0, &self.fft_compute_bgs[ci], &[]);
+                    pass.dispatch_workgroups(1, FFT_MAP_SIZE, FFT_SPECTRA);
+
+                    pass.set_pipeline(&self.fft_transpose_pipeline);
+                    pass.set_bind_group(0, &self.fft_transpose_bgs[ci], &[]);
+                    pass.dispatch_workgroups(FFT_MAP_SIZE / 16, FFT_MAP_SIZE / 16, FFT_SPECTRA);
+
+                    pass.set_pipeline(&self.fft_compute_pipeline);
+                    pass.set_bind_group(0, &self.fft_compute_bgs[ci], &[]);
+                    pass.dispatch_workgroups(1, FFT_MAP_SIZE, FFT_SPECTRA);
+
+                    pass.set_pipeline(&self.fft_unpack_pipeline);
+                    pass.set_bind_group(0, &self.fft_unpack_bgs[ci], &[]);
+                    pass.dispatch_workgroups(FFT_MAP_SIZE / 16, FFT_MAP_SIZE / 16, 1);
+                }
+
                 pass.set_pipeline(&self.sim_pipeline);
                 pass.set_bind_group(0, &sim_bg, &[]);
                 if SIM_SIZE >= 8 {
@@ -1232,6 +1752,386 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+    pub(crate) const FFT_BUTTERFLY_SHADER: &str = r#"
+const PI: f32 = 3.141592653589793;
+const MAP_SIZE: u32 = 128u;
+
+@group(0) @binding(0) var<storage, read_write> butterfly: array<vec4<f32>>;
+
+fn exp_complex(x: f32) -> vec2<f32> {
+    return vec2<f32>(cos(x), sin(x));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let col = gid.x;
+    let stage = gid.y;
+    let stride = 1u << stage;
+    let mid = MAP_SIZE >> (stage + 1u);
+    let i = col >> stage;
+    let j = col % stride;
+
+    let twiddle = exp_complex((PI / f32(stride)) * f32(j));
+    let r0 = stride * (i + 0u) + j;
+    let r1 = stride * (i + mid) + j;
+    let w0 = stride * (2u * i + 0u) + j;
+    let w1 = stride * (2u * i + 1u) + j;
+
+    let read_idx = vec2<f32>(bitcast<f32>(r0), bitcast<f32>(r1));
+    butterfly[stage * MAP_SIZE + w0] = vec4<f32>(read_idx, twiddle);
+    butterfly[stage * MAP_SIZE + w1] = vec4<f32>(read_idx, -twiddle);
+}
+"#;
+
+    pub(crate) const FFT_SPECTRUM_SHADER: &str = r#"
+const PI: f32 = 3.141592653589793;
+const G: f32 = 9.81;
+const MAP_SIZE: u32 = 128u;
+
+struct FftUniforms {
+    seed_and_cascade: vec4<i32>,
+    tile_depth_time: vec4<f32>,
+    spectrum: vec4<f32>,
+    shape: vec4<f32>,
+    foam: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: FftUniforms;
+@group(0) @binding(1) var<storage, read_write> out_spectrum: array<vec4<f32>>;
+
+fn hash2(x: vec2<u32>) -> vec2<f32> {
+    var h32 = x.y + 374761393u + x.x * 3266489917u;
+    h32 = 2246822519u * (h32 ^ (h32 >> 15u));
+    h32 = 3266489917u * (h32 ^ (h32 >> 13u));
+    let n = h32 ^ (h32 >> 16u);
+    let rz = vec2<u32>(n, n * 48271u);
+    let m = (rz >> vec2<u32>(1u)) & vec2<u32>(0x7FFFFFFFu);
+    return vec2<f32>(f32(m.x), f32(m.y)) / f32(0x7FFFFFFFu);
+}
+
+fn gaussian(x: vec2<f32>) -> vec2<f32> {
+    let r = sqrt(-2.0 * log(max(x.x, 1e-6)));
+    let theta = 2.0 * PI * x.y;
+    return vec2<f32>(r * cos(theta), r * sin(theta));
+}
+
+fn conj_complex(x: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(x.x, -x.y);
+}
+
+fn dispersion_relation(k: f32, depth: f32) -> vec2<f32> {
+    let a = min(k * depth, 20.0);
+    let b = tanh(a);
+    let w = sqrt(max(G * k * b, 1e-8));
+    let dw = 0.5 * G * (b + a * (1.0 - b * b)) / w;
+    return vec2<f32>(w, dw);
+}
+
+fn longuet_higgins_norm(s: f32) -> f32 {
+    let a = sqrt(max(s, 1e-6));
+    if (s < 0.4) {
+        return (0.5 / PI) + s * (0.220636 + s * (-0.109 + s * 0.090));
+    }
+    return inverseSqrt(PI) * (a * 0.5 + (1.0 / a) * 0.0625);
+}
+
+fn hasselmann_spread(w: f32, w_p: f32, wind_speed: f32, angle: f32, swell: f32, theta: f32) -> f32 {
+    let p = w / max(w_p, 1e-5);
+    let s = select(
+        9.77 * pow(max(abs(p), 1e-5), -2.33 - 1.45 * (wind_speed * w_p / G - 1.17)),
+        6.97 * pow(max(abs(p), 1e-5), 4.06),
+        w <= w_p,
+    );
+    let s_xi = 16.0 * tanh(min(w_p / max(w, 1e-5), 20.0)) * swell * swell;
+    let total_s = max(s + s_xi, 0.0);
+    let c = max(abs(cos((theta - angle) * 0.5)), 1e-5);
+    return longuet_higgins_norm(total_s) * pow(c, 2.0 * total_s);
+}
+
+fn tma_spectrum(w: f32, w_p: f32, alpha: f32, depth: f32) -> f32 {
+    let beta = 1.25;
+    let gamma = 3.3;
+    let sigma = select(0.09, 0.07, w <= w_p);
+    let diff = w - w_p;
+    let r = exp(-(diff * diff) / max(2.0 * sigma * sigma * w_p * w_p, 1e-8));
+    let wp_w = w_p / max(w, 1e-5);
+    let jonswap = (alpha * G * G) / max(pow(max(w, 1e-4), 5.0), 1e-8)
+        * exp(-beta * min(pow(wp_w, 4.0), 40.0))
+        * pow(gamma, r);
+    let w_h = min(w * sqrt(max(depth / G, 1e-5)), 2.0);
+    let kita = select(
+        1.0 - 0.5 * (2.0 - w_h) * (2.0 - w_h),
+        0.5 * w_h * w_h,
+        w_h <= 1.0,
+    );
+    return max(jonswap * kita, 0.0);
+}
+
+fn get_amp(id: vec2<i32>) -> vec2<f32> {
+    let tile = max(u.tile_depth_time.xy, vec2<f32>(1.0));
+    let depth = max(u.tile_depth_time.z, 0.5);
+    let alpha = u.spectrum.x;
+    let w_p = u.spectrum.y;
+    let wind_speed = u.spectrum.z;
+    let wind_angle = u.spectrum.w;
+    let swell = u.shape.x;
+    let detail = u.shape.y;
+    let spread = u.shape.z;
+
+    let dk = (2.0 * PI) / tile;
+    let half = f32(MAP_SIZE) * 0.5;
+    let k_vec = (vec2<f32>(f32(id.x), f32(id.y)) - vec2<f32>(half)) * dk;
+    let k = length(k_vec) + 1e-6;
+    let theta = atan2(k_vec.x, k_vec.y);
+
+    let disp = dispersion_relation(k, depth);
+    let w = disp.x;
+    let w_norm = disp.y / k * dk.x * dk.y;
+    let s = tma_spectrum(w, w_p, alpha, depth);
+    let d_dir = mix(
+        0.5 / PI,
+        hasselmann_spread(w, w_p, wind_speed, wind_angle, swell, theta),
+        1.0 - spread,
+    ) * exp(-(1.0 - detail) * (1.0 - detail) * k * k);
+    let sx = bitcast<u32>(id.x + u.seed_and_cascade.x);
+    let sy = bitcast<u32>(id.y + u.seed_and_cascade.y);
+    return gaussian(hash2(vec2<u32>(sx, sy))) * sqrt(max(2.0 * s * d_dir * w_norm, 0.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= MAP_SIZE || gid.y >= MAP_SIZE) { return; }
+    let ci = u32(u.seed_and_cascade.z);
+    let id0 = vec2<i32>(i32(gid.x), i32(gid.y));
+    let id1 = vec2<i32>(
+        i32((MAP_SIZE - gid.x) % MAP_SIZE),
+        i32((MAP_SIZE - gid.y) % MAP_SIZE),
+    );
+    let idx = ci * MAP_SIZE * MAP_SIZE + gid.y * MAP_SIZE + gid.x;
+    out_spectrum[idx] = vec4<f32>(get_amp(id0), conj_complex(get_amp(id1)));
+}
+"#;
+
+    pub(crate) const FFT_MODULATE_SHADER: &str = r#"
+const PI: f32 = 3.141592653589793;
+const G: f32 = 9.81;
+const MAP_SIZE: u32 = 128u;
+const NUM_SPECTRA: u32 = 4u;
+
+struct FftUniforms {
+    seed_and_cascade: vec4<i32>,
+    tile_depth_time: vec4<f32>,
+    spectrum: vec4<f32>,
+    shape: vec4<f32>,
+    foam: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: FftUniforms;
+@group(0) @binding(1) var<storage, read> in_spectrum: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> fft_data: array<vec2<f32>>;
+
+fn exp_complex(x: f32) -> vec2<f32> {
+    return vec2<f32>(cos(x), sin(x));
+}
+
+fn mul_complex(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+fn conj_complex(x: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(x.x, -x.y);
+}
+
+fn dispersion(k: f32, depth: f32) -> f32 {
+    return sqrt(max(G * k * tanh(min(k * depth, 20.0)), 0.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= MAP_SIZE || gid.y >= MAP_SIZE) { return; }
+    let ci = u32(u.seed_and_cascade.z);
+    let tile = max(u.tile_depth_time.xy, vec2<f32>(1.0));
+    let depth = max(u.tile_depth_time.z, 0.5);
+    let time = u.tile_depth_time.w;
+
+    let half = f32(MAP_SIZE) * 0.5;
+    let k_vec = (vec2<f32>(f32(gid.x), f32(gid.y)) - vec2<f32>(half)) * (2.0 * PI) / tile;
+    let k = length(k_vec) + 1e-6;
+    let k_unit = k_vec / k;
+
+    let stride = MAP_SIZE * MAP_SIZE;
+    let h0 = in_spectrum[ci * stride + gid.y * MAP_SIZE + gid.x];
+    let mod_v = exp_complex(dispersion(k, depth) * time);
+    let h = mul_complex(h0.xy, mod_v) + mul_complex(h0.zw, conj_complex(mod_v));
+    let h_inv = vec2<f32>(-h.y, h.x);
+
+    let hx = h_inv * k_unit.y;
+    let hy = h;
+    let hz = h_inv * k_unit.x;
+    let dhy_dx = h_inv * k_vec.y;
+    let dhy_dz = h_inv * k_vec.x;
+    let dhx_dx = -h * k_vec.y * k_unit.y;
+    let dhz_dz = -h * k_vec.x * k_unit.x;
+    let dhz_dx = -h * k_vec.y * k_unit.x;
+
+    let base = ci * stride * NUM_SPECTRA * 2u + gid.y * MAP_SIZE + gid.x;
+    fft_data[base + 0u * stride] = vec2<f32>(hx.x - hy.y, hx.y + hy.x);
+    fft_data[base + 1u * stride] = vec2<f32>(hz.x - dhy_dx.y, hz.y + dhy_dx.x);
+    fft_data[base + 2u * stride] = vec2<f32>(dhy_dz.x - dhx_dx.y, dhy_dz.y + dhx_dx.x);
+    fft_data[base + 3u * stride] = vec2<f32>(dhz_dz.x - dhz_dx.y, dhz_dz.y + dhz_dx.x);
+}
+"#;
+
+    pub(crate) const FFT_COMPUTE_SHADER: &str = r#"
+const MAP_SIZE: u32 = 128u;
+const NUM_STAGES: u32 = 7u;
+const NUM_SPECTRA: u32 = 4u;
+
+struct FftUniforms {
+    seed_and_cascade: vec4<i32>,
+    tile_depth_time: vec4<f32>,
+    spectrum: vec4<f32>,
+    shape: vec4<f32>,
+    foam: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: FftUniforms;
+@group(0) @binding(1) var<storage, read> butterfly: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> fft_data: array<vec2<f32>>;
+
+var<workgroup> row_shared: array<vec2<f32>, 256>;
+
+fn mul_complex(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ci = u32(u.seed_and_cascade.z);
+    let col = gid.x;
+    let row = gid.y;
+    let spec = gid.z;
+    let stride = MAP_SIZE * MAP_SIZE;
+    let base_in = ci * stride * NUM_SPECTRA * 2u + spec * stride + row * MAP_SIZE + col;
+    let base_out = base_in + NUM_SPECTRA * stride;
+
+    row_shared[col] = fft_data[base_in];
+    for (var stage: u32 = 0u; stage < NUM_STAGES; stage = stage + 1u) {
+        workgroupBarrier();
+        let read_off = (stage & 1u) * MAP_SIZE;
+        let write_off = ((stage + 1u) & 1u) * MAP_SIZE;
+        let bf = butterfly[stage * MAP_SIZE + col];
+        let r0 = bitcast<u32>(bf.x);
+        let r1 = bitcast<u32>(bf.y);
+        let twiddle = bf.zw;
+        let upper = row_shared[read_off + r0];
+        let lower = row_shared[read_off + r1];
+        row_shared[write_off + col] = upper + mul_complex(lower, twiddle);
+    }
+    workgroupBarrier();
+    fft_data[base_out] = row_shared[(NUM_STAGES & 1u) * MAP_SIZE + col];
+}
+"#;
+
+    pub(crate) const FFT_TRANSPOSE_SHADER: &str = r#"
+const TILE_SIZE: u32 = 16u;
+const MAP_SIZE: u32 = 128u;
+const NUM_SPECTRA: u32 = 4u;
+
+struct FftUniforms {
+    seed_and_cascade: vec4<i32>,
+    tile_depth_time: vec4<f32>,
+    spectrum: vec4<f32>,
+    shape: vec4<f32>,
+    foam: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: FftUniforms;
+@group(0) @binding(1) var<storage, read> butterfly: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> fft_data: array<vec2<f32>>;
+
+var<workgroup> tile: array<array<vec2<f32>, 17>, 16>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let ci = u32(u.seed_and_cascade.z);
+    let spec = gid.z;
+    let stride = MAP_SIZE * MAP_SIZE;
+    let base_c = ci * stride * NUM_SPECTRA * 2u + spec * stride;
+    let in_idx = base_c + NUM_SPECTRA * stride + gid.y * MAP_SIZE + gid.x;
+    tile[lid.y][lid.x] = fft_data[in_idx];
+    workgroupBarrier();
+
+    let ox = wid.y * TILE_SIZE + lid.x;
+    let oy = wid.x * TILE_SIZE + lid.y;
+    let out_idx = base_c + oy * MAP_SIZE + ox;
+    fft_data[out_idx] = tile[lid.x][lid.y];
+}
+"#;
+
+    pub(crate) const FFT_UNPACK_SHADER: &str = r#"
+const MAP_SIZE: u32 = 128u;
+const NUM_SPECTRA: u32 = 4u;
+
+struct FftUniforms {
+    seed_and_cascade: vec4<i32>,
+    tile_depth_time: vec4<f32>,
+    spectrum: vec4<f32>,
+    shape: vec4<f32>,
+    foam: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: FftUniforms;
+@group(0) @binding(1) var<storage, read> fft_data: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> foam_data: array<f32>;
+@group(0) @binding(3) var displacement_map: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(4) var normal_map: texture_storage_2d_array<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= MAP_SIZE || gid.y >= MAP_SIZE) { return; }
+    let ci = u32(u.seed_and_cascade.z);
+    let stride = MAP_SIZE * MAP_SIZE;
+    let base = ci * stride * NUM_SPECTRA * 2u + NUM_SPECTRA * stride + gid.y * MAP_SIZE + gid.x;
+    let sign_shift = select(1.0, -1.0, ((gid.x & 1u) ^ (gid.y & 1u)) != 0u);
+
+    let s0 = fft_data[base + 0u * stride];
+    let s1 = fft_data[base + 1u * stride];
+    let s2 = fft_data[base + 2u * stride];
+    let s3 = fft_data[base + 3u * stride];
+
+    let hx = s0.x * sign_shift;
+    let hy = s0.y * sign_shift;
+    let hz = s1.x * sign_shift;
+    textureStore(displacement_map, vec2<i32>(gid.xy), i32(ci), vec4<f32>(hx, hy, hz, 0.0));
+
+    let dhy_dx = s1.y * sign_shift;
+    let dhy_dz = s2.x * sign_shift;
+    let dhx_dx = s2.y * sign_shift;
+    let dhz_dz = s3.x * sign_shift;
+    let dhz_dx = s3.y * sign_shift;
+
+    let whitecap = u.foam.x;
+    let grow_rate = u.foam.y;
+    let decay_rate = u.foam.z;
+    let jacobian = (1.0 + dhx_dx) * (1.0 + dhz_dz) - dhz_dx * dhz_dx;
+    let foam_factor = -min(0.0, jacobian - whitecap);
+
+    let fidx = ci * stride + gid.y * MAP_SIZE + gid.x;
+    var foam = foam_data[fidx];
+    foam = foam * exp(-decay_rate) + foam_factor * grow_rate;
+    foam = clamp(foam, 0.0, 1.0);
+    foam_data[fidx] = foam;
+
+    let grad = vec2<f32>(dhy_dx, dhy_dz) / (vec2<f32>(1.0) + abs(vec2<f32>(dhx_dx, dhz_dz)));
+    textureStore(normal_map, vec2<i32>(gid.xy), i32(ci), vec4<f32>(grad, dhx_dx, foam));
+}
+"#;
+
     pub(crate) const SHADE_SHADER: &str = r#"
 struct WaterUniforms {
     inv_view_projection: mat4x4<f32>,
@@ -1260,6 +2160,9 @@ struct WaterUniforms {
 @group(0) @binding(6) var src_sky_env: texture_2d<f32>;
 @group(0) @binding(7) var cloud_tex: texture_2d<f32>;
 @group(0) @binding(8) var cloud_weather_tex: texture_2d<f32>;
+@group(0) @binding(9) var fft_disp_tex: texture_2d_array<f32>;
+@group(0) @binding(10) var fft_norm_tex: texture_2d_array<f32>;
+@group(0) @binding(11) var fft_samp: sampler;
 
 // Drifting cloud shadow projected from world XZ along sun direction onto cloud weather map.
 fn sample_cloud_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
@@ -1331,50 +2234,47 @@ fn foam_grain(p: vec2<f32>, time: f32) -> vec2<f32> {
     return vec2<f32>(saturate(n1 * 0.52 + n2 * 0.34 + speck * 0.38), speck);
 }
 
-// Physical 4-wave Gerstner/Trochoidal ocean spectrum (shared by ray-heightfield march & shading).
-fn eval_trochoid_band(
-    xz: vec2<f32>,
-    dir: vec2<f32>,
-    freq: f32,
-    speed: f32,
-    amp_rel: f32,
-    steep_q: f32,
-    w_amp: f32,
-    time: f32,
-    slope: ptr<function, vec2<f32>>,
-    fold: ptr<function, f32>,
-) -> f32 {
-    let amp = amp_rel * w_amp;
-    let ph = dot(xz, dir) * freq + time * speed;
-    let s = sin(ph);
-    let c = cos(ph);
-    let k = max(0.5 + 0.5 * s, 0.0001);
-    let k065 = pow(k, 0.65);
-    let k165 = k * k065;
-    let h = amp * (k165 * 2.0 - 1.0);
-    let slope_mag = amp * freq * 1.65 * k065 * c;
-    (*slope) += dir * slope_mag;
-    (*fold) += saturate((k - 0.55) * 2.2) * steep_q * (0.4 + 0.6 * saturate(w_amp));
-    return h;
+// GodotOceanWaves 1:1 bicubic B-spline filtering (water.gdshader).
+fn cubic_weights(a: f32) -> vec4<f32> {
+    let a2 = a * a;
+    let a3 = a2 * a;
+    let w0 = -a3 + a2 * 3.0 - a * 3.0 + 1.0;
+    let w1 = a3 * 3.0 - a2 * 6.0 + 4.0;
+    let w2 = -a3 * 3.0 + a2 * 3.0 + a * 3.0 + 1.0;
+    let w3 = a3;
+    return vec4<f32>(w0, w1, w2, w3) * (1.0 / 6.0);
 }
 
-fn swell_height(xz: vec2<f32>, w_amp: f32, time: f32) -> f32 {
-    let wx = (grad_noise(xz * 0.032 + vec2<f32>(time * 0.03, -time * 0.02)) - 0.5) * 9.5;
-    let wz = (grad_noise(xz * 0.030 + vec2<f32>(-time * 0.02 + 11.7, time * 0.03 + 4.3)) - 0.5) * 9.5;
-    let pw = xz + vec2<f32>(wx, wz);
-    let k0 = max(0.5 + 0.5 * sin(dot(pw, vec2<f32>(0.966, 0.259)) * 0.34 + time * 1.55), 0.0001);
-    let k1 = max(0.5 + 0.5 * sin(dot(pw, vec2<f32>(0.996, -0.087)) * 0.51 + time * 1.92), 0.0001);
-    let k2 = max(0.5 + 0.5 * sin(dot(pw, vec2<f32>(0.848, 0.530)) * 0.84 + time * 2.38), 0.0001);
-    let k3 = max(0.5 + 0.5 * sin(dot(pw, vec2<f32>(0.927, -0.375)) * 1.38 + time * 2.95), 0.0001);
-    var h = 0.0;
-    h += (k0 * pow(k0, 0.65) * 2.0 - 1.0) * 0.58 * w_amp;
-    h += (k1 * pow(k1, 0.65) * 2.0 - 1.0) * 0.28 * w_amp;
-    h += (k2 * pow(k2, 0.65) * 2.0 - 1.0) * 0.16 * w_amp;
-    h += (k3 * pow(k3, 0.65) * 2.0 - 1.0) * 0.08 * w_amp;
-    return h;
+fn texture_bicubic_arr(uv: vec2<f32>, layer: i32) -> vec4<f32> {
+    let dims = vec2<f32>(128.0, 128.0);
+    let dims_inv = vec2<f32>(1.0 / 128.0);
+    let uvt = uv * dims + vec2<f32>(0.5);
+    let fuv = fract(uvt);
+    let wx = cubic_weights(fuv.x);
+    let wy = cubic_weights(fuv.y);
+    let g = vec4<f32>(wx.xz + wx.yw, wy.xz + wy.yw);
+    let fl = floor(uvt);
+    let h = (vec4<f32>(wx.yw, wy.yw) / g + vec4<f32>(-1.5, 0.5, -1.5, 0.5) + vec4<f32>(fl.x, fl.x, fl.y, fl.y)) * vec4<f32>(dims_inv.x, dims_inv.x, dims_inv.y, dims_inv.y);
+    let w = g.xz / (g.xz + g.yw);
+    let s00 = textureSampleLevel(fft_norm_tex, fft_samp, vec2<f32>(h.y, h.w), layer, 0.0);
+    let s10 = textureSampleLevel(fft_norm_tex, fft_samp, vec2<f32>(h.x, h.w), layer, 0.0);
+    let s01 = textureSampleLevel(fft_norm_tex, fft_samp, vec2<f32>(h.y, h.z), layer, 0.0);
+    let s11 = textureSampleLevel(fft_norm_tex, fft_samp, vec2<f32>(h.x, h.z), layer, 0.0);
+    return mix(mix(s00, s10, w.x), mix(s01, s11, w.x), w.y);
 }
 
-// Fast analytic 3D curling wave barrel SDF (pure trig, zero noise/atan2 inside raymarch loop).
+// GodotOceanWaves 3-cascade FFT displacement sum (88 m, 57 m, 16 m — main.tscn).
+fn sample_fft_disp(xz: vec2<f32>) -> vec3<f32> {
+    let d0 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 88.0), 0, 0.0).xyz * 1.0;
+    let d1 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 57.0), 1, 0.0).xyz * 0.75;
+    return d0 + d1;
+}
+
+fn swell_height(xz: vec2<f32>, w_amp: f32, _time: f32) -> f32 {
+    return sample_fft_disp(xz).y * w_amp * 0.42;
+}
+
+// Unidirectional forward-moving 3D curling wave barrel SDF (never rolls backwards from shore).
 fn curl_barrel_sdf(
     p: vec3<f32>,
     water_y: f32,
@@ -1388,33 +2288,34 @@ fn curl_barrel_sdf(
     let peak_wave = 0.5 + 0.5 * sin(across * 0.20 + time * 0.14);
     let h = max(barrel_h * section_mask * (0.48 + 0.62 * peak_wave * peak_wave), 0.06);
     let curve = 1.55 * sin(across * 0.24 + 0.3) + 0.68 * cos(across * 0.57 - 0.7);
-    let along = dot(p.xz, shore_dir) + time * 4.5 - curve;
     let period = 24.0;
-    // Continuous triangle-periodic coordinate eliminates hard fract() wrap seam walls.
-    let phase_u = along / period;
-    let s = (abs(fract(phase_u) * 2.0 - 1.0) - 0.5) * period;
+    // Strictly forward phase (minus time * speed) eliminates backward rollback at shore.
+    let along = dot(p.xz, shore_dir) - time * 4.5 - curve;
+    let s = (fract(along / period) - 0.5) * period;
+    // Fade barrel smoothly before period wrap boundary to prevent seam walls.
+    let wrap_fade = 1.0 - smoothstep(0.30, 0.48, abs(s) / period);
+    let h_eff = max(h * wrap_fade, 0.04);
     let y_rel = p.y - water_y;
 
-    let y_norm = saturate(y_rel / max(h, 0.08));
-    let r = h * 0.56;
-    let cx = h * (0.23 * y_norm * y_norm);
+    let y_norm = saturate(y_rel / max(h_eff, 0.08));
+    let r = h_eff * 0.56;
+    let cx = h_eff * (0.23 * y_norm * y_norm);
     let cy = r * 0.92;
     let ds = s - cx;
     let dy = y_rel - cy;
     let rad = length(vec2<f32>(ds * 0.92, dy));
 
-    // Smooth upper-lip taper & lower-front mouth opening without atan2.
     let inv_rad = inverseSqrt(max(ds * ds + dy * dy, 1e-5));
     let dir_y = dy * inv_rad;
     let dir_s = ds * inv_rad;
     let is_lip = smoothstep(0.35, 0.92, dir_y);
-    let wall_t = mix(0.30, 0.14, is_lip) * h;
-    let mouth_open = smoothstep(-0.15, -0.75, dir_y) * smoothstep(0.05, -0.65, dir_s) * h * 0.34;
-    let ribs = sin(across * 1.85 + y_rel * 1.4) * 0.025 * h;
+    let wall_t = mix(0.30, 0.14, is_lip) * h_eff;
+    let mouth_open = smoothstep(-0.15, -0.75, dir_y) * smoothstep(0.05, -0.65, dir_s) * h_eff * 0.34;
+    let ribs = sin(across * 1.85 + y_rel * 1.4) * 0.025 * h_eff;
 
     let shell = abs(rad - r) - (wall_t + ribs) + mouth_open;
     let floor_d = y_rel + 0.04;
-    let k = 0.26 * max(h, 0.25);
+    let k = 0.26 * max(h_eff, 0.25);
     let sh = saturate(0.5 + 0.5 * (floor_d - shell) / k);
     return mix(floor_d, shell, sh) - k * sh * (1.0 - sh);
 }
@@ -1422,41 +2323,32 @@ fn curl_barrel_sdf(
 fn eval_waves_gerstner(
     xz: vec2<f32>,
     w_amp: f32,
-    time: f32,
+    _time: f32,
     dist: f32,
-    shore_dir: vec2<f32>,
-    shore_blend: f32,
+    _shore_dir: vec2<f32>,
+    _shore_blend: f32,
     slope: ptr<function, vec2<f32>>,
     jacobian: ptr<function, f32>,
 ) -> f32 {
-    // Organic world-space flow warp bends coherent wave trains gently (zero grid, zero broken directions).
-    let wx = (grad_noise(xz * 0.032 + vec2<f32>(time * 0.03, -time * 0.02)) - 0.5) * 9.5;
-    let wz = (grad_noise(xz * 0.030 + vec2<f32>(-time * 0.02 + 11.7, time * 0.03 + 4.3)) - 0.5) * 9.5;
-    let p_warp = xz + vec2<f32>(wx, wz);
+    let dist_falloff = min(exp(-(dist - 150.0) * 0.007), 1.0);
+    let disp = sample_fft_disp(xz) * w_amp * 0.42 * dist_falloff;
 
-    // Coherent directional ocean swell fan (all bands within +-27 deg -> zero checkerboard interference).
-    let d0_raw = mix(vec2<f32>(0.966, 0.259), shore_dir, saturate(shore_blend * 0.45));
-    let d0 = d0_raw * inverseSqrt(max(dot(d0_raw, d0_raw), 1e-8));
+    // Sample all 3 GodotOceanWaves cascades (bicubic/bilinear blend by pixels per meter).
+    let uv0 = xz * (1.0 / 88.0);
+    let uv1 = xz * (1.0 / 57.0);
+    let uv2 = xz * (1.0 / 16.0);
+    let n0 = mix(texture_bicubic_arr(uv0, 0), textureSampleLevel(fft_norm_tex, fft_samp, uv0, 0, 0.0), min(1.0, (128.0 / 88.0) * 0.1));
+    let n1 = mix(texture_bicubic_arr(uv1, 1), textureSampleLevel(fft_norm_tex, fft_samp, uv1, 1, 0.0), min(1.0, (128.0 / 57.0) * 0.1));
+    let n2 = mix(texture_bicubic_arr(uv2, 2), textureSampleLevel(fft_norm_tex, fft_samp, uv2, 2, 0.0), min(1.0, (128.0 / 16.0) * 0.1));
 
-    var fold = 0.0;
-    var h = 0.0;
-    h += eval_trochoid_band(p_warp, d0, 0.34, 1.55, 0.58, 0.38, w_amp, time, slope, &fold);
-    h += eval_trochoid_band(p_warp, vec2<f32>(0.996, -0.087), 0.51, 1.92, 0.28, 0.30, w_amp, time, slope, &fold);
-    h += eval_trochoid_band(p_warp, vec2<f32>(0.848, 0.530), 0.84, 2.38, 0.16, 0.24, w_amp, time, slope, &fold);
-    h += eval_trochoid_band(p_warp, vec2<f32>(0.927, -0.375), 1.38, 2.95, 0.08, 0.18, w_amp, time, slope, &fold);
-    (*jacobian) = clamp(1.0 - fold, -0.4, 1.0);
+    let norm_fade = mix(0.08, 1.0, exp(-dist * 0.0175));
+    let grad = (n0.xy * 1.0 + n1.xy * 1.0 + n2.xy * 0.25) * norm_fade * clamp(0.45 + w_amp * 0.42, 0.25, 1.85);
+    (*slope) += grad;
 
-    // Lightweight 1-octave capillary micro-ripples for crisp close-up sparkle.
-    let cap_fade = (1.0 - smoothstep(28.0, 210.0, dist)) * (0.55 + 0.35 * shore_blend);
-    if (cap_fade > 0.01) {
-        let eps = 0.20;
-        let uv1 = p_warp * 0.62 + vec2<f32>(time * 0.21, -time * 0.16);
-        let n1c = grad_noise(uv1);
-        let n1x = grad_noise(uv1 + vec2<f32>(eps, 0.0));
-        let n1z = grad_noise(uv1 + vec2<f32>(0.0, eps));
-        (*slope) += vec2<f32>(n1x - n1c, n1z - n1c) * (0.085 * cap_fade / eps);
-    }
-    return h;
+    // Convert FFT accumulated foam (n0.a + n2.a) directly into negative-Jacobian breaking energy.
+    let fft_foam = clamp((n0.a * 0.85 + n2.a * 0.35) * 0.85, 0.0, 1.4);
+    (*jacobian) = 1.0 - fft_foam;
+    return disp.y;
 }
 
 fn eval_waves(
@@ -2296,8 +3188,14 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
 pub(crate) use gpu::VolumetricWaterGpu;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn shader_sources() -> [(&'static str, &'static str); 3] {
+pub(crate) fn shader_sources() -> [(&'static str, &'static str); 9] {
     [
+        ("raywatcher fft butterfly", gpu::FFT_BUTTERFLY_SHADER),
+        ("raywatcher fft spectrum", gpu::FFT_SPECTRUM_SHADER),
+        ("raywatcher fft modulate", gpu::FFT_MODULATE_SHADER),
+        ("raywatcher fft compute", gpu::FFT_COMPUTE_SHADER),
+        ("raywatcher fft transpose", gpu::FFT_TRANSPOSE_SHADER),
+        ("raywatcher fft unpack", gpu::FFT_UNPACK_SHADER),
         ("raywatcher water wave simulation", gpu::SIM_SHADER),
         ("raywatcher volumetric water shade", gpu::SHADE_SHADER),
         (

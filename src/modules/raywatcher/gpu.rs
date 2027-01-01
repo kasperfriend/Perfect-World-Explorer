@@ -8392,10 +8392,7 @@ impl RaywatcherGpu {
                 &self.depth,
             );
         }
-        let clouds_above = self
-            .clouds
-            .as_ref()
-            .is_some_and(|c| c.camera_above_base());
+        let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
         if clouds_above {
             if let Some(vw) = self.volumetric_water.as_mut() {
                 vw.composite_to_view(device, encoder, destination, destination_format);
@@ -8463,10 +8460,7 @@ impl RaywatcherGpu {
                     &self.depth,
                 );
             }
-            let clouds_above = self
-            .clouds
-            .as_ref()
-            .is_some_and(|c| c.camera_above_base());
+            let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
             if clouds_above {
                 if let Some(vw) = self.volumetric_water.as_mut() {
                     vw.composite(device, encoder, destination);
@@ -8509,10 +8503,7 @@ impl RaywatcherGpu {
                     &self.depth,
                 );
             }
-            let clouds_above = self
-            .clouds
-            .as_ref()
-            .is_some_and(|c| c.camera_above_base());
+            let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
             if clouds_above {
                 if let Some(vw) = self.volumetric_water.as_mut() {
                     vw.composite(device, encoder, destination);
@@ -8602,10 +8593,7 @@ impl RaywatcherGpu {
                 &self.depth,
             );
         }
-        let clouds_above = self
-            .clouds
-            .as_ref()
-            .is_some_and(|c| c.camera_above_base());
+        let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
         if clouds_above {
             if let Some(vw) = self.volumetric_water.as_mut() {
                 vw.composite(device, encoder, destination);

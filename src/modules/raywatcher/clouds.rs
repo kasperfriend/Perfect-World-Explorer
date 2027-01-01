@@ -1473,33 +1473,42 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
 
     // Wind-sheared 3D billow coordinates tilt towering cumulus and break flat horizontal slicing.
     let shear = vec3<f32>(h * 115.0, 0.0, -h * 72.0);
-    let shape_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00068;
-    let s = textureSampleLevel(shape_tex, linear_samp, shape_uv, 0.0);
-    // Multi-scale full-range Worley cauliflower domes: sharp puffy crowns, cohesive rounded lobes (never chopped).
-    let dome_1 = saturate(s.g * 1.12);
-    let dome_2 = saturate(s.b * 1.15);
-    let dome_3 = saturate(s.a * 1.18);
-    let cauli = saturate(dome_1 * 0.54 + dome_2 * 0.32 + dome_3 * 0.14);
-    let turret_h = h_grad * (0.76 + 0.44 * dome_1);
-    let env = local_cov * turret_h * 1.38;
-    var base = saturate(env - (1.0 - cauli) * 0.88);
-    base = max(base - 0.040, 0.0) * (1.0 / 0.960);
+    let base_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00072;
+    // Domain-warp the cauliflower coordinates so neighboring turrets twist and intertwine into each other.
+    let warp_s = textureSampleLevel(shape_tex, linear_samp, base_uv * 0.62 + vec3<f32>(0.37, 0.19, 0.73), 0.0);
+    let twist = (warp_s.rgb - vec3<f32>(0.5)) * 0.24;
+    let s = textureSampleLevel(shape_tex, linear_samp, base_uv + twist, 0.0);
+    let s2 = textureSampleLevel(shape_tex, linear_samp, base_uv * 1.68 - twist.brg * 0.85 + vec3<f32>(0.11, 0.53, 0.29), 0.0);
+    // Sharp interlocking cauliflower knots: overlapping max-domes with deep crevice carving between sub-lobes.
+    let lobe_a = saturate(s.g * 1.18);
+    let lobe_b = saturate(s2.b * 1.24);
+    let lobe_c = saturate(s.a * 1.22);
+    let seam = 1.0 - smoothstep(0.14, 0.64, abs(lobe_a - lobe_b));
+    let interlock = saturate(max(lobe_a, lobe_b * 0.94) - seam * (1.0 - lobe_c) * 0.30);
+    let cauli = saturate(mix(lobe_a * 0.42 + lobe_b * 0.58, interlock, 0.80));
+    let turret_h = h_grad * (0.72 + 0.50 * max(lobe_a, lobe_b * 0.65));
+    let env = local_cov * turret_h * 1.44;
+    var base = saturate(env - (1.0 - cauli) * 0.94);
+    base = max(base - 0.045, 0.0) * (1.0 / 0.955);
     if (base <= 0.004) { return 0.0; }
 
-    // Coherent rounded puff scalloping along outer lobes only (smooth dense interior, sharp silhouette).
+    // Crisp intertwining floret carving across both rims and sunlit cauliflower faces.
     let safe_df = saturate(detail_fade);
-    if (safe_df > 0.01 && base > 0.010) {
-        let detail_uv = (pos + shear * 1.04 + vec3<f32>(drift.x * 1.15, time * wind * 0.7, drift.y * 1.15)) * 0.00125;
+    if (safe_df > 0.01 && base > 0.008) {
+        let d_warp = (s2.brg - vec3<f32>(0.5)) * 0.18;
+        let detail_uv = (pos + shear * 1.06 + vec3<f32>(drift.x * 1.15, time * wind * 0.7, drift.y * 1.15)) * 0.00148 + d_warp;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
-        let puff = saturate(d.r * 0.62 + d.g * 0.28 + d.b * 0.10);
-        let edge_band = (1.0 - smoothstep(0.22, 0.60, base)) * smoothstep(0.01, 0.10, base);
-        let erode = (1.0 - puff) * 0.22 * safe_df * edge_band;
+        let d_hi = saturate(max(d.r, d.g * 0.92));
+        let d_seam = 1.0 - smoothstep(0.12, 0.58, abs(d.r - d.g));
+        let puff = saturate(d_hi - d_seam * (1.0 - d.b) * 0.28);
+        let edge_band = (1.0 - smoothstep(0.36, 0.86, base)) * smoothstep(0.01, 0.08, base);
+        let erode = (1.0 - puff) * 0.34 * safe_df * edge_band;
         base = saturate(base - erode);
     }
 
-    // Solid opaque cumulonimbus shell prevents sky or distant whitened terrain from bleeding through.
-    let crisp = smoothstep(0.03, 0.16, base);
-    return crisp * base * u.layer.w * 0.24;
+    // Crisp opaque cumulonimbus shell prevents sky or distant whitened terrain from bleeding through.
+    let crisp = smoothstep(0.02, 0.11, base);
+    return crisp * base * u.layer.w * 0.26;
 }
 
 // Upper altocumulus / cirrocumulus volumetric deck (independent wind shear & altitude).
@@ -1711,7 +1720,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var bump_relief = 1.0;
         if (detail_fade > 0.05 && transmittance > 0.08) {
             let bump_d = sample_cloud_density(pos + sun_dir * 32.0, eye.xz, detail_fade * 0.75);
-            bump_relief = clamp(1.0 + (density - bump_d) * 9.5, 0.58, 1.44);
+            bump_relief = clamp(1.0 + (density - bump_d) * 14.5, 0.42, 1.62);
         }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
