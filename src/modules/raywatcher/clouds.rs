@@ -1464,30 +1464,32 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let shear = vec3<f32>(h * 115.0, 0.0, -h * 72.0);
     let shape_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00068;
     let s = textureSampleLevel(shape_tex, linear_samp, shape_uv, 0.0);
-    // Stacked convex spherical Worley domes unioned with max() form unmistakable billowing cauliflower turrets.
-    let dome_1 = pow(max(saturate(s.g * 1.24), 1e-4), 1.18);
-    let dome_2 = pow(max(saturate(s.b * 1.22), 1e-4), 1.32);
-    let dome_3 = pow(max(saturate(s.a * 1.18), 1e-4), 1.42);
-    let cauli = max(dome_1 * 0.94, max(dome_2 * 0.88, dome_1 * 0.56 + dome_2 * 0.44));
-    let env = local_cov * h_grad * 1.18;
-    var base = saturate(env - (1.0 - cauli) * 0.68);
-    base = max(base - 0.030, 0.0) * (1.0 / 0.970);
+    // Bold stacked spherical Worley domes unioned with max() (no washout averaging) for sharp puffy cauliflower turrets.
+    let dome_1 = pow(max(saturate(s.g * 1.26), 1e-4), 1.20);
+    let dome_2 = pow(max(saturate(s.b * 1.28), 1e-4), 1.35);
+    let dome_3 = pow(max(saturate(s.a * 1.22), 1e-4), 1.40);
+    let cauli = saturate(max(dome_1 * 0.98, dome_2 * 0.90) + (dome_3 - 0.45) * 0.18);
+    // Modulate dome height so cloud tops read as 3D billowing mounds from above as well as below.
+    let turret_h = h_grad * (0.72 + 0.48 * dome_1);
+    let env = local_cov * turret_h * 1.32;
+    var base = saturate(env - (1.0 - cauli) * 0.92);
+    base = max(base - 0.055, 0.0) * (1.0 / 0.945);
     if (base <= 0.004) { return 0.0; }
 
-    // Sculpt tight cauliflower knuckles strictly along outer contours (keeps turret cores dense & billowing).
+    // Coherent scalloped contour bite keeps puff skin smooth while sharpening silhouettes and crevices.
     let safe_df = saturate(detail_fade);
-    if (safe_df > 0.01 && base > 0.012) {
-        let detail_uv = (pos + shear * 1.15 + vec3<f32>(drift.x * 1.35, time * wind * 1.1, drift.y * 1.35)) * 0.0028;
+    if (safe_df > 0.01 && base > 0.010) {
+        let detail_uv = (pos + shear * 1.08 + vec3<f32>(drift.x * 1.2, time * wind * 0.85, drift.y * 1.2)) * 0.00145;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
-        let knuckle = pow(max(saturate((d.r * 0.55 + d.g * 0.30 + d.b * 0.15) * 1.15), 1e-4), 1.35);
-        let edge_only = (1.0 - smoothstep(0.14, 0.62, base)) * smoothstep(0.01, 0.12, base);
-        let erode = (1.0 - knuckle) * 0.38 * safe_df * edge_only * (1.0 - dome_3 * 0.25);
+        let scallop = pow(max(saturate(d.r * 0.65 + d.g * 0.35), 1e-4), 1.32);
+        let edge_band = (1.0 - smoothstep(0.18, 0.54, base)) * smoothstep(0.01, 0.10, base);
+        let erode = (1.0 - scallop) * 0.24 * safe_df * edge_band;
         base = saturate(base - erode);
     }
 
-    // Crisp opaque cumulus congestus silhouette against saturated blue sky (zero soft-ring banding).
-    let crisp = smoothstep(0.03, 0.22, base);
-    return crisp * base * u.layer.w * 0.142;
+    // Razor-crisp opaque cumulus congestus shell against clear blue sky.
+    let crisp = smoothstep(0.04, 0.15, base);
+    return crisp * base * u.layer.w * 0.195;
 }
 
 // Upper altocumulus / cirrocumulus volumetric deck (independent wind shear & altitude).
@@ -1537,14 +1539,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ch = u.extents.w;
     if (gid.x >= cw || gid.y >= ch) { return; }
 
-    // 2x2 checkerboard raymarching for Low/Medium; High quality marches every pixel for crisp, non-pixelated edges.
-    let is_high_q = u.config.x >= 40u;
-    let quad_idx = (gid.x & 1u) + ((gid.y & 1u) << 1u);
-    let active_idx = u.config.z & 3u;
-    if (u.config.w != 0u && !is_high_q && quad_idx != active_idx) {
-        textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, -1.0));
-        return;
-    }
+    // March every pixel on all presets (no 2x2 checkerboard mosaic on Low/Medium).
 
     let inv_c = 1.0 / max(vec2<f32>(f32(cw), f32(ch)), vec2<f32>(1.0));
     let uv = (vec2<f32>(gid.xy) + 0.5) * inv_c;
@@ -1590,7 +1585,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
-    if (eye.y > alto_t && ray_dir.y >= -0.0005) {
+    if (eye.y > alto_t && ray_dir.y >= 0.035) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -1604,7 +1599,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         enter = select(max(min(t0, t1), 0.0), 0.0, inside_layer);
         exit_t = min(min(max(t0, t1), max_dist), scene_dist);
     }
-    let lower_valid = exit_t > enter && !(eye.y > top_y && ray_dir.y >= -0.0005);
+    let lower_valid = exit_t > enter && !(eye.y > top_y && ray_dir.y >= 0.025);
 
     let steps = max(u.config.x, 12u);
     let light_steps = max(u.config.y, 2u);
@@ -1632,7 +1627,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Earth-shadow twilight belt dims cloud bottoms slightly as sun sinks below horizon.
     let earth_shadow = 1.0 - smoothstep(-0.02, 0.10, sun_dir.y);
     let twilight_dim = mix(0.68, 1.0, smoothstep(0.01, 0.16, sun_dir.y));
-    let shadow_blue = mix(vec3<f32>(0.14, 0.20, 0.34), vec3<f32>(0.34, 0.47, 0.66), smoothstep(0.04, 0.42, sun_elev));
+    let shadow_blue = mix(vec3<f32>(0.12, 0.19, 0.34), vec3<f32>(0.24, 0.38, 0.59), smoothstep(0.04, 0.42, sun_elev));
     let warm_bounce = mix(sunset_sun * 0.28, vec3<f32>(0.48, 0.53, 0.60), smoothstep(0.06, 0.35, sun_elev));
     let bottom_fill = mix(warm_bounce, shadow_blue, 0.62) * max(daylight, 0.14) * twilight_dim;
     let top_fill = mix(vec3<f32>(0.68, 0.78, 0.92), sun_tint * 0.85, 0.40) * max(daylight, 0.16) * (0.95 + 0.05 * earth_shadow);
@@ -1704,9 +1699,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         // Short-range sun-offset bump tap only on visible foreground/midground lobes (huge 3D-tap savings).
         var bump_relief = 1.0;
-        if (detail_fade > 0.08 && transmittance > 0.12) {
-            let bump_d = sample_cloud_density(pos + sun_dir * 28.0, eye.xz, detail_fade * 0.5);
-            bump_relief = clamp(1.0 + (density - bump_d) * 5.2, 0.72, 1.34);
+        if (detail_fade > 0.05 && transmittance > 0.08) {
+            let bump_d = sample_cloud_density(pos + sun_dir * 32.0, eye.xz, detail_fade * 0.75);
+            bump_relief = clamp(1.0 + (density - bump_d) * 9.5, 0.58, 1.44);
         }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
@@ -1746,7 +1741,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Physical Beer-Lambert alpha with subtle pixel-stable dither (anti-banding) and faint-dust trim.
     let alpha_dither = (jitter - 0.5) * 0.014;
     let raw_alpha = saturate(1.0 - transmittance);
-    var alpha = raw_alpha * smoothstep(0.015, 0.095, max(raw_alpha + alpha_dither, 0.0));
+    var alpha = raw_alpha * smoothstep(0.025, 0.135, max(raw_alpha + alpha_dither, 0.0));
     let avg_dist = select(enter, weighted_dist / max(weight_sum, 1e-4), weight_sum > 1e-4);
     var avg_dist_xz = 0.0;
     if (raw_alpha > 1e-4) {
@@ -1770,7 +1765,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (eye.y < bottom_y) {
         elev_fade = smoothstep(0.008, 0.075, ray_dir.y);
     } else if (eye.y > top_y) {
-        elev_fade = smoothstep(0.008, 0.075, -ray_dir.y);
+        elev_fade = smoothstep(-0.025, 0.045, -ray_dir.y);
     }
     let premul_scale = select(0.0, alpha / max(raw_alpha, 1e-4), raw_alpha > 1e-4);
     let base_rgb = (light_accum + sun_rad * sun_halo * 0.55) * premul_scale;
@@ -2061,28 +2056,28 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     if (show_clouds) {
         let s0 = clamp(textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0), vec4<f32>(0.0), vec4<f32>(64.0));
         if (s0.a > 0.002) {
-            // Smooth 8-tap bilateral upsample eliminates stair-stepping and pixelation at low/mid cloud res.
+            // Tight edge-preserving bilateral upsample keeps cauliflower contours sharp without pixelation on all presets.
             let cdim = max(vec2<f32>(textureDimensions(cloud_tex)), vec2<f32>(1.0));
             let texel = 1.0 / max(cdim, vec2<f32>(1.0));
             let uv_max = vec2<f32>(1.0);
-            let s1 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0);
-            let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0);
-            let s3 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), uv_max), 0.0);
-            let s4 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0), uv_max), 0.0);
-            let s5 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(0.75, 0.75), vec2<f32>(0.0), uv_max), 0.0);
-            let s6 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(-0.75, 0.75), vec2<f32>(0.0), uv_max), 0.0);
-            let s7 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(0.75, -0.75), vec2<f32>(0.0), uv_max), 0.0);
-            let s8 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(-0.75, -0.75), vec2<f32>(0.0), uv_max), 0.0);
-            let w1 = exp2(-min(abs(s1.a - s0.a) * 3.0, 24.0));
-            let w2 = exp2(-min(abs(s2.a - s0.a) * 3.0, 24.0));
-            let w3 = exp2(-min(abs(s3.a - s0.a) * 3.0, 24.0));
-            let w4 = exp2(-min(abs(s4.a - s0.a) * 3.0, 24.0));
-            let w5 = exp2(-min(abs(s5.a - s0.a) * 3.0, 24.0)) * 0.7;
-            let w6 = exp2(-min(abs(s6.a - s0.a) * 3.0, 24.0)) * 0.7;
-            let w7 = exp2(-min(abs(s7.a - s0.a) * 3.0, 24.0)) * 0.7;
-            let w8 = exp2(-min(abs(s8.a - s0.a) * 3.0, 24.0)) * 0.7;
-            let inv_w_sum = 1.0 / max(1.25 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8, 1e-4);
-            let bi_col = max((s0 * 1.25 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4 + s5 * w5 + s6 * w6 + s7 * w7 + s8 * w8) * inv_w_sum, vec4<f32>(0.0));
+            let s1 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(texel.x * 0.75, 0.0), vec2<f32>(0.0), uv_max), 0.0);
+            let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x * 0.75, 0.0), vec2<f32>(0.0), uv_max), 0.0);
+            let s3 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(0.0, texel.y * 0.75), vec2<f32>(0.0), uv_max), 0.0);
+            let s4 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(0.0, texel.y * 0.75), vec2<f32>(0.0), uv_max), 0.0);
+            let s5 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(0.55, 0.55), vec2<f32>(0.0), uv_max), 0.0);
+            let s6 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(-0.55, 0.55), vec2<f32>(0.0), uv_max), 0.0);
+            let s7 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(0.55, -0.55), vec2<f32>(0.0), uv_max), 0.0);
+            let s8 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(-0.55, -0.55), vec2<f32>(0.0), uv_max), 0.0);
+            let w1 = exp2(-min(abs(s1.a - s0.a) * 10.0, 24.0));
+            let w2 = exp2(-min(abs(s2.a - s0.a) * 10.0, 24.0));
+            let w3 = exp2(-min(abs(s3.a - s0.a) * 10.0, 24.0));
+            let w4 = exp2(-min(abs(s4.a - s0.a) * 10.0, 24.0));
+            let w5 = exp2(-min(abs(s5.a - s0.a) * 10.0, 24.0)) * 0.65;
+            let w6 = exp2(-min(abs(s6.a - s0.a) * 10.0, 24.0)) * 0.65;
+            let w7 = exp2(-min(abs(s7.a - s0.a) * 10.0, 24.0)) * 0.65;
+            let w8 = exp2(-min(abs(s8.a - s0.a) * 10.0, 24.0)) * 0.65;
+            let inv_w_sum = 1.0 / max(2.4 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8, 1e-4);
+            let bi_col = max((s0 * 2.4 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4 + s5 * w5 + s6 * w6 + s7 * w7 + s8 * w8) * inv_w_sum, vec4<f32>(0.0));
             var peak_soft = 1.0;
             if (bi_col.a < 0.72 && z <= 0.00001) {
                 let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full_max), 0);
