@@ -1122,7 +1122,11 @@ mod gpu {
             if unjittered_vp.is_finite() {
                 self.previous_vp = unjittered_vp;
             }
-            self.last_eye_y = if frame.eye.y.is_finite() { frame.eye.y } else { 0.0 };
+            self.last_eye_y = if frame.eye.y.is_finite() {
+                frame.eye.y
+            } else {
+                0.0
+            };
             self.active = true;
         }
 
