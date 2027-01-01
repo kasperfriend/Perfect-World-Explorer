@@ -593,6 +593,35 @@ float world_scatter_breakup(float3 world_pos) {
     return clamp(1.0 + (w1 * w2) * 0.14, 0.82, 1.16);
 }
 
+float eval_oren_nayar(float3 n, float3 v_to_cam, float3 l_dir, float roughness) {
+    float ndl = max(dot(n, l_dir), 0.0);
+    float ndv = max(dot(n, v_to_cam), 0.0);
+    float s2 = saturate(roughness);
+    float sigma2 = s2 * s2;
+    float a = 1.0 - 0.5 * (sigma2 / (sigma2 + 0.33));
+    float b = 0.45 * (sigma2 / (sigma2 + 0.09));
+    float3 v_perp = v_to_cam - n * ndv;
+    float3 l_perp = l_dir - n * ndl;
+    float cos_phi = saturate(dot(v_perp, l_perp) * rsqrt(max(dot(v_perp, v_perp) * dot(l_perp, l_perp), 1e-6)));
+    float sin_alpha = sqrt(max(1.0 - min(ndl, ndv) * min(ndl, ndv), 0.0));
+    float max_c = max(ndl, ndv);
+    float tan_beta = sqrt(max(1.0 - max_c * max_c, 0.0)) / max(max_c, 0.08);
+    return ndl * (a + b * cos_phi * sin_alpha * min(tan_beta, 2.2));
+}
+
+float3 air_extinction_rgb(float dist) {
+    float d = max(dist, 0.0);
+    return exp(-d * float3(0.0020, 0.0028, 0.0042));
+}
+
+float3 thermal_core_to_rim(uint kind, float dist, float radius) {
+    if (kind == 0u || kind == 1u) {
+        float r = saturate(dist / max(radius, 1.0));
+        return lerp(float3(1.08, 1.04, 0.94), float3(1.06, 0.80, 0.56), smoothstep(0.05, 0.85, r));
+    }
+    return float3(1.0, 1.0, 1.0);
+}
+
 // Karis sphere-area-light modified GGX specular microfacet lobe.
 float eval_point_light_ggx(
     float3 normal,
@@ -2076,9 +2105,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             if (!is_thin_fol && raw_cos <= -0.04) {
                 continue;
             }
+            float horizon_fade = saturate(1.0 + dot(normal, to_l * inv_pl_dist) * 1.45);
+            float on_diff = eval_oren_nayar(pl_normal, -view_dir, to_l * inv_pl_dist, roughness) * (horizon_fade * horizon_fade);
             float pl_ndl = is_thin_fol
                 ? clamp((raw_cos + 0.48) / 1.48, 0.18, 1.0)
-                : pow(saturate((raw_cos + 0.04) / 1.04), 1.12);
+                : on_diff;
             if (pl_ndl <= 0.001) {
                 continue;
             }
@@ -2089,7 +2120,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float4 pl_ci = params.point_lights_col_int[li];
             uint pl_kind = classify_point_light(pl_pr.w, pl_ci.rgb, pl_ci.w);
             float4 pl_anim = point_light_anim(pl_pr.xyz, pl_kind, params.point_light_bvh_meta.y);
-            float3 eff_col = pl_ci.rgb * pl_anim.rgb;
+            float3 eff_col = pl_ci.rgb * pl_anim.rgb * air_extinction_rgb(pl_dist) * thermal_core_to_rim(pl_kind, pl_dist, pl_pr.w);
             float eff_int = pl_ci.w * pl_anim.a;
             float3 l_dir_eval = to_l * inv_pl_dist;
             float r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
@@ -2244,9 +2275,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         // Hue-preserving soft-shoulder highlight rolloff: keeps normal lights vivid while
         // preventing stacked/close-range effects from clipping to solid white.
         float pl_peak = max(point_lighting.r, max(point_lighting.g, point_lighting.b));
-        if (pl_peak > 1.35) {
-            float comp = 1.35 + (pl_peak - 1.35) / (1.0 + (pl_peak - 1.35) * 0.65);
-            point_lighting *= (comp / pl_peak);
+        if (pl_peak > 1.25) {
+            float comp = 1.25 + (pl_peak - 1.25) / (1.0 + (pl_peak - 1.25) * 0.68);
+            float desat = saturate((pl_peak - 1.25) * 0.22) * 0.42;
+            float l_avg = dot(point_lighting, float3(0.2126, 0.7152, 0.0722));
+            point_lighting = lerp(point_lighting, float3(l_avg, l_avg, l_avg), desat) * (comp / pl_peak);
         }
         bool is_fol_tint = is_foliage_surf || (raster_rgb.g > raster_rgb.b * 1.08 && raster_rgb.g > 0.08)
             || (raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.16);

@@ -1499,6 +1499,39 @@ fn world_scatter_breakup(world_pos: vec3<f32>) -> f32 {
     return clamp(1.0 + (w1 * w2) * 0.14, 0.82, 1.16);
 }
 
+// Real-world Oren-Nayar rough diffuse retro-reflection for stone, soil, brick, plaster & wood.
+fn eval_oren_nayar(n: vec3<f32>, v_to_cam: vec3<f32>, l_dir: vec3<f32>, roughness: f32) -> f32 {
+    let ndl = max(dot(n, l_dir), 0.0);
+    let ndv = max(dot(n, v_to_cam), 0.0);
+    let s2 = clamp(roughness, 0.0, 1.0);
+    let sigma2 = s2 * s2;
+    let a = 1.0 - 0.5 * (sigma2 / (sigma2 + 0.33));
+    let b = 0.45 * (sigma2 / (sigma2 + 0.09));
+    let v_perp = v_to_cam - n * ndv;
+    let l_perp = l_dir - n * ndl;
+    let cos_phi = clamp(dot(v_perp, l_perp) * inverseSqrt(max(dot(v_perp, v_perp) * dot(l_perp, l_perp), 1e-6)), 0.0, 1.0);
+    let sin_alpha = sqrt(max(1.0 - min(ndl, ndv) * min(ndl, ndv), 0.0));
+    let max_c = max(ndl, ndv);
+    let tan_beta = sqrt(max(1.0 - max_c * max_c, 0.0)) / max(max_c, 0.08);
+    return ndl * (a + b * cos_phi * sin_alpha * min(tan_beta, 2.2));
+}
+
+// Subtle Beer-Lambert Rayleigh/Mie air extinction: blue scatters out slightly faster over distance.
+fn air_extinction_rgb(dist: f32) -> vec3<f32> {
+    let d = max(dist, 0.0);
+    return exp(-d * vec3<f32>(0.0020, 0.0028, 0.0042));
+}
+
+// Dual-temperature core-to-rim colour shift for realistic firelight & paper lanterns.
+fn thermal_core_to_rim(kind: u32, dist: f32, radius: f32) -> vec3<f32> {
+    if (kind == 0u || kind == 1u) {
+        let r = clamp(dist / max(radius, 1.0), 0.0, 1.0);
+        // Hot golden-white core -> deep warm amber outer edge.
+        return mix(vec3<f32>(1.08, 1.04, 0.94), vec3<f32>(1.06, 0.80, 0.56), smoothstep(0.05, 0.85, r));
+    }
+    return vec3<f32>(1.0);
+}
+
 // Karis sphere-area-light modified GGX specular microfacet lobe.
 fn eval_point_light_ggx(
     normal: vec3<f32>,
@@ -2875,10 +2908,11 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     if (!is_thin_fol && raw_cos <= -0.04) {
                         continue;
                     }
-                    // Smooth wrap ONLY on grass/foliage/thin cards to eliminate pixelated light/dark edges;
-                    // solid ground/walls keep crisp Oren-Nayar-like falloff.
+                    // Oren-Nayar rough diffuse on solid stone/wood/ground; smooth wrap on grass/thin cards.
+                    let horizon_fade = clamp(1.0 + dot(normal, l_dir) * 1.45, 0.0, 1.0);
+                    let on_diff = eval_oren_nayar(pl_normal, -view_dir, l_dir, roughness) * (horizon_fade * horizon_fade);
                     let pl_ndl = select(
-                        pow(clamp((raw_cos + 0.04) / 1.04, 0.0, 1.0), 1.12),
+                        on_diff,
                         clamp((raw_cos + 0.48) / 1.48, 0.18, 1.0),
                         is_thin_fol,
                     );
@@ -2892,7 +2926,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let pl_ci = params.point_lights_col_int[li];
                     let pl_kind = classify_point_light(pl_pr.w, pl_ci.rgb, pl_ci.w);
                     let pl_anim = point_light_anim(pl_pr.xyz, pl_kind, params.point_light_bvh_meta.y);
-                    let eff_col = pl_ci.rgb * pl_anim.rgb;
+                    let eff_col = pl_ci.rgb * pl_anim.rgb * air_extinction_rgb(pl_dist) * thermal_core_to_rim(pl_kind, pl_dist, pl_pr.w);
                     let eff_int = pl_ci.w * pl_anim.a;
                     let r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
                     let wet_gloss = select(1.0, mix(1.0, 0.42, smoothstep(0.60, 0.92, pl_normal.y)), bits_weather);
@@ -3053,9 +3087,11 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         let pl_peak = max(point_lighting.r, max(point_lighting.g, point_lighting.b));
-        if (pl_peak > 1.35) {
-            let comp = 1.35 + (pl_peak - 1.35) / (1.0 + (pl_peak - 1.35) * 0.65);
-            point_lighting = point_lighting * (comp / pl_peak);
+        if (pl_peak > 1.25) {
+            let comp = 1.25 + (pl_peak - 1.25) / (1.0 + (pl_peak - 1.25) * 0.68);
+            let desat = clamp((pl_peak - 1.25) * 0.22, 0.0, 0.42);
+            let l_avg = dot(point_lighting, vec3<f32>(0.2126, 0.7152, 0.0722));
+            point_lighting = mix(point_lighting, vec3<f32>(l_avg), desat) * (comp / pl_peak);
         }
         // Round 3 #5: Subtle albedo chromatic response so colored walls/wood/leaves react naturally to lights.
         let is_fol_tint = (raster_rgb.g > raster_rgb.b * 1.08 && raster_rgb.g > 0.08)
