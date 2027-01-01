@@ -63,6 +63,7 @@ pub struct Draw {
     view_slot: std::cell::Cell<usize>,
     // Bind groups retain references to these resources internally.
     _textures: HashMap<String, model_texture_gpu::TrackedTexture>,
+    emissive_palettes: HashMap<String, model_texture_gpu::EmissivePalette>,
     _sampler: wgpu::Sampler,
     indices: crate::mem_stats::TrackedGpuBuffer,
 }
@@ -198,6 +199,7 @@ impl Draw {
         });
         let mut pipelines = HashMap::new();
         let mut textures = HashMap::new();
+        let mut emissive_palettes = HashMap::new();
         let mut binding_indices: HashMap<String, usize> = HashMap::new();
         let mut bindings = Vec::new();
         let mut gpu_quads = Vec::with_capacity(quads.len());
@@ -278,6 +280,7 @@ impl Draw {
                 });
                 let idx = bindings.len();
                 bindings.push(binding);
+                emissive_palettes.insert(quad.texture.clone(), model_texture_gpu::sample_emissive_palette(&bytes));
                 textures.insert(quad.texture.clone(), texture);
                 binding_indices.insert(quad.texture.clone(), idx);
                 idx
@@ -310,11 +313,16 @@ impl Draw {
                 uniform_stride: uniform_stride as u32,
                 view_slot: std::cell::Cell::new(0),
                 _textures: textures,
+                emissive_palettes,
                 _sampler: sampler,
                 indices,
             },
             warnings,
         ))
+    }
+
+    pub fn texture_emissive_palette(&self, texture: &str) -> Option<model_texture_gpu::EmissivePalette> {
+        self.emissive_palettes.get(texture).copied()
     }
 
     pub fn update(

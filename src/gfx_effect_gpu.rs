@@ -208,6 +208,8 @@ struct TextureEntry {
     view: wgpu::TextureView,
     /// Dominant linear emissive RGB extracted once at load time for RT effect lighting.
     emissive_color: [f32; 3],
+    /// Up to 3 dominant linear emissive RGB clusters for multi-colour RT effect lighting.
+    emissive_palette: model_texture_gpu::EmissivePalette,
 }
 
 struct Bucket {
@@ -594,6 +596,7 @@ impl Draw {
                 texture,
                 view,
                 emissive_color: [1.0, 1.0, 1.0],
+                emissive_palette: model_texture_gpu::EmissivePalette::DEFAULT_WHITE,
             }
         };
         Ok(Self {
@@ -677,6 +680,17 @@ impl Draw {
             .get(&texture_id)
             .map(|entry| entry.emissive_color)
             .unwrap_or([1.0, 1.0, 1.0])
+    }
+
+    pub fn texture_emissive_palette(&self, texture: &str) -> model_texture_gpu::EmissivePalette {
+        effect_texture_id(texture)
+            .and_then(|id| self.textures.get(&id))
+            .map(|e| e.emissive_palette)
+            .unwrap_or(model_texture_gpu::EmissivePalette::DEFAULT_WHITE)
+    }
+
+    pub fn texture_emissive_palette_id(&self, texture_id: u32) -> Option<model_texture_gpu::EmissivePalette> {
+        self.textures.get(&texture_id).map(|entry| entry.emissive_palette)
     }
 
     pub fn vertex_count(&self) -> usize {
@@ -1100,13 +1114,15 @@ impl Draw {
                     ) {
                         Ok(texture) => {
                             let view = texture.create_view(&Default::default());
-                            let emissive_color = model_texture_gpu::sample_emissive_rgb(&bytes);
+                            let emissive_palette = model_texture_gpu::sample_emissive_palette(&bytes);
+                            let emissive_color = emissive_palette.primary();
                             self.textures.insert(
                                 key.texture,
                                 TextureEntry {
                                     texture,
                                     view,
                                     emissive_color,
+                                    emissive_palette,
                                 },
                             );
                         }

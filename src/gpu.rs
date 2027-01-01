@@ -90,7 +90,32 @@ type EffectLightCluster = (
     u32,
 );
 
-/// Add one quad/decal/mesh sample to the clustered effect-light grid.
+/// Classifies an RGB colour into a compact hue bucket (`0..=7`) so multi-colour
+/// world effects, Walker flight gear, and mounts preserve each distinct real hue
+/// instead of averaging everything inside one cell into a single muddy colour.
+fn effect_hue_bucket(rgb: glam::Vec3) -> i32 {
+    let r = rgb.x.max(0.0);
+    let g = rgb.y.max(0.0);
+    let b = rgb.z.max(0.0);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    // Lower threshold (0.08) preserves soft ice/rose/gold pastel glows instead of collapsing to white.
+    if max_c <= 1e-4 || delta / max_c < 0.08 {
+        return 7; // Neutral white / silver
+    }
+    let hue = if (max_c - r).abs() <= 1e-5 {
+        ((g - b) / delta).rem_euclid(6.0)
+    } else if (max_c - g).abs() <= 1e-5 {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    };
+    // 0: red/crimson, 1: orange/gold, 2: yellow-green, 3: green, 4: cyan/aqua, 5: blue, 6: violet/magenta
+    ((hue * (7.0 / 6.0)).floor() as i32).clamp(0, 6)
+}
+
+/// Add one quad/decal/mesh sample to the hue-bucketed clustered effect-light grid.
 #[allow(clippy::too_many_arguments)]
 fn add_effect_light_sample(
     camera_pos: glam::Vec3,
@@ -101,6 +126,7 @@ fn add_effect_light_sample(
     vert_rgba: [f32; 4],
     tex_rgb: glam::Vec3,
     mat_emissive: glam::Vec3,
+    palette_weight: f32,
     is_mesh: bool,
     is_additive: bool,
 ) {
@@ -135,11 +161,14 @@ fn add_effect_light_sample(
     if !is_additive {
         col *= 0.85;
     }
-    let lum = peak;
+    let lum = peak * palette_weight;
     let radius = (extent * 4.2).clamp(18.0, 60.0);
+    let bucket = effect_hue_bucket(col);
+    // Encode hue bucket in Y while clamping world cell Y to stay well below Walker's 1_000_000 offset.
+    let cy = ((center.y / 8.0).floor() as i32).clamp(-60_000, 60_000);
     let cell = (
         (center.x / 8.0).floor() as i32,
-        (center.y / 8.0).floor() as i32,
+        cy * 8 + bucket,
         (center.z / 8.0).floor() as i32,
     );
     let entry = grid.entry(cell).or_insert((
@@ -163,32 +192,8 @@ fn add_effect_light_sample(
     entry.7 += 1;
 }
 
-/// Classifies an RGB colour into a compact hue bucket (`0..=7`) so multi-colour
-/// Walker flight gear / mount effects preserve each distinct real light colour
-/// instead of averaging everything inside one 8x8x8 cell into a single muddy hue.
-fn walker_effect_hue_bucket(rgb: glam::Vec3) -> i32 {
-    let r = rgb.x.max(0.0);
-    let g = rgb.y.max(0.0);
-    let b = rgb.z.max(0.0);
-    let max_c = r.max(g).max(b);
-    let min_c = r.min(g).min(b);
-    let delta = max_c - min_c;
-    if max_c <= 1e-4 || delta / max_c < 0.18 {
-        return 7; // Neutral white / silver
-    }
-    let hue = if (max_c - r).abs() <= 1e-5 {
-        ((g - b) / delta).rem_euclid(6.0)
-    } else if (max_c - g).abs() <= 1e-5 {
-        (b - r) / delta + 2.0
-    } else {
-        (r - g) / delta + 4.0
-    };
-    // 0: red/crimson, 1: orange/gold, 2: yellow-green, 3: green, 4: cyan/aqua, 5: blue, 6: violet/magenta
-    ((hue * (7.0 / 6.0)).floor() as i32).clamp(0, 6)
-}
-
-/// Inserts a Walker flight/equipment effect quad into a hue-separated cluster cell
-/// so multi-colour wings, swords, and mount auras emit distinct real-colour point lights.
+/// Inserts a Walker flight/equipment/mount effect sample into a height- and hue-separated
+/// cluster cell so stacked or multi-colour wings, swords, and mounts emit distinct real lights.
 #[allow(clippy::too_many_arguments)]
 fn add_walker_effect_light_sample(
     camera_pos: glam::Vec3,
@@ -198,6 +203,7 @@ fn add_walker_effect_light_sample(
     extent: f32,
     vert_rgba: [f32; 4],
     tex_rgb: glam::Vec3,
+    palette_weight: f32,
     is_additive: bool,
 ) {
     if !center.is_finite() || center.distance_squared(camera_pos) > max_eff_d_sq {
@@ -220,13 +226,13 @@ fn add_walker_effect_light_sample(
     if !is_additive {
         col *= 0.85;
     }
-    let bucket = walker_effect_hue_bucket(col);
-    // Offset the cell Y index well above world coords so hue-split Walker clusters
-    // never collide with world-space static effect bins, while still smoothing via EMA.
+    let bucket = effect_hue_bucket(col);
+    // Offset Y index well above world coords while preserving vertical separation (6 m bins).
+    let cy = ((center.y / 6.0).floor() as i32).clamp(-60_000, 60_000);
     let cell = (
-        (center.x / 10.0).floor() as i32,
-        1_000_000 + bucket,
-        (center.z / 10.0).floor() as i32,
+        (center.x / 8.0).floor() as i32,
+        1_000_000 + cy * 8 + bucket,
+        (center.z / 8.0).floor() as i32,
     );
     let radius = (extent * 3.8).clamp(14.0, 42.0);
     let entry = grid.entry(cell).or_insert((
@@ -239,15 +245,72 @@ fn add_walker_effect_light_sample(
         0.0,
         0,
     ));
-    let w_col = peak * extent.sqrt();
+    let w_col = peak * palette_weight * extent.sqrt();
     entry.0 += center;
     entry.1 = entry.1.min(center);
     entry.2 = entry.2.max(center);
     entry.3 += col * w_col;
     entry.4 += w_col;
     entry.5 = entry.5.max(radius);
-    entry.6 = entry.6.max(peak);
+    entry.6 = entry.6.max(peak * palette_weight);
     entry.7 += 1;
+}
+
+/// Splits a quad with strong per-corner colour gradients into 2 opposing edge-pair samples
+/// (instead of averaging red+blue into flat purple before hue bucketing).
+fn quad_color_samples(
+    p: [glam::Vec3; 4],
+    extent: f32,
+    vc: Option<[[f32; 4]; 4]>,
+    fallback: [f32; 4],
+) -> ([(glam::Vec3, f32, [f32; 4]); 2], usize) {
+    let center = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+    let Some(c) = vc else {
+        return ([(center, extent, fallback), (center, extent, fallback)], 1);
+    };
+    let avg = [
+        (c[0][0] + c[1][0] + c[2][0] + c[3][0]) * 0.25,
+        (c[0][1] + c[1][1] + c[2][1] + c[3][1]) * 0.25,
+        (c[0][2] + c[1][2] + c[2][2] + c[3][2]) * 0.25,
+        (c[0][3] + c[1][3] + c[2][3] + c[3][3]) * 0.25,
+    ];
+    if extent < 2.0 {
+        return ([(center, extent, avg), (center, extent, avg)], 1);
+    }
+    let ch_diff = |a: [f32; 4], b: [f32; 4]| -> f32 {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+    // Compare both opposite-edge splits: (0,1 vs 2,3) and (0,3 vs 1,2).
+    let avg_pair = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
+        [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5, (a[3] + b[3]) * 0.5]
+    };
+    let c01 = avg_pair(c[0], c[1]);
+    let c23 = avg_pair(c[2], c[3]);
+    let c03 = avg_pair(c[0], c[3]);
+    let c12 = avg_pair(c[1], c[2]);
+    let d01_23 = ch_diff(c01, c23);
+    let d03_12 = ch_diff(c03, c12);
+    if d01_23.max(d03_12) < 0.22 {
+        return ([(center, extent, avg), (center, extent, avg)], 1);
+    }
+    let sub_ext = (extent * 0.72).max(0.8);
+    if d01_23 >= d03_12 {
+        (
+            [
+                ((p[0] + p[1]) * 0.5, sub_ext, c01),
+                ((p[2] + p[3]) * 0.5, sub_ext, c23),
+            ],
+            2,
+        )
+    } else {
+        (
+            [
+                ((p[0] + p[3]) * 0.5, sub_ext, c03),
+                ((p[1] + p[2]) * 0.5, sub_ext, c12),
+            ],
+            2,
+        )
+    }
 }
 
 /// Rasterises moving actors' world-space triangles into the shared object-motion
@@ -8170,8 +8233,9 @@ impl Renderer {
                                 },
                                 None => None,
                             };
-                            let (center, extent, vert_rgba, mat_emissive) = if let Some(mesh) = mesh
-                            {
+                            let is_mesh = q.mesh_index.is_some();
+                            let palette = models.effect_texture_emissive_palette_id(q.texture_id);
+                            if let Some(mesh) = mesh {
                                 if mesh.vertices.is_empty() {
                                     continue;
                                 }
@@ -8186,9 +8250,9 @@ impl Renderer {
                                     vmax = vmax.max(p);
                                     idx += step;
                                 }
-                                let c = (vmin + vmax) * 0.5;
-                                let ext = (vmax - vmin).length().clamp(1.0, 28.0);
-                                let em = mesh
+                                let center = (vmin + vmax) * 0.5;
+                                let extent = (vmax - vmin).length().clamp(1.0, 28.0);
+                                let mat_emissive = mesh
                                     .material
                                     .map(|m| {
                                         glam::Vec3::new(
@@ -8198,7 +8262,27 @@ impl Renderer {
                                         )
                                     })
                                     .unwrap_or(glam::Vec3::ZERO);
-                                (c, ext, q.color, em)
+                                for &(pal_rgb, pal_w) in palette.as_slice() {
+                                    let raw_tex = glam::Vec3::from_array(pal_rgb);
+                                    let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
+                                        glam::Vec3::ONE
+                                    } else {
+                                        raw_tex
+                                    };
+                                    add_effect_light_sample(
+                                        camera.pos,
+                                        max_eff_d_sq,
+                                        grid,
+                                        center,
+                                        extent,
+                                        q.color,
+                                        tex_rgb,
+                                        mat_emissive,
+                                        pal_w,
+                                        is_mesh,
+                                        is_additive,
+                                    );
+                                }
                             } else {
                                 let p0 = glam::Vec3::from_array(q.positions[0]);
                                 if (p0.x - camera.pos.x).abs() > max_eff_d
@@ -8209,44 +8293,37 @@ impl Renderer {
                                 let p1 = glam::Vec3::from_array(q.positions[1]);
                                 let p2 = glam::Vec3::from_array(q.positions[2]);
                                 let p3 = glam::Vec3::from_array(q.positions[3]);
-                                let c = (p0 + p1 + p2 + p3) * 0.25;
-                                let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                                // Read per-corner vertex_colors when present (A3DGridDecalEx
-                                // beams, rings, curtains, dungeon entry circles).
-                                let rgba = if let Some(vc) = q.vertex_colors {
-                                    [
-                                        (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
-                                        (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
-                                        (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
-                                        (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
-                                    ]
-                                } else {
-                                    q.color
-                                };
-                                (c, ext, rgba, glam::Vec3::ZERO)
-                            };
-
-                            let is_mesh = q.mesh_index.is_some();
-                            let raw_tex = glam::Vec3::from_array(
-                                models.effect_texture_emissive_id(q.texture_id),
-                            );
-                            let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
-                                glam::Vec3::ONE
-                            } else {
-                                raw_tex
-                            };
-                            add_effect_light_sample(
-                                camera.pos,
-                                max_eff_d_sq,
-                                grid,
-                                center,
-                                extent,
-                                vert_rgba,
-                                tex_rgb,
-                                mat_emissive,
-                                is_mesh,
-                                is_additive,
-                            );
+                                let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                                let (samples, sample_count) = quad_color_samples(
+                                    [p0, p1, p2, p3],
+                                    extent,
+                                    q.vertex_colors,
+                                    q.color,
+                                );
+                                for &(center, sub_ext, vert_rgba) in &samples[..sample_count] {
+                                    for &(pal_rgb, pal_w) in palette.as_slice() {
+                                        let raw_tex = glam::Vec3::from_array(pal_rgb);
+                                        let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
+                                            glam::Vec3::ONE
+                                        } else {
+                                            raw_tex
+                                        };
+                                        add_effect_light_sample(
+                                            camera.pos,
+                                            max_eff_d_sq,
+                                            grid,
+                                            center,
+                                            sub_ext,
+                                            vert_rgba,
+                                            tex_rgb,
+                                            glam::Vec3::ZERO,
+                                            pal_w,
+                                            is_mesh,
+                                            is_additive,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     if walker_lights {
@@ -8265,41 +8342,43 @@ impl Renderer {
                             let p1 = glam::Vec3::from_array(q.positions[1]);
                             let p2 = glam::Vec3::from_array(q.positions[2]);
                             let p3 = glam::Vec3::from_array(q.positions[3]);
-                            let center = (p0 + p1 + p2 + p3) * 0.25;
                             let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                            let rgba = if let Some(vc) = q.vertex_colors {
-                                [
-                                    (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
-                                    (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
-                                    (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
-                                    (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
-                                ]
-                            } else {
-                                q.color
-                            };
                             let is_additive = q.destination_blend == 2
                                 || q.source_blend == 2
                                 || q.destination_blend == 4;
-                            let tex_rgb = self.models.as_ref().map_or(glam::Vec3::ONE, |m| {
-                                let raw = glam::Vec3::from_array(
-                                    m.effect_texture_emissive_id(q.texture_id),
-                                );
-                                if raw.x.max(raw.y).max(raw.z) < 0.05 {
-                                    glam::Vec3::ONE
-                                } else {
-                                    raw
-                                }
-                            });
-                            add_walker_effect_light_sample(
-                                camera.pos,
-                                max_eff_d_sq,
-                                grid,
-                                center,
+                            // Look up textures in Walker's OWN effect cache so flight/mount textures
+                            // never miss or collide with world-model texture IDs.
+                            let palette = self
+                                .modules
+                                .walker_effect_texture_emissive_palette_id(q.texture_id)
+                                .unwrap_or(crate::model_texture_gpu::EmissivePalette::DEFAULT_WHITE);
+                            let (samples, sample_count) = quad_color_samples(
+                                [p0, p1, p2, p3],
                                 extent,
-                                rgba,
-                                tex_rgb,
-                                is_additive,
+                                q.vertex_colors,
+                                q.color,
                             );
+                            for &(center, sub_ext, vert_rgba) in &samples[..sample_count] {
+                                for &(pal_rgb, pal_w) in palette.as_slice() {
+                                    let raw = glam::Vec3::from_array(pal_rgb);
+                                    let tex_rgb = if raw.x.max(raw.y).max(raw.z) < 0.05 {
+                                        glam::Vec3::ONE
+                                    } else {
+                                        raw
+                                    };
+                                    add_walker_effect_light_sample(
+                                        camera.pos,
+                                        max_eff_d_sq,
+                                        grid,
+                                        center,
+                                        sub_ext,
+                                        vert_rgba,
+                                        tex_rgb,
+                                        pal_w,
+                                        is_additive,
+                                    );
+                                }
+                            }
                         }
                         for q in walker_static_quads {
                             let p0 = glam::Vec3::from_array(q.vertices[0].position);
@@ -8311,44 +8390,49 @@ impl Renderer {
                             let p1 = glam::Vec3::from_array(q.vertices[1].position);
                             let p2 = glam::Vec3::from_array(q.vertices[2].position);
                             let p3 = glam::Vec3::from_array(q.vertices[3].position);
-                            let center = (p0 + p1 + p2 + p3) * 0.25;
                             let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
                             let colors = &q.vertices;
-                            let rgba = [
-                                (colors[0].color[0]
-                                    + colors[1].color[0]
-                                    + colors[2].color[0]
-                                    + colors[3].color[0])
-                                    * 0.25,
-                                (colors[0].color[1]
-                                    + colors[1].color[1]
-                                    + colors[2].color[1]
-                                    + colors[3].color[1])
-                                    * 0.25,
-                                (colors[0].color[2]
-                                    + colors[1].color[2]
-                                    + colors[2].color[2]
-                                    + colors[3].color[2])
-                                    * 0.25,
-                                (colors[0].color[3]
-                                    + colors[1].color[3]
-                                    + colors[2].color[3]
-                                    + colors[3].color[3])
-                                    * 0.25,
+                            let vc = [
+                                colors[0].color,
+                                colors[1].color,
+                                colors[2].color,
+                                colors[3].color,
                             ];
                             let is_additive = q.destination_blend == 2
                                 || q.source_blend == 2
                                 || q.destination_blend == 4;
-                            add_walker_effect_light_sample(
-                                camera.pos,
-                                max_eff_d_sq,
-                                grid,
-                                center,
+                            // Resolve real texture colour from Walker's static GFX decal cache by path.
+                            let palette = self
+                                .modules
+                                .walker_static_effect_texture_emissive_palette(&q.texture)
+                                .unwrap_or(crate::model_texture_gpu::EmissivePalette::DEFAULT_WHITE);
+                            let (samples, sample_count) = quad_color_samples(
+                                [p0, p1, p2, p3],
                                 extent,
-                                rgba,
-                                glam::Vec3::ONE,
-                                is_additive,
+                                Some(vc),
+                                vc[0],
                             );
+                            for &(center, sub_ext, vert_rgba) in &samples[..sample_count] {
+                                for &(pal_rgb, pal_w) in palette.as_slice() {
+                                    let raw = glam::Vec3::from_array(pal_rgb);
+                                    let tex_rgb = if raw.x.max(raw.y).max(raw.z) < 0.05 {
+                                        glam::Vec3::ONE
+                                    } else {
+                                        raw
+                                    };
+                                    add_walker_effect_light_sample(
+                                        camera.pos,
+                                        max_eff_d_sq,
+                                        grid,
+                                        center,
+                                        sub_ext,
+                                        vert_rgba,
+                                        tex_rgb,
+                                        pal_w,
+                                        is_additive,
+                                    );
+                                }
+                            }
                         }
                     }
                     // Temporally smooth & holdover effect lights so particle spawn/despawn
@@ -8372,8 +8456,8 @@ impl Renderer {
                         let peak = colour.x.max(colour.y).max(colour.z).max(1e-4);
                         if peak > 1.0 {
                             colour /= peak;
-                        } else if peak < 0.75 {
-                            colour *= (0.75 / peak).min(2.2);
+                        } else if peak < 0.35 {
+                            colour *= (0.35 / peak).min(1.5);
                         }
                         let size_boost = (1.0 + span * 0.03).min(1.45);
                         let intensity =

@@ -3413,6 +3413,15 @@ impl World {
         }
     }
 
+    pub fn effect_texture_emissive_palette_id(&self, texture_id: u32) -> crate::model_texture_gpu::EmissivePalette {
+        match &self.effects {
+            Some(draw) => draw
+                .texture_emissive_palette_id(texture_id)
+                .unwrap_or(crate::model_texture_gpu::EmissivePalette::DEFAULT_WHITE),
+            None => crate::model_texture_gpu::EmissivePalette::DEFAULT_WHITE,
+        }
+    }
+
     /// Roots whose animated graph would not build, as `origin: error`. Their
     /// lights still run, so these are kept apart from [`Self::gfx_failures`].
     pub fn effect_failures(&self) -> Vec<String> {

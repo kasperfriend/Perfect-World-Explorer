@@ -1880,6 +1880,28 @@ impl Walker {
     pub fn static_effect_quads(&self) -> &[gfx_decal::Quad] {
         self.gpu.as_ref().map_or(&[], |gpu| &gpu.quads)
     }
+
+    /// Looks up a texture's multi-colour emissive palette from Walker's own animated effect cache.
+    pub fn effect_texture_emissive_palette_id(
+        &self,
+        texture_id: u32,
+    ) -> Option<crate::model_texture_gpu::EmissivePalette> {
+        self.gpu
+            .as_ref()
+            .and_then(|gpu| gpu.effects.as_ref())
+            .and_then(|fx| fx.texture_emissive_palette_id(texture_id))
+    }
+
+    /// Looks up a texture's multi-colour emissive palette from Walker's static GFX decal cache.
+    pub fn static_effect_texture_emissive_palette(
+        &self,
+        texture: &str,
+    ) -> Option<crate::model_texture_gpu::EmissivePalette> {
+        self.gpu
+            .as_ref()
+            .and_then(|gpu| gpu.gfx.as_ref())
+            .and_then(|gfx| gfx.texture_emissive_palette(texture))
+    }
 }
 
 #[cfg(test)]

@@ -213,6 +213,20 @@ impl Modules {
         self.walker.static_effect_quads()
     }
 
+    pub fn walker_effect_texture_emissive_palette_id(
+        &self,
+        texture_id: u32,
+    ) -> Option<crate::model_texture_gpu::EmissivePalette> {
+        self.walker.effect_texture_emissive_palette_id(texture_id)
+    }
+
+    pub fn walker_static_effect_texture_emissive_palette(
+        &self,
+        texture: &str,
+    ) -> Option<crate::model_texture_gpu::EmissivePalette> {
+        self.walker.static_effect_texture_emissive_palette(texture)
+    }
+
     pub fn walker_zoom(&mut self, steps: f32) {
         self.walker.zoom(steps);
     }

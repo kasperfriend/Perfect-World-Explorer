@@ -1063,40 +1063,88 @@ pub fn upload_solid_rgba8(
 /// Extract the dominant linear emissive RGB colour of an effect texture (DDS or
 /// TGA/BMP/PNG) once at load time so white-tinted glowing effects (beams,
 /// portals, rings, wandering lights) cast light matching their real texture hue.
-pub fn sample_emissive_rgb(bytes: &[u8]) -> [f32; 3] {
+/// Up to 3 dominant linear emissive RGB clusters extracted from an effect texture.
+/// Each entry is `(linear_rgb, normalized_weight)`.
+#[derive(Copy, Clone, Debug)]
+pub struct EmissivePalette {
+    pub colors: [([f32; 3], f32); 3],
+    pub len: u8,
+}
+
+impl EmissivePalette {
+    pub const DEFAULT_WHITE: Self = Self {
+        colors: [([1.0, 1.0, 1.0], 1.0), ([0.0, 0.0, 0.0], 0.0), ([0.0, 0.0, 0.0], 0.0)],
+        len: 1,
+    };
+
+    pub fn as_slice(&self) -> &[([f32; 3], f32)] {
+        &self.colors[..self.len as usize]
+    }
+
+    pub fn primary(&self) -> [f32; 3] {
+        if self.len > 0 {
+            self.colors[0].0
+        } else {
+            [1.0, 1.0, 1.0]
+        }
+    }
+}
+
+fn palette_hue_bucket(r: f32, g: f32, b: f32) -> usize {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    // Low threshold (0.08) preserves soft pastel ice/rose/gold hues instead of collapsing to white.
+    if max_c <= 1e-4 || delta / max_c < 0.08 {
+        return 7;
+    }
+    let hue = if (max_c - r).abs() <= 1e-5 {
+        ((g - b) / delta).rem_euclid(6.0)
+    } else if (max_c - g).abs() <= 1e-5 {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    };
+    ((hue * (7.0 / 6.0)).floor() as usize).clamp(0, 6)
+}
+
+/// Extracts up to 3 dominant linear emissive hue clusters from an effect texture
+/// so multi-colour wings, portals, runes, and spells keep their real secondary hues.
+pub fn sample_emissive_palette(bytes: &[u8]) -> EmissivePalette {
     let (w, h, rgba): (usize, usize, Vec<u8>) = if bytes.starts_with(b"DDS ") {
         let Ok(d) = Dds::parse(bytes) else {
-            return [1.0, 1.0, 1.0];
+            return EmissivePalette::DEFAULT_WHITE;
         };
         if d.mips.is_empty() {
-            return [1.0, 1.0, 1.0];
+            return EmissivePalette::DEFAULT_WHITE;
         }
-        // Pick a compact mip (~16x16..64x64) when available for fast O(1) color extraction.
+        // Pick a compact mip (~16x16..64x64) for fast hue extraction without losing secondary colours.
         let mip = d
             .mips
             .iter()
             .rev()
-            .find(|m| m.width >= 8 && m.height >= 8)
+            .find(|m| m.width >= 16 && m.height >= 16)
+            .or_else(|| d.mips.iter().rev().find(|m| m.width >= 8 && m.height >= 8))
             .unwrap_or(&d.mips[0]);
         let mut out = Vec::with_capacity((mip.width as usize) * (mip.height as usize) * 4);
         if append_mip(bytes, d.format, mip, &mut out).is_err() {
-            return [1.0, 1.0, 1.0];
+            return EmissivePalette::DEFAULT_WHITE;
         }
         (mip.width as usize, mip.height as usize, out)
     } else {
         let Ok((img, _)) = decode_rgba(bytes) else {
-            return [1.0, 1.0, 1.0];
+            return EmissivePalette::DEFAULT_WHITE;
         };
         let (iw, ih) = img.dimensions();
         (iw as usize, ih as usize, img.into_raw())
     };
     if w == 0 || h == 0 || rgba.len() < w * h * 4 {
-        return [1.0, 1.0, 1.0];
+        return EmissivePalette::DEFAULT_WHITE;
     }
-    let step_x = (w / 16).max(1);
-    let step_y = (h / 16).max(1);
-    let mut sum = [0.0f32; 3];
-    let mut w_sum = 0.0f32;
+    let step_x = (w / 24).max(1);
+    let step_y = (h / 24).max(1);
+    let mut bins = [([0.0f32; 3], 0.0f32); 8];
+    let mut total_w = 0.0f32;
     let mut y = 0usize;
     while y < h {
         let mut x = 0usize;
@@ -1106,42 +1154,74 @@ pub fn sample_emissive_rgb(bytes: &[u8]) -> [f32; 3] {
             let sg = rgba[idx + 1] as f32 / 255.0;
             let sb = rgba[idx + 2] as f32 / 255.0;
             let a = rgba[idx + 3] as f32 / 255.0;
-            // Approximate linear RGB (gamma 2.2 -> square).
             let r = sr * sr;
             let g = sg * sg;
             let b = sb * sb;
             let lum = r * 0.2126 + g * 0.7152 + b * 0.0722;
-            // Weight bright pixels strongly so black/transparent backgrounds
-            // around glowing rings, beams, and orbs never wash out the hue.
             let weight = lum * a.max(lum);
             if weight > 1e-4 {
-                sum[0] += r * weight;
-                sum[1] += g * weight;
-                sum[2] += b * weight;
-                w_sum += weight;
+                let b_idx = palette_hue_bucket(r, g, b);
+                bins[b_idx].0[0] += r * weight;
+                bins[b_idx].0[1] += g * weight;
+                bins[b_idx].0[2] += b * weight;
+                bins[b_idx].1 += weight;
+                total_w += weight;
             }
             x += step_x;
         }
         y += step_y;
     }
-    if w_sum <= 1e-5 {
-        return [1.0, 1.0, 1.0];
+    if total_w <= 1e-5 {
+        return EmissivePalette::DEFAULT_WHITE;
     }
-    let mut rgb = [sum[0] / w_sum, sum[1] / w_sum, sum[2] / w_sum];
-    // Normalize peak channel toward 1.0 and preserve vivid hue saturation.
-    let peak = rgb[0].max(rgb[1]).max(rgb[2]).max(1e-4);
-    if peak < 0.85 {
-        let lift = (0.85 / peak).min(3.0);
-        rgb[0] *= lift;
-        rgb[1] *= lift;
-        rgb[2] *= lift;
+    let mut ranked: Vec<([f32; 3], f32)> = bins
+        .iter()
+        .filter(|(_, bw)| *bw > 1e-5)
+        .map(|(sum, bw)| {
+            let mut rgb = [sum[0] / bw, sum[1] / bw, sum[2] / bw];
+            // Keep natural saturation and gentle peak lift only if very dark.
+            let peak = rgb[0].max(rgb[1]).max(rgb[2]).max(1e-4);
+            if peak > 1.0 {
+                rgb[0] /= peak;
+                rgb[1] /= peak;
+                rgb[2] /= peak;
+            } else if peak < 0.45 {
+                let lift = (0.45 / peak).min(2.0);
+                rgb[0] *= lift;
+                rgb[1] *= lift;
+                rgb[2] *= lift;
+            }
+            (rgb, *bw / total_w)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut out = EmissivePalette {
+        colors: [([0.0, 0.0, 0.0], 0.0); 3],
+        len: 0,
+    };
+    let mut kept_w = 0.0f32;
+    for (i, (rgb, w_frac)) in ranked.into_iter().take(3).enumerate() {
+        // Always keep dominant colour; include secondary/tertiary hues when meaningful (>= 12%).
+        if i > 0 && w_frac < 0.12 {
+            break;
+        }
+        out.colors[i] = (rgb, w_frac);
+        out.len += 1;
+        kept_w += w_frac;
     }
-    let avg = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
-    [
-        (avg + (rgb[0] - avg) * 1.25).clamp(0.02, 1.0),
-        (avg + (rgb[1] - avg) * 1.25).clamp(0.02, 1.0),
-        (avg + (rgb[2] - avg) * 1.25).clamp(0.02, 1.0),
-    ]
+    if out.len == 0 {
+        return EmissivePalette::DEFAULT_WHITE;
+    }
+    if kept_w > 1e-5 {
+        for i in 0..out.len as usize {
+            out.colors[i].1 /= kept_w;
+        }
+    }
+    out
+}
+
+pub fn sample_emissive_rgb(bytes: &[u8]) -> [f32; 3] {
+    sample_emissive_palette(bytes).primary()
 }
 
 fn upload_dds(
