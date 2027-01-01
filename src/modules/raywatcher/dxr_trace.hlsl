@@ -827,7 +827,7 @@ float light_bvh_box_hit(float3 minimum, float3 maximum, float3 origin, float3 in
     return entry <= exit ? entry : -1.0;
 }
 
-float3 trace_effect_light_reflections(float3 origin, float3 dir, float max_t, uint pl_count, float roughness) {
+float3 trace_effect_light_reflections(float3 origin, float3 dir, float max_t, uint pl_count, float roughness, bool is_water) {
     float3 glow_sum = float3(0.0, 0.0, 0.0);
     float time_phase = params.point_light_bvh_meta.y;
     float max_reach = min(max_t, 360.0);
@@ -883,6 +883,9 @@ float3 trace_effect_light_reflections(float3 origin, float3 dir, float max_t, ui
                     delta.z *= 0.62;
                     delta.y *= 1.45;
                 }
+                if (is_water) {
+                    delta.y *= 0.52;
+                }
                 float base_core = (kind == 2u || kind == 3u) ? clamp(pr.w * 0.13, 0.65, 3.6) : clamp(pr.w * 0.09, 0.42, 2.2);
                 float r_core = base_core * rough_spread;
                 float r2_out = r_core * r_core * 6.0;
@@ -916,7 +919,8 @@ float3 eval_point_light_halos(float3 eye, float3 view_dir, float surface_dist, f
         abs(view_dir.y) < 1e-12 ? (view_dir.y < 0.0 ? -1e-12 : 1e-12) : view_dir.y,
         abs(view_dir.z) < 1e-12 ? (view_dir.z < 0.0 ? -1e-12 : 1e-12) : view_dir.z);
     float3 inv_dir = 1.0 / safe_dir;
-    float media_density = lerp(0.010, 0.032, saturate(fog_t * 1.4));
+    float tod_scale = max(params.point_light_bvh_meta.z, 0.25);
+    float media_density = lerp(0.010, 0.032, saturate(fog_t * 1.4)) * tod_scale;
     float3 halo = float3(0.0, 0.0, 0.0);
     uint stack[10];
     uint stack_len = 0u;
@@ -961,9 +965,14 @@ float3 eval_point_light_halos(float3 eye, float3 view_dir, float surface_dist, f
                 float a_end = atan2(max_t - t_proj, d + soften);
                 float integral = max(a_end - a_start, 0.0) / (d + soften);
                 float win = 1.0 - saturate(d / halo_r);
+                float cos_theta = clamp(dot(normalize(to_l), view_dir), -1.0, 1.0);
+                float g = 0.55;
+                float g2 = g * g;
+                float hg_den = max(1.0 + g2 - 2.0 * g * cos_theta, 0.01);
+                float hg = clamp((1.0 - g2) / (hg_den * sqrt(hg_den)), 0.25, 2.8);
                 float kind_boost = (kind == 2u || kind == 3u || kind == 4u) ? 1.35 : 1.0;
                 float dist_fade = 1.0 / (1.0 + t_proj * 0.028);
-                halo += (ci.rgb * anim.rgb) * (ci.w * anim.a * integral * win * win * media_density * kind_boost * dist_fade);
+                halo += (ci.rgb * anim.rgb) * (ci.w * anim.a * integral * win * win * media_density * hg * kind_boost * dist_fade);
             }
         } else {
             stack[stack_len++] = (uint)node_max.w;
@@ -1580,7 +1589,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
 
             // Feature #8: Analytical reflections of animated world effects & point lights (skip negligible matte trims).
             if (bits_lighting && pl_count > 0u && fog_t < 0.92 && (is_water || trim_scale > 0.03)) {
-                float3 fx_refl = trace_effect_light_reflections(ray_origin, reflect_dir, eff_max_t, pl_count, roughness);
+                float3 fx_refl = trace_effect_light_reflections(ray_origin, reflect_dir, eff_max_t, pl_count, roughness, is_water);
                 refl_col += fx_refl * (fresnel * trim_scale * (1.0 - fog_t));
             }
 
@@ -2056,8 +2065,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float eff_int = pl_ci.w * pl_anim.a;
             float3 l_dir_eval = to_l * inv_pl_dist;
             float r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
-            float spec_lobe = eval_point_light_ggx(pl_normal, -view_dir, l_dir_eval, roughness, r_emit_s, pl_dist);
-            float w = eff_int * atten * (pl_ndl + spec_lobe * (is_water ? 0.90 : 0.55));
+            float wet_gloss = bits_weather ? lerp(1.0, 0.42, smoothstep(0.60, 0.92, pl_normal.y)) : 1.0;
+            float pl_rough = clamp(roughness * wet_gloss, 0.08, 1.0);
+            float spec_lobe = eval_point_light_ggx(pl_normal, -view_dir, l_dir_eval, pl_rough, r_emit_s, pl_dist);
+            float k_d = max(1.0 - min(spec_lobe * 0.45, 0.65), 0.35);
+            float w = eff_int * atten * (pl_ndl * k_d + spec_lobe * (is_water ? 1.15 : 0.75));
             float arch_boost = (pl_kind == 2u || pl_kind == 3u || pl_kind == 4u) ? 1.25 : 1.0;
             float p_hat = max(luma(eff_col), 0.05) * w * arch_boost;
             if (p_hat <= 1e-6) {
@@ -2156,21 +2168,32 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 float3 l_dir = to_l * inv_pl_dist;
                 float pl_vis = 1.0;
                 if (bits_shadows && pl_dist > 1.8) {
-                    float r_emit = clamp(pl_pr.w * 0.032, 0.16, 1.35);
+                    float4 r_ci_s = params.point_lights_col_int[idx];
+                    uint r_kind_s = classify_point_light(pl_pr.w, r_ci_s.rgb, r_ci_s.w);
+                    bool is_area_r = pl_pr.w >= 14.0 || r_kind_s == 2u || r_kind_s == 3u;
+                    float r_emit_base = is_area_r ? clamp(pl_pr.w * 0.12, 0.80, 3.60) : clamp(pl_pr.w * 0.036, 0.18, 1.40);
+                    float y_spread_r = is_area_r ? clamp(pl_pr.w * 0.08, 0.45, 2.40) : 0.0;
                     float3 l_up = abs(l_dir.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
                     float3 l_t = normalize(cross(l_up, l_dir));
                     float3 l_b = cross(l_dir, l_t);
-                    float ang = rot_angle + float(ri) * 2.39996323 + 1.1;
-                    float sa, ca;
-                    sincos(ang, sa, ca);
-                    float3 jitter_pt = pl_pr.xyz + (l_t * ca + l_b * sa) * (r_emit * sqrt(rand01(state)));
-                    float3 j_vec = jitter_pt - ray_origin;
-                    float j_dist = length(j_vec);
                     float self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
                     float pl_dyn_skip2 = (normal.y > 0.72) ? 0.14 : 0.62;
-                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, pl_dyn_skip2, opaque_offset, tri_count)) {
-                        pl_vis = 0.0;
+                    uint taps_r = (is_area_r && dist < 85.0) ? 2u : 1u;
+                    float vis_acc_r = 0.0;
+                    for (uint ai = 0u; ai < taps_r; ai = ai + 1u) {
+                        float ang = rot_angle + float(ri) * 2.39996323 + 1.1 + float(ai) * 3.14159265;
+                        float sa, ca;
+                        sincos(ang, sa, ca);
+                        float rad_s = r_emit_base * sqrt(rand01(state));
+                        float y_off = (rand01(state) - 0.5) * 2.0 * y_spread_r;
+                        float3 jitter_pt = pl_pr.xyz + (l_t * ca + l_b * sa) * rad_s + float3(0.0, y_off, 0.0);
+                        float3 j_vec = jitter_pt - ray_origin;
+                        float j_dist = length(j_vec);
+                        if (j_dist <= self_clear + bias || !occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, pl_dyn_skip2, opaque_offset, tri_count)) {
+                            vis_acc_r += 1.0;
+                        }
                     }
+                    pl_vis = vis_acc_r / float(taps_r);
                 }
                 float other_p = (ri == 0u) ? res1_phat : res0_phat;
                 float mis_w = r_phats[ri] / max(r_phats[ri] + other_p, 1e-6);
@@ -2190,7 +2213,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float comp = 1.35 + (pl_peak - 1.35) / (1.0 + (pl_peak - 1.35) * 0.65);
             point_lighting *= (comp / pl_peak);
         }
-        point_lighting = min(point_lighting * (1.0 - fog_t), float3(2.8, 2.8, 2.8));
+        float3 surf_tint = lerp(float3(1.0, 1.0, 1.0), clamp(raster_rgb * 2.2, float3(0.25, 0.25, 0.25), float3(1.35, 1.35, 1.35)), 0.30);
+        point_lighting = min(point_lighting * surf_tint * (1.0 - fog_t), float3(2.8, 2.8, 2.8));
         // Feature #3: Nighttime foliage/grass SSS glow when torches/lanterns shine through leaves.
         if (is_foliage_surf && luma(point_lighting) > 0.04) {
             float3 f_tint = is_green_foliage ? float3(0.76, 1.08, 0.28) : float3(1.10, 0.70, 0.85);

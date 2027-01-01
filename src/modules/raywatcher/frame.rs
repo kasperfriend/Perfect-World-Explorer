@@ -443,6 +443,49 @@ pub fn point_light_anim_modulation(
     }
 }
 
+/// Converts a physical blackbody colour temperature in Kelvin (`1500..=12000 K`)
+/// to approximate linear RGB using Tanner Helland's curve with gamma decoding.
+pub fn kelvin_to_linear_rgb(kelvin: f32) -> Vec3 {
+    let t = kelvin.clamp(1500.0, 12000.0) / 100.0;
+    let r = if t <= 66.0 {
+        1.0
+    } else {
+        (329.698_73 * (t - 60.0).powf(-0.133_204_76) / 255.0).clamp(0.0, 1.0)
+    };
+    let g = if t <= 66.0 {
+        ((99.470_8 * t.ln() - 161.119_57) / 255.0).clamp(0.0, 1.0)
+    } else {
+        (288.122_16 * (t - 60.0).powf(-0.075_514_85) / 255.0).clamp(0.0, 1.0)
+    };
+    let b = if t >= 66.0 {
+        1.0
+    } else if t <= 19.0 {
+        0.0
+    } else {
+        ((138.517_73 * (t - 10.0).ln() - 305.044_8) / 255.0).clamp(0.0, 1.0)
+    };
+    Vec3::new(r.powf(2.2), g.powf(2.2), b.powf(2.2))
+}
+
+/// Computes time-of-day atmospheric halo scaling from the sun's vertical component
+/// (`sun_dir_y`): crisp daylight at high noon (`0.42`) and lush mist halos at dusk/night (`1.35`).
+pub fn halo_density_for_sun_elevation(sun_dir_y: f32) -> f32 {
+    let s = ((sun_dir_y - 0.02) / 0.45).clamp(0.0, 1.0);
+    let smooth = s * s * (3.0 - 2.0 * s);
+    1.35 - smooth * 0.93
+}
+
+/// Chromaticity-preserving soft-shoulder highlight compressor matching WGSL/HLSL.
+pub fn chromatic_soft_shoulder(rgb: Vec3, knee: f32, slope: f32) -> Vec3 {
+    let peak = rgb.x.max(rgb.y).max(rgb.z);
+    if peak <= knee || knee <= 1e-4 {
+        return rgb.max(Vec3::ZERO);
+    }
+    let over = peak - knee;
+    let comp = knee + over / (1.0 + over * slope);
+    rgb.max(Vec3::ZERO) * (comp / peak)
+}
+
 /// Smooth bounce-count-aware GI normalization multiplier matching WGSL/HLSL so
 /// increasing `light_bounces` from 1 through 6 progressively enriches indirect
 /// bleed without over-brightening or blowing out white architecture.
@@ -1745,6 +1788,28 @@ mod tests {
         let stone = bounce_diffuse_reflectance(Vec3::splat(0.6), 0.0, 0);
         let metal = bounce_diffuse_reflectance(Vec3::splat(0.6), 0.9, 0);
         assert!(stone.x > metal.x);
+    }
+
+    #[test]
+    fn kelvin_halo_and_soft_shoulder_match_physical_expectations() {
+        let candle = kelvin_to_linear_rgb(1900.0);
+        let daylight = kelvin_to_linear_rgb(6500.0);
+        let sky_blue = kelvin_to_linear_rgb(10000.0);
+        assert!(candle.x > candle.y && candle.y > candle.z);
+        assert!((daylight.x - daylight.z).abs() < 0.15);
+        assert!(sky_blue.z >= sky_blue.x);
+
+        let night_halo = halo_density_for_sun_elevation(-0.2);
+        let noon_halo = halo_density_for_sun_elevation(0.85);
+        assert!(night_halo > noon_halo * 2.5);
+        assert!(noon_halo > 0.3 && night_halo <= 1.36);
+
+        let bright = Vec3::new(4.0, 2.0, 1.0);
+        let comp = chromatic_soft_shoulder(bright, 1.35, 0.65);
+        assert!(comp.x < bright.x && comp.x > 1.35);
+        // Preserves exact hue ratio across channels.
+        assert!(((comp.y / comp.x) - (bright.y / bright.x)).abs() < 1e-5);
+        assert!(((comp.z / comp.x) - (bright.z / bright.x)).abs() < 1e-5);
     }
 
     #[test]

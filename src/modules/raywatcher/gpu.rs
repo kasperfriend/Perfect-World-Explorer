@@ -608,7 +608,7 @@ impl RayParams {
             point_light_bvh_meta: [
                 light_bvh.nodes().len() as f32,
                 super::frame::point_light_temporal_phase(params.frame),
-                0.0,
+                super::frame::halo_density_for_sun_elevation(params.sun.direction.y),
                 params.water_fog_end.max(1e-6),
             ],
             point_light_bvh_min: light_bvh_min,
@@ -1370,22 +1370,27 @@ fn material_of(index: u32) -> Material {
     return materials[mat_idx];
 }
 
-fn occluded_point_light(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32, terrain_skip: f32, seed: u32) -> bool {
+fn occluded_point_light_dist(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32, terrain_skip: f32, seed: u32) -> f32 {
     let h = closest_hit(origin, dir, t_min, t_max);
     if (h.index == 0xffffffffu) {
-        return false;
+        return -1.0;
     }
     if (terrain_skip > 0.0 && h.t < terrain_skip) {
         let k = tris[h.index].a.w;
         if (k > 1.5 && k < 2.5) {
             let next_t = h.t + 0.85;
             if (next_t < t_max) {
-                return occluded(origin, dir, next_t, t_max, seed);
+                let h2 = closest_hit(origin, dir, next_t, t_max);
+                return select(-1.0, h2.t, h2.index != 0xffffffffu);
             }
-            return false;
+            return -1.0;
         }
     }
-    return true;
+    return h.t;
+}
+
+fn occluded_point_light(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32, terrain_skip: f32, seed: u32) -> bool {
+    return occluded_point_light_dist(origin, dir, t_min, t_max, terrain_skip, seed) >= 0.0;
 }
 
 fn point_light_order_at(index: u32) -> u32 {
@@ -1696,7 +1701,7 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
 }
 
 // Shape-aware analytical ray-emitter intersection for reflected lanterns, portals, ring beams, and wing auras.
-fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, pl_count: u32, roughness: f32) -> vec3<f32> {
+fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, pl_count: u32, roughness: f32, is_water: bool) -> vec3<f32> {
     var glow_sum = vec3<f32>(0.0);
     let time_phase = params.point_light_bvh_meta.y;
     let inv_dir = safe_inv_dir(dir);
@@ -1754,6 +1759,10 @@ fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32,
                     delta.z = delta.z * 0.62;
                     delta.y = delta.y * 1.45;
                 }
+                // Round 3 #10: Anisotropic vertical ripple shimmer streaks on water lakes & rivers.
+                if (is_water) {
+                    delta.y = delta.y * 0.52;
+                }
                 let d2 = dot(delta, delta);
                 let base_core = select(clamp(pr.w * 0.09, 0.42, 2.2), clamp(pr.w * 0.13, 0.65, 3.6), kind == 2u || kind == 3u);
                 let r_core = base_core * rough_spread;
@@ -1786,7 +1795,8 @@ fn eval_point_light_halos(eye: vec3<f32>, view_dir: vec3<f32>, surface_dist: f32
     let max_t = min(surface_dist, 160.0);
     let time_phase = params.point_light_bvh_meta.y;
     let inv_dir = safe_inv_dir(view_dir);
-    let media_density = mix(0.010, 0.032, clamp(fog_t * 1.4, 0.0, 1.0));
+    let tod_scale = max(params.point_light_bvh_meta.z, 0.25);
+    let media_density = mix(0.010, 0.032, clamp(fog_t * 1.4, 0.0, 1.0)) * tod_scale;
     var halo = vec3<f32>(0.0);
     var stack: array<u32, 10>;
     var stack_len = 1u;
@@ -1835,9 +1845,12 @@ fn eval_point_light_halos(eye: vec3<f32>, view_dir: vec3<f32>, surface_dist: f32
                 let a_end = atan2(max_t - t_proj, d + soften);
                 let integral = max(a_end - a_start, 0.0) / (d + soften);
                 let win = 1.0 - clamp(d / halo_r, 0.0, 1.0);
+                // Round 3 #3: Henyey-Greenstein forward-scatter phase asymmetry (g = 0.55) for realistic mist bloom.
+                let cos_theta = clamp(dot(normalize(to_l), view_dir), -1.0, 1.0);
+                let hg = clamp(henyey_greenstein(cos_theta, 0.55) * 4.0 * PI, 0.25, 2.8);
                 let kind_boost = select(1.0, 1.35, kind == 2u || kind == 3u || kind == 4u);
                 let dist_fade = 1.0 / (1.0 + t_proj * 0.028);
-                halo = halo + (ci.rgb * anim.rgb) * (ci.w * anim.a * integral * win * win * media_density * kind_boost * dist_fade);
+                halo = halo + (ci.rgb * anim.rgb) * (ci.w * anim.a * integral * win * win * media_density * hg * kind_boost * dist_fade);
             }
         } else {
             let left = node_index + 1u;
@@ -2395,7 +2408,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 refl_col = sky_col * (fresnel * trim_scale * sky_reflection_scale * (1.0 - fog_t));
             }
             if (bits_lighting && pl_count > 0u && fog_t < 0.92) {
-                let fx_refl = trace_effect_light_reflections(ray_origin, reflect_dir, eff_max_t, pl_count, roughness);
+                let fx_refl = trace_effect_light_reflections(ray_origin, reflect_dir, eff_max_t, pl_count, roughness, is_water);
                 refl_col = refl_col + fx_refl * (fresnel * trim_scale * (1.0 - fog_t));
             }
             // One deterministic mirror ray is enough for a flat water plane.
@@ -2843,8 +2856,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let eff_col = pl_ci.rgb * pl_anim.rgb;
                     let eff_int = pl_ci.w * pl_anim.a;
                     let r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
-                    let spec_lobe = eval_point_light_ggx(pl_normal, -view_dir, l_dir, roughness, r_emit_s, pl_dist);
-                    let w = eff_int * atten * (pl_ndl + spec_lobe * select(0.55, 0.90, is_water));
+                    // Round 3 #7: Rain/snow wet-surface gloss boost on exposed upward faces during weather.
+                    let wet_gloss = select(1.0, mix(1.0, 0.42, smoothstep(0.60, 0.92, pl_normal.y)), bits_weather);
+                    let pl_rough = clamp(roughness * wet_gloss, 0.08, 1.0);
+                    let spec_lobe = eval_point_light_ggx(pl_normal, -view_dir, l_dir, pl_rough, r_emit_s, pl_dist);
+                    // Round 3 #6: Energy-conserving diffuse/specular split (k_d reduced by specular Fresnel).
+                    let k_d = max(1.0 - min(spec_lobe * 0.45, 0.65), 0.35);
+                    let w = eff_int * atten * (pl_ndl * k_d + spec_lobe * select(0.75, 1.15, is_water));
                     let arch_boost = select(1.0, 1.25, pl_kind == 2u || pl_kind == 3u || pl_kind == 4u);
                     let p_hat = max(luminance(eff_col), 0.05) * w * arch_boost;
                     if (p_hat <= 1e-6) {
@@ -2939,16 +2957,37 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let l_dir = to_l * inv_pl_dist;
                 var pl_vis = 1.0;
                 if (bits_shadows && pl_dist > 1.8) {
-                    let r_emit = clamp(pl_pr.w * 0.032, 0.16, 1.35);
+                    // Round 3 #1 & #4: Stratified area-emitter taps on ReSTIR branch + PCSS contact-hardening.
+                    let r_ci_s = params.point_lights_col_int[idx];
+                    let r_kind_s = classify_point_light(pl_pr.w, r_ci_s.rgb, r_ci_s.w);
+                    let is_area_r = pl_pr.w >= 14.0 || r_kind_s == 2u || r_kind_s == 3u;
+                    let r_emit_base = select(clamp(pl_pr.w * 0.036, 0.18, 1.40), clamp(pl_pr.w * 0.12, 0.80, 3.60), is_area_r);
+                    let y_spread_r = select(0.0, clamp(pl_pr.w * 0.08, 0.45, 2.40), is_area_r);
                     let l_onb = orthonormal_basis(l_dir);
-                    let ang = rot_angle + f32(ri) * 2.39996323 + 1.1;
-                    let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(next_f32(&state)));
-                    let j_vec = jitter_pt - ray_origin;
-                    let j_dist = length(j_vec);
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 29u))) {
-                        pl_vis = 0.0;
+                    let taps_r = select(1u, 2u, is_area_r && dist < 85.0);
+                    var vis_acc_r = 0.0;
+                    for (var ai = 0u; ai < taps_r; ai = ai + 1u) {
+                        let ang = rot_angle + f32(ri) * 2.39996323 + 1.1 + f32(ai) * 3.14159265;
+                        let rad_s = r_emit_base * sqrt(next_f32(&state));
+                        let y_off = (next_f32(&state) - 0.5) * 2.0 * y_spread_r;
+                        let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * rad_s + vec3<f32>(0.0, y_off, 0.0);
+                        let j_vec = jitter_pt - ray_origin;
+                        let j_dist = length(j_vec);
+                        if (j_dist <= self_clear + bias) {
+                            vis_acc_r = vis_acc_r + 1.0;
+                        } else {
+                            let hit_t = occluded_point_light_dist(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 29u + ai * 61u));
+                            if (hit_t < 0.0) {
+                                vis_acc_r = vis_acc_r + 1.0;
+                            } else {
+                                // Soft penumbra credit when blocker sits close to the emitter (far from receiver).
+                                let penumbra = clamp(hit_t / max(j_dist, 1.0), 0.0, 1.0);
+                                vis_acc_r = vis_acc_r + select(0.0, (penumbra - 0.65) * 0.55, is_area_r && penumbra > 0.65);
+                            }
+                        }
                     }
+                    pl_vis = clamp(vis_acc_r / f32(taps_r), 0.0, 1.0);
                 }
                 // Balance-heuristic MIS weight with anti-firefly luminance cap.
                 let other_p = select(res0_phat, res1_phat, ri == 0u);
@@ -2967,7 +3006,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let comp = 1.35 + (pl_peak - 1.35) / (1.0 + (pl_peak - 1.35) * 0.65);
             point_lighting = point_lighting * (comp / pl_peak);
         }
-        point_lighting = min(point_lighting * (1.0 - fog_t), vec3<f32>(2.8));
+        // Round 3 #5: Subtle albedo chromatic response so colored walls/wood/leaves react naturally to lights.
+        let surf_tint = mix(vec3<f32>(1.0), clamp(raster_rgb * 2.2, vec3<f32>(0.25), vec3<f32>(1.35)), 0.30);
+        point_lighting = min(point_lighting * surf_tint * (1.0 - fog_t), vec3<f32>(2.8));
         // Chromatic back-lit foliage/blossom subsurface glow (parity with DXR HLSL).
         let is_green_fol = raster_rgb.g > raster_rgb.b * 1.10 && raster_rgb.g > 0.10;
         let is_blos_fol = raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.18;
