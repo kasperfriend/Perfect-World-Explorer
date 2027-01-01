@@ -1322,155 +1322,56 @@ fn fbm2(p: vec2<f32>) -> f32 {
     return sum;
 }
 
-// Smooth organic Voronoi edge network for realistic cellular caustics and lacy seafoam (zero square grids!).
-fn voronoi_edge(p: vec2<f32>) -> f32 {
-    let n = floor(p);
-    let f = fract(p);
-    var md1 = 8.0;
-    var md2 = 8.0;
-    for (var y: i32 = -1; y <= 1; y = y + 1) {
-        for (var x: i32 = -1; x <= 1; x = x + 1) {
-            let g = vec2<f32>(f32(x), f32(y));
-            let rnd = 0.5 + 0.42 * hash22(n + g);
-            let r = g + rnd - f;
-            let d = dot(r, r);
-            if (d < md1) {
-                md2 = md1;
-                md1 = d;
-            } else if (d < md2) {
-                md2 = d;
-            }
-        }
-    }
-    return max(sqrt(max(md2, 0.0)) - sqrt(max(md1, 0.0)), 0.0);
+// Fast world-locked organic foam grain & speckle (zero 3x3 cell loops for fast shader compile).
+fn foam_grain(p: vec2<f32>, time: f32) -> vec2<f32> {
+    let n1 = grad_noise(p * 1.35 + vec2<f32>(time * 0.14, -time * 0.10));
+    let n2 = grad_noise(p * 3.10 + vec2<f32>(-time * 0.18 + 7.3, time * 0.15 + 3.1));
+    let n3 = grad_noise(p * 8.40 + vec2<f32>(13.7, -9.2));
+    let speck = smoothstep(0.60, 0.88, n3 * 0.65 + n2 * 0.35);
+    return vec2<f32>(saturate(n1 * 0.52 + n2 * 0.34 + speck * 0.38), speck);
 }
 
-// Physical Gerstner-inspired trochoidal wave with analytic slope.
-fn trochoid_wave(
+// Physical 4-wave Gerstner/Trochoidal ocean spectrum (shared by ray-heightfield march & shading).
+fn eval_trochoid_band(
     xz: vec2<f32>,
     dir: vec2<f32>,
     freq: f32,
     speed: f32,
-    amp: f32,
-    sharp: f32,
+    amp_rel: f32,
+    steep_q: f32,
+    w_amp: f32,
     time: f32,
     slope: ptr<function, vec2<f32>>,
+    fold: ptr<function, f32>,
 ) -> f32 {
-    let phase = dot(xz, dir) * freq + time * speed;
-    let s = sin(phase);
-    let c = cos(phase);
-    let shape = 0.5 + 0.5 * s;
-    let safe_shape = max(shape, 0.0001);
-    let p_m1 = pow(max(safe_shape, 1e-6), max(sharp - 1.0, 0.01));
-    let p = p_m1 * safe_shape;
-    let h = amp * (p * 2.0 - 1.0);
-    let dh_dp = amp * sharp * p_m1 * c;
-    (*slope) += dir * (dh_dp * freq);
+    let amp = amp_rel * w_amp;
+    let ph = dot(xz, dir) * freq + time * speed;
+    let s = sin(ph);
+    let c = cos(ph);
+    let k = max(0.5 + 0.5 * s, 0.0001);
+    let k065 = pow(k, 0.65);
+    let k165 = k * k065;
+    let h = amp * (k165 * 2.0 - 1.0);
+    let slope_mag = amp * freq * 1.65 * k065 * c;
+    (*slope) += dir * slope_mag;
+    (*fold) += saturate((k - 0.55) * 2.2) * steep_q * (0.4 + 0.6 * saturate(w_amp));
     return h;
 }
 
 fn swell_height(xz: vec2<f32>, w_amp: f32, time: f32) -> f32 {
+    let k0 = max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.916, 0.401)) * 0.44 + time * 1.65), 0.0001);
+    let k1 = max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.520, 0.854)) * 0.68 + time * 2.05), 0.0001);
+    let k2 = max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.640, -0.768)) * 1.12 + time * 2.55), 0.0001);
+    let k3 = max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.820, -0.572)) * 1.92 + time * 3.20), 0.0001);
     var h = 0.0;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.916, 0.401)) * 0.137 + time * 0.95), 0.0001), 1.85) * 2.0 - 1.0) * 0.46 * w_amp;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.623, 0.782)) * 0.188 + time * 1.18), 0.0001), 1.65) * 2.0 - 1.0) * 0.26 * w_amp;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.114, -0.993)) * 0.262 + time * 1.48), 0.0001), 1.45) * 2.0 - 1.0) * 0.15 * w_amp;
+    h += (k0 * pow(k0, 0.65) * 2.0 - 1.0) * 0.56 * w_amp;
+    h += (k1 * pow(k1, 0.65) * 2.0 - 1.0) * 0.30 * w_amp;
+    h += (k2 * pow(k2, 0.65) * 2.0 - 1.0) * 0.16 * w_amp;
+    h += (k3 * pow(k3, 0.65) * 2.0 - 1.0) * 0.08 * w_amp;
     return h;
 }
 
-// 3D Gerstner wave packet: adds horizontal crest pinching & analytical 2x2 Jacobian derivatives for real breaking folds.
-fn gerstner_wave(
-    xz: vec2<f32>,
-    dir: vec2<f32>,
-    freq: f32,
-    speed: f32,
-    amp: f32,
-    steep: f32,
-    time: f32,
-    slope: ptr<function, vec2<f32>>,
-    jxx: ptr<function, f32>,
-    jxz: ptr<function, f32>,
-    jzz: ptr<function, f32>,
-) -> f32 {
-    let phase = dot(xz, dir) * freq + time * speed;
-    let s = sin(phase);
-    let c = cos(phase);
-    let wa = freq * amp;
-    let q = clamp(steep / max(wa * 3.0, 0.001), 0.0, 0.65);
-    let q_wa_s = q * wa * s;
-    // Horizontal Jacobian compression triggers real curling/peaking crests.
-    (*jxx) -= dir.x * dir.x * q_wa_s;
-    (*jxz) -= dir.x * dir.y * q_wa_s;
-    (*jzz) -= dir.y * dir.y * q_wa_s;
-    // Steepened vertical ridge profile.
-    (*slope) += dir * (wa * c / max(1.0 - q_wa_s, 0.45));
-    return amp * s;
-}
-
-// Non-repeating organic multi-octave warped Gerstner spectrum + rotated FBM micro-ripples.
-// Eliminates parallel line-after-line wave bands, pinstriped faces, and high-frequency aliasing.
-// 4-octave rotated FBM for dense billowing froth clouds on breaking wave crests.
-fn fbm4(p: vec2<f32>) -> f32 {
-    let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
-    var q = p;
-    var s = 0.0;
-    var amp = 0.5;
-    for (var i: i32 = 0; i < 4; i = i + 1) {
-        s += amp * grad_noise(q);
-        q = rot * q * 2.07 + vec2<f32>(13.7, 29.3);
-        amp *= 0.5;
-    }
-    return s * (1.0 / 0.9375);
-}
-
-// Fine circular hash-scattered airborne spray droplets spawned strictly around breaking crest fringes.
-fn bubble_particles(p: vec2<f32>, time: f32, coverage: f32) -> f32 {
-    let cov = saturate(coverage);
-    if (cov <= 0.005) { return 0.0; }
-    let ip = floor(p);
-    let fp = fract(p);
-    var acc = 0.0;
-    for (var y: i32 = -1; y <= 1; y = y + 1) {
-        for (var x: i32 = -1; x <= 1; x = x + 1) {
-            let cell = ip + vec2<f32>(f32(x), f32(y));
-            let rnd = hash22(cell) * 0.5 + vec2<f32>(0.5);
-            let rnd2 = hash22(cell + vec2<f32>(37.2, 91.7)) * 0.5 + vec2<f32>(0.5);
-            let alive = smoothstep(1.0 - cov, 1.0 - cov * 0.30, rnd2.x);
-            if (alive > 0.01) {
-                let jitter = 0.14 + 0.72 * fract(rnd + vec2<f32>(sin(time * 0.85 + rnd2.y * 6.28) * 0.06, cos(time * 0.65 + rnd2.x * 6.28) * 0.06));
-                let diff = fp - (vec2<f32>(f32(x), f32(y)) + jitter);
-                let radius = mix(0.06, 0.22, rnd2.y) * (0.60 + 0.50 * cov);
-                let d2 = dot(diff, diff);
-                let r2 = max(radius * radius, 1e-4);
-                if (d2 < r2) {
-                    let t = 1.0 - d2 / r2;
-                    acc = max(acc, t * t * alive);
-                }
-            }
-        }
-    }
-    return saturate(acc);
-}
-
-// High-detail plunging 3D curling wave barrel SDF along breaking shore fronts.
-// Sweeps a thick steep back face into a rounded, tapered overhanging tongue with carved flow ribs
-// and multi-scale billowing crest lobes (no linear pipes or planar cuts).
-fn ridged3(p: vec2<f32>) -> f32 {
-    var q = p;
-    var s = 0.0;
-    var amp = 0.5;
-    var norm = 0.0;
-    let rot = mat2x2<f32>(0.80, -0.60, 0.60, 0.80);
-    for (var i: i32 = 0; i < 3; i = i + 1) {
-        let n = grad_noise(q);
-        let r = 1.0 - abs(n * 2.0 - 1.0);
-        s += amp * (r * r);
-        norm += amp;
-        q = (rot * q) * 2.13 + vec2<f32>(11.3 + f32(i) * 4.1, 23.9 + f32(i) * 2.9);
-        amp *= 0.5;
-    }
-    return s / max(norm, 1e-6);
-}
-
+// Fast analytic 3D curling wave barrel SDF (pure trig, zero noise/atan2 inside raymarch loop).
 fn curl_barrel_sdf(
     p: vec3<f32>,
     water_y: f32,
@@ -1480,51 +1381,39 @@ fn curl_barrel_sdf(
 ) -> f32 {
     let s_perp = vec2<f32>(-shore_dir.y, shore_dir.x);
     let across = dot(p.xz, s_perp);
-    let section = fbm2(vec2<f32>(across * 0.078, time * 0.042));
-    let section_mask = smoothstep(0.24, 0.70, section);
+    let section_mask = smoothstep(0.18, 0.72, 0.5 + 0.5 * sin(across * 0.095 + time * 0.12));
     if (section_mask <= 0.01) { return 4.0; }
 
-    // Natural wave-set peaking envelope (distinct curling peaks rising and tapering smoothly to calm flanks).
-    let peak_wave = 0.5 + 0.5 * sin(across * 0.22 + time * 0.14 + section * 2.1);
-    let h = max(barrel_h * section_mask * (0.42 + 0.72 * peak_wave * peak_wave), 0.08);
-
-    // Multi-frequency domain-warped XZ curvature breaks all straight-line uniformity.
-    let w_n = (grad_noise(vec2<f32>(across * 0.17, time * 0.11)) - 0.5) * 2.8;
-    let curve = 1.65 * sin(across * 0.26 + 0.3) + 0.72 * cos(across * 0.61 - 0.7) + w_n;
+    let peak_wave = 0.5 + 0.5 * sin(across * 0.22 + time * 0.14);
+    let h = max(barrel_h * section_mask * (0.45 + 0.68 * peak_wave * peak_wave), 0.08);
+    let curve = 1.65 * sin(across * 0.26 + 0.3) + 0.72 * cos(across * 0.61 - 0.7);
     let along = dot(p.xz, shore_dir) + time * 5.0 - curve;
     let period = 20.0;
     let s = fract(along / period) * period - period * 0.5;
     let y_rel = p.y - water_y;
 
-    // Asymmetric plunging barrel cross-section: rounded hollow cavity + forward-thrown curling tongue.
     let y_norm = saturate(y_rel / max(h, 0.08));
     let r = h * 0.56;
-    let throw_fwd = h * (0.42 * y_norm * y_norm);
-    let cx = throw_fwd * 0.55;
+    let cx = h * (0.23 * y_norm * y_norm);
     let cy = r * 0.92;
     let ds = s - cx;
     let dy = y_rel - cy;
-    let ang = atan2(dy, ds); // -pi..pi; +pi/2 = top crest, 0 = back, +-pi = front lip side
     let rad = length(vec2<f32>(ds * 0.92, dy));
 
-    // Smooth angular wall mask: thick solid rising emerald back/base, rounded lip thick enough to avoid holes/islands.
-    let is_lip = smoothstep(0.60, 2.30, ang);
-    let wall_t = mix(0.31, 0.14, is_lip) * h;
-    // Softly terminate the open mouth around the lower-front quadrant with a rounded cap.
-    let mouth_ang = smoothstep(-2.55, -1.75, ang) * smoothstep(-0.35, -1.15, ang);
-    let mouth_open = mouth_ang * h * 0.34;
+    // Smooth upper-lip taper & lower-front mouth opening without atan2.
+    let inv_rad = inverseSqrt(max(ds * ds + dy * dy, 1e-5));
+    let dir_y = dy * inv_rad;
+    let dir_s = ds * inv_rad;
+    let is_lip = smoothstep(0.35, 0.92, dir_y);
+    let wall_t = mix(0.30, 0.14, is_lip) * h;
+    let mouth_open = smoothstep(-0.15, -0.75, dir_y) * smoothstep(0.05, -0.65, dir_s) * h * 0.34;
+    let ribs = sin(across * 1.85 + y_rel * 1.4) * 0.025 * h;
 
-    // Fast analytic ribbed curvature + single-tap noise lobes (prevents shader compile hitch while keeping 3D detail).
-    let ribs = (grad_noise(vec2<f32>(across * 0.95, ang * 3.2 + y_rel * 0.28)) - 0.5) * 0.042 * h;
-    let lobe_w = smoothstep(0.46, 0.94, y_norm) * smoothstep(0.0, 0.8, is_lip + 0.35);
-    let lip_lobe = (grad_noise(vec2<f32>(across * 0.78 + 1.4, along * 0.52 + y_rel * 0.65)) - 0.50) * 0.055 * h * lobe_w;
-
-    let shell = abs(rad - r) - (wall_t + ribs + lip_lobe) + mouth_open;
+    let shell = abs(rad - r) - (wall_t + ribs) + mouth_open;
     let floor_d = y_rel + 0.04;
     let k = 0.26 * max(h, 0.25);
     let sh = saturate(0.5 + 0.5 * (floor_d - shell) / k);
-    let blended = mix(floor_d, shell, sh) - k * sh * (1.0 - sh);
-    return blended;
+    return mix(floor_d, shell, sh) - k * sh * (1.0 - sh);
 }
 
 fn eval_waves_gerstner(
@@ -1537,84 +1426,32 @@ fn eval_waves_gerstner(
     slope: ptr<function, vec2<f32>>,
     jacobian: ptr<function, f32>,
 ) -> f32 {
-    // Strong 2-octave domain warp eliminates orthogonal grid/checkerboard wave patterns completely.
-    let w1x = grad_noise(xz * 0.022 + vec2<f32>(time * 0.028, -time * 0.021)) - 0.5;
-    let w1y = grad_noise(xz * 0.025 + vec2<f32>(-time * 0.024, time * 0.030) + vec2<f32>(17.3, 9.1)) - 0.5;
-    let w2x = grad_noise(xz * 0.068 + vec2<f32>(-time * 0.048, time * 0.036) + vec2<f32>(5.7, 23.4)) - 0.5;
-    let w2y = grad_noise(xz * 0.063 + vec2<f32>(time * 0.041, -time * 0.033) + vec2<f32>(31.2, 4.8)) - 0.5;
-    let p_warp = xz + vec2<f32>(w1x, w1y) * 22.0 + vec2<f32>(w2x, w2y) * 7.5;
+    // Smooth low-frequency world-space warp keeps waves organic without orthogonal grid lines.
+    let wx = sin(xz.y * 0.041 + time * 0.11) * 1.8 + cos(xz.x * 0.029 - time * 0.09) * 1.2;
+    let wz = cos(xz.x * 0.037 - time * 0.10) * 1.8 + sin(xz.y * 0.031 + time * 0.08) * 1.2;
+    let p_warp = xz + vec2<f32>(wx, wz);
 
-    // Gentle non-repeating amplitude modulation so wave energy gathers into natural sets.
-    let env_n = grad_noise(xz * 0.013 + vec2<f32>(time * 0.014, time * 0.009) + vec2<f32>(11.4, -7.2));
-    let w_eff = w_amp * mix(0.68, 1.24, env_n);
+    // Blend primary wave heading smoothly toward shore_dir in shallow water.
+    let d0_raw = mix(vec2<f32>(0.916, 0.401), shore_dir, saturate(shore_blend * 0.55));
+    let d0 = d0_raw * inverseSqrt(max(dot(d0_raw, d0_raw), 1e-8));
 
-    var jxx = 1.0;
-    var jxz = 0.0;
-    var jzz = 1.0;
+    var fold = 0.0;
     var h = 0.0;
+    h += eval_trochoid_band(p_warp, d0, 0.44, 1.65, 0.56, 0.42, w_amp, time, slope, &fold);
+    h += eval_trochoid_band(p_warp, vec2<f32>(-0.520, 0.854), 0.68, 2.05, 0.30, 0.36, w_amp, time, slope, &fold);
+    h += eval_trochoid_band(p_warp, vec2<f32>(0.640, -0.768), 1.12, 2.55, 0.16, 0.30, w_amp, time, slope, &fold);
+    h += eval_trochoid_band(p_warp, vec2<f32>(-0.820, -0.572), 1.92, 3.20, 0.08, 0.22, w_amp, time, slope, &fold);
+    (*jacobian) = clamp(1.0 - fold, -0.4, 1.0);
 
-    // Physically rolling open-ocean swells: domain-warped trochoids + organic FBM (tall & moving, zero grid).
-    let open_w = w_eff * (1.0 - shore_blend);
-    if (open_w > 0.001) {
-        h += trochoid_wave(p_warp, vec2<f32>(0.916, 0.401), 0.16, 1.28, 0.52 * open_w, 2.1, time, slope);
-        h += trochoid_wave(p_warp, vec2<f32>(-0.56, 0.828), 0.23, 1.54, 0.26 * open_w, 1.75, time, slope);
-        let eps_o = 0.34;
-        let uv_o = p_warp * 0.12 + vec2<f32>(time * 0.09, -time * 0.06);
-        let oc = fbm2(uv_o);
-        let ox = fbm2(uv_o + vec2<f32>(eps_o, 0.0));
-        let oz = fbm2(uv_o + vec2<f32>(0.0, eps_o));
-        h += (oc - 0.5) * open_w * 0.85;
-        (*slope) += vec2<f32>(ox - oc, oz - oc) * (open_w * 0.48 / max(eps_o, 1e-4));
-    }
-
-    // Breaking shore surf: sharp asymmetric curling crests + anisotropic flow-stretched glossy ribs.
-    if (shore_blend > 0.005) {
-        let s_raw = mix(vec2<f32>(0.916, 0.401), shore_dir, min(shore_blend * 1.15, 0.96));
-        let s_dir = s_raw * inverseSqrt(max(dot(s_raw, s_raw), 1e-8));
-        let s_perp = vec2<f32>(-s_dir.y, s_dir.x);
-        let s_warped = p_warp + s_perp * (w2x * 7.5);
-        let s_amp = w_eff * shore_blend;
-        // Steep peaked crest profile (pow 3.1): razor-sharp curling ridge, deep emerald trough.
-        h += trochoid_wave(s_warped, s_dir, 0.24, 1.35, 0.78 * s_amp, 3.10, time, slope);
-        h += trochoid_wave(s_warped, s_dir, 0.47, 1.82, 0.36 * s_amp, 2.50, time, slope);
-        h += gerstner_wave(s_warped, s_dir, 0.26, 1.35, 0.44 * s_amp, 1.05 * shore_blend, time, slope, &jxx, &jxz, &jzz);
-        // Subtle oblique secondary chop prevents robotic uniform shore stripes.
-        let s_diag_raw = s_dir * 0.84 + s_perp * 0.54;
-        let s_diag = s_diag_raw * inverseSqrt(max(dot(s_diag_raw, s_diag_raw), 1e-8));
-        h += trochoid_wave(s_warped, s_diag, 0.37, 1.65, 0.20 * s_amp, 2.0, time, slope);
-        // Anisotropic flow-stretched glossy ribs curving up the breaking wave face.
-        let along_s = dot(xz, s_dir) * 0.28 + time * 0.25;
-        let across_s = dot(xz, s_perp) * 1.65;
-        let rib_c = fbm2(vec2<f32>(along_s, across_s));
-        let rib_g = (fbm2(vec2<f32>(along_s, across_s + 0.14)) - rib_c) * (1.0 / 0.14);
-        (*slope) += s_perp * (rib_g * 0.18 * shore_blend);
-    }
-    (*jacobian) = jxx * jzz - jxz * jxz;
-
-    // Multi-octave rotated capillary micro-ripples (natural liquid texture on calm bays & surf).
-    let cap_fade = (1.0 - smoothstep(28.0, 220.0, dist)) * (0.48 + 0.42 * shore_blend);
+    // Lightweight 1-octave capillary micro-ripples for crisp close-up sparkle.
+    let cap_fade = (1.0 - smoothstep(28.0, 210.0, dist)) * (0.55 + 0.35 * shore_blend);
     if (cap_fade > 0.01) {
-        let eps = 0.18;
-        let rot1 = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
-        let rot2 = mat2x2<f32>(vec2<f32>(0.54, 0.84), vec2<f32>(-0.84, 0.54));
-        let uv1 = p_warp * 0.42 + vec2<f32>(time * 0.19, -time * 0.14);
-        let uv2 = rot1 * (p_warp * 1.05) + vec2<f32>(-time * 0.26, time * 0.21) + vec2<f32>(13.7, 29.1);
-        let uv3 = rot2 * (p_warp * 2.25) + vec2<f32>(time * 0.32, time * 0.18) + vec2<f32>(4.2, -19.8);
+        let eps = 0.20;
+        let uv1 = p_warp * 0.62 + vec2<f32>(time * 0.21, -time * 0.16);
         let n1c = grad_noise(uv1);
         let n1x = grad_noise(uv1 + vec2<f32>(eps, 0.0));
         let n1z = grad_noise(uv1 + vec2<f32>(0.0, eps));
-        let n2c = grad_noise(uv2);
-        let n2x = grad_noise(uv2 + vec2<f32>(eps, 0.0));
-        let n2z = grad_noise(uv2 + vec2<f32>(0.0, eps));
-        let n3c = grad_noise(uv3);
-        let n3x = grad_noise(uv3 + vec2<f32>(eps, 0.0));
-        let n3z = grad_noise(uv3 + vec2<f32>(0.0, eps));
-        let g1 = vec2<f32>(n1x - n1c, n1z - n1c) * (1.0 / max(eps, 1e-5));
-        let g2 = vec2<f32>(n2x - n2c, n2z - n2c) * (1.0 / max(eps, 1e-5));
-        let g3 = vec2<f32>(n3x - n3c, n3z - n3c) * (1.0 / max(eps, 1e-5));
-        let fine_fade = 1.0 - smoothstep(16.0, 105.0, dist);
-        let ripple_scale = mix(0.75, 1.35, shore_blend);
-        (*slope) += (g1 * 0.068 + g2 * (0.044 * fine_fade) + g3 * (0.022 * fine_fade)) * cap_fade * ripple_scale;
+        (*slope) += vec2<f32>(n1x - n1c, n1z - n1c) * (0.085 * cap_fade / eps);
     }
     return h;
 }
@@ -1630,15 +1467,12 @@ fn eval_waves(
     return eval_waves_gerstner(xz, w_amp, time, dist, vec2<f32>(0.916, 0.401), 0.0, slope, &unused_j);
 }
 
-// Soft world-locked refracted solar caustics (single fast Voronoi layer cuts compile time ~2x, zero harsh laser lines).
+// Fast analytic world-locked refracted solar caustics (zero 3x3 Voronoi, zero camera sliding).
 fn caustic_pattern(xz: vec2<f32>, time: f32) -> f32 {
-    let warp = vec2<f32>(
-        grad_noise(xz * 0.22 + vec2<f32>(time * 0.08, -time * 0.06)) - 0.5,
-        grad_noise(xz * 0.20 + vec2<f32>(-time * 0.07, time * 0.09) + vec2<f32>(11.2, 4.7)) - 0.5,
-    ) * 1.25;
-    let p1 = (xz + warp) * 0.36 + vec2<f32>(time * 0.09, -time * 0.07);
-    let e1 = 1.0 - smoothstep(0.0, 0.48, voronoi_edge(p1));
-    return e1 * e1 * (1.15 - 0.15 * e1);
+    let p1 = sin(xz.x * 1.15 + xz.y * 0.48 + time * 0.9 + sin(xz.y * 0.72 - time * 0.6) * 1.1);
+    let p2 = sin(xz.y * 1.32 - xz.x * 0.64 - time * 0.8 + cos(xz.x * 0.85 + time * 0.7) * 1.0);
+    let c = saturate(0.5 + 0.5 * (p1 * 0.55 + p2 * 0.45));
+    return pow(max(c, 1e-4), 2.8);
 }
 
 fn fresnel_water(cos_t: f32) -> f32 {
@@ -1719,7 +1553,7 @@ fn sky_fallback(dir: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, amb: vec
     return col;
 }
 
-// Fast 14-step SSR march with 1-step binary refinement to eliminate pixelated reflection seams.
+// Fast 8-step SSR march with 1-step binary refinement for quick shader compile and clean reflections.
 fn trace_ssr(
     origin: vec3<f32>,
     refl_dir: vec3<f32>,
@@ -1733,7 +1567,7 @@ fn trace_ssr(
     var t = 1.6;
     var prev_t = 0.0;
     var step_len = 1.8;
-    for (var i = 0; i < 14; i = i + 1) {
+    for (var i = 0; i < 8; i = i + 1) {
         if (t > max_dist) { break; }
         let p = origin + refl_dir * t;
         let clip = u.view_projection * vec4<f32>(p, 1.0);
@@ -1746,7 +1580,7 @@ fn trace_ssr(
         let d = textureLoad(scene_depth, px, 0);
         if (d > 0.00001) {
             let sh = u.inv_view_projection * vec4<f32>(ndc, d, 1.0);
-            if (sh.w <= 1e-4) { prev_t = t; t += step_len; step_len *= 1.32; continue; }
+            if (sh.w <= 1e-4) { prev_t = t; t += step_len; step_len *= 1.52; continue; }
             let scene_p = sh.xyz / max(sh.w, 1e-4);
             if (scene_p.y >= origin.y - 0.5) {
                 let p_eye = p - eye;
@@ -1789,9 +1623,7 @@ fn trace_ssr(
                 let c0 = textureSampleLevel(raster_bg, linear_samp, hit_uv, 0.0).rgb;
                 let c1 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv + vec2<f32>(0.0, blur_r), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
                 let c2 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv - vec2<f32>(0.0, blur_r), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
-                let c3 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv + vec2<f32>(blur_r * 0.45, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
-                let c4 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv - vec2<f32>(blur_r * 0.45, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
-                let col = c0 * 0.40 + (c1 + c2) * 0.20 + (c3 + c4) * 0.10;
+                let col = c0 * 0.50 + (c1 + c2) * 0.25;
                 return vec4<f32>(max(col, vec3<f32>(0.0)), saturate(screen_fade * dist_fade * thick_fade));
                     }
                 }
@@ -1799,7 +1631,7 @@ fn trace_ssr(
         }
         prev_t = t;
         t += step_len;
-        step_len *= 1.32;
+        step_len *= 1.52;
         if (t > max_dist) { break; }
     }
     return vec4<f32>(0.0);
@@ -2010,53 +1842,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let wave_h = max(u.optics.x, 0.0);
     let depth_atten = smoothstep(0.0, 1.8, water_depth);
-    // Calm glassy open water far from shore; waves build and shoal sharply approaching shorelines.
-    let shore_prox = 1.0 - smoothstep(1.6, 16.0, water_depth);
-    let shoal = 1.0 + 0.72 * smoothstep(0.28, 1.35, water_depth) * (1.0 - smoothstep(2.2, 7.5, water_depth));
-    let w_amp = wave_h * mix(0.55, 1.28, shore_prox) * mix(0.25, 1.0, depth_atten) * shoal;
+    // Visibly rolling 3D swells across open water that shoal taller near shorelines.
+    let shore_prox = 1.0 - smoothstep(1.2, 14.0, water_depth);
+    let shoal = 1.0 + 0.52 * smoothstep(0.28, 1.35, water_depth) * (1.0 - smoothstep(2.2, 8.5, water_depth));
+    let w_amp = wave_h * mix(0.85, 1.42, shore_prox) * mix(0.28, 1.0, depth_atten) * shoal;
 
     var hit_pos = eye + ray_dir * best_t;
-    if (abs(ray_dir.y) > 0.04 && best_t < 240.0 && w_amp > 0.01 && water_depth > 0.35) {
-        let iters = select(2, 6, best_t < 65.0);
+    if (abs(ray_dir.y) > 0.04 && best_t < 240.0 && w_amp > 0.01 && water_depth > 0.25) {
+        let iters = select(3, 6, best_t < 85.0);
         for (var it = 0; it < iters; it = it + 1) {
             let wh = swell_height(hit_pos.xz, w_amp, time);
             let t_ref = (best_y + wh - eye.y) / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
             if (t_ref > 0.05 && t_ref <= scene_dist) {
-                best_t = mix(best_t, t_ref, select(1.0, 0.72, iters > 2));
+                best_t = mix(best_t, t_ref, select(0.85, 0.72, iters > 3));
                 hit_pos = eye + ray_dir * best_t;
             }
         }
     }
 
-    // Cheap 2-tap depth-gradient coastal wave refraction: bend rolling swells parallel to shorelines.
-    // Initialize shore_blend from shore_prox so gentle flat beaches always receive breaking surf waves.
-    var shore_dir = vec2<f32>(0.916, 0.401);
-    var shore_blend = shore_prox * 0.45;
-    if (depth > 0.00001 && water_depth > 0.15 && water_depth < 12.0 && best_t < 260.0) {
-        let px_r = clamp(full_px + vec2<i32>(3, 0), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
-        let px_d = clamp(full_px + vec2<i32>(0, 3), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
-        let zr = textureLoad(scene_depth, px_r, 0);
-        let zd = textureLoad(scene_depth, px_d, 0);
-        if (zr > 0.00001 && zd > 0.00001) {
-            let uv_r = (vec2<f32>(px_r) + vec2<f32>(0.5)) / max(vec2<f32>(full_dim), vec2<f32>(1.0));
-            let uv_d = (vec2<f32>(px_d) + vec2<f32>(0.5)) / max(vec2<f32>(full_dim), vec2<f32>(1.0));
-            let wr = u.inv_view_projection * vec4<f32>(uv_r.x * 2.0 - 1.0, 1.0 - uv_r.y * 2.0, zr, 1.0);
-            let wd = u.inv_view_projection * vec4<f32>(uv_d.x * 2.0 - 1.0, 1.0 - uv_d.y * 2.0, zd, 1.0);
-            if (wr.w > 1e-4 && wd.w > 1e-4) {
-            let dr = best_y - (wr.y / max(wr.w, 1e-4));
-            let dd = best_y - (wd.y / max(wd.w, 1e-4));
-            // Gradient pointing toward shallower water (towards shore).
-            let grad = vec2<f32>(water_depth - dr, water_depth - dd);
-            let glen2 = dot(grad, grad);
-            if (glen2 > 0.0016) {
-                let inv_g = inverseSqrt(max(glen2, 1e-6));
-                let glen = glen2 * inv_g;
-                shore_dir = grad * inv_g;
-                shore_blend = max(shore_prox * 0.45, (1.0 - smoothstep(1.4, 15.0, water_depth)) * smoothstep(0.03, 0.38, glen));
-            }
-            }
-        }
-    }
+    // Continuous world-space wave heading (never screen-space terrain-triangle depth gradients).
+    let dir_bend = sin(hit_pos.x * 0.035 + hit_pos.z * 0.027) * 0.16;
+    let s_dir_raw = vec2<f32>(0.916, 0.401) + vec2<f32>(-0.401, 0.916) * dir_bend;
+    let shore_dir = s_dir_raw * inverseSqrt(max(dot(s_dir_raw, s_dir_raw), 1e-8));
+    let shore_blend = shore_prox * 0.72;
 
     var slope = vec2<f32>(0.0);
     var jacobian = 1.0;
@@ -2233,13 +2041,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let fw_x = fbm2(hit_pos.xz * 0.65 + eddy_swirl * 0.65 + f_drift) - 0.5;
         let fw_y = fbm2(hit_pos.xz * 0.62 - eddy_swirl * 0.65 - f_drift + vec2<f32>(7.4, 13.1)) - 0.5;
         let f_warp = vec2<f32>(fw_x, fw_y) + eddy_swirl * 0.32;
-        let froth_macro = fbm4(hit_pos.xz * 1.45 + f_warp * 2.1 + f_drift);
-        let froth_fine = fbm4(hit_pos.xz * 4.20 - f_warp * 1.2 - f_drift * 1.2 + vec2<f32>(11.7, 4.3));
-        let froth_cloud = saturate(froth_macro * 0.58 + froth_fine * 0.42);
+        let froth_macro = fbm2(hit_pos.xz * 1.45 + f_warp * 2.1 + f_drift);
+        let froth_grain_a = foam_grain(hit_pos.xz + f_warp * 0.9, time);
+        let froth_fine = froth_grain_a.x;
+        let froth_cloud = saturate(froth_macro * 0.54 + froth_fine * 0.46);
 
-        // Soft billowing particle-like seafoam clusters (zero sharp contour lines or geometric patterns).
-        let foam_dots_a = bubble_particles(hit_pos.xz * 4.2 + f_warp * 1.1, time * 0.9, saturate(shore_prox * 0.85 + 0.25));
-        let lace_ribbons = saturate(froth_fine * 0.55 + foam_dots_a * 0.65);
+        // Soft organic particle-like seafoam speckle (zero 3x3 loops or sharp contour rings).
+        let lace_ribbons = saturate(froth_fine * 0.58 + froth_grain_a.y * 0.62);
 
         let wash = 0.12 * sin(time * 2.0 + froth_macro * 4.5);
         let meniscus_base = (1.0 - smoothstep(0.0, 0.34, water_depth + wash * 0.55))
@@ -2302,27 +2110,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         * (1.0 - smoothstep(0.68, 0.98, total_foam_out));
     if (edge_fringe > 0.02 && foam_fade > 0.01) {
         let mist_n = fbm2(hit_pos.xz * 1.3 - vec2<f32>(time * 0.48, time * 0.24));
-        let drops_a = bubble_particles(hit_pos.xz * 6.5 - vec2<f32>(time * 0.65, -time * 0.35), time * 1.2, saturate(edge_fringe * 0.92));
-        let drops_b = bubble_particles(hit_pos.xz * 12.5 + vec2<f32>(15.2, -9.4), time * 1.5, saturate(edge_fringe * 0.82));
-        let spray_a = saturate(edge_fringe * (smoothstep(0.28, 0.76, mist_n) * 0.36 + drops_a * 0.68 + drops_b * 0.48) * u.optics.w * foam_fade);
+        let fg_a = foam_grain(hit_pos.xz * 1.45 - vec2<f32>(time * 0.45, -time * 0.25), time * 1.2);
+        let spray_a = saturate(edge_fringe * (smoothstep(0.28, 0.76, mist_n) * 0.36 + fg_a.y * 0.78 + fg_a.x * 0.24) * u.optics.w * foam_fade);
         let sp = max(dot(ray_dir, sun_dir), 0.0);
         let spray_fwd = 0.74 + 0.58 * (sp * sp * sp);
         let spray_col = mix(vec3<f32>(0.82, 0.94, 0.96) * max(daylight, 0.18), lit_sun * 1.05 + u.ambient_color.rgb * 0.36, 0.60) * spray_fwd;
         final_col += spray_col * spray_a * 0.92;
     }
 
-    // Optional 3D raymarched plunging curling wave barrels (24 adaptive steps + 3-step bisection refinement).
+    // Optional 3D raymarched plunging curling wave barrels (12 adaptive steps + 2-step bisection refinement).
     if (curl_waves_enabled && shore_prox > 0.10 && best_t < 115.0 && water_depth > 0.30 && water_depth < 14.5 && wave_h > 0.06) {
         let barrel_h = clamp(wave_h * (1.35 + 1.35 * shore_prox), 0.35, 3.15) * smoothstep(0.10, 0.42, shore_prox);
         let t_start = max(best_t - barrel_h * 4.4, 0.15);
         let t_end = best_t + barrel_h * 0.40;
-        let min_step = max((t_end - t_start) / 28.0, 0.04);
+        let min_step = max((t_end - t_start) / 14.0, 0.06);
         var hit_b = false;
         var prev_t = t_start;
         var tm = t_start;
         var min_bd = 99.0;
         var min_by = best_y;
-        for (var bi: i32 = 0; bi < 24; bi = bi + 1) {
+        for (var bi: i32 = 0; bi < 12; bi = bi + 1) {
             let pm = eye + ray_dir * tm;
             let bd = curl_barrel_sdf(pm, best_y, shore_dir, barrel_h, time);
             if (bd < min_bd && pm.y > best_y + barrel_h * 0.34) {
@@ -2338,10 +2145,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (tm > t_end) { break; }
         }
         if (hit_b) {
-            // 3-iteration binary bisection snaps thin overhanging wave lips cleanly without wobble.
+            // 2-iteration binary bisection snaps thin overhanging wave lips cleanly without compile bloat.
             var lo = prev_t;
             var hi = tm;
-            for (var ri: i32 = 0; ri < 3; ri = ri + 1) {
+            for (var ri: i32 = 0; ri < 2; ri = ri + 1) {
                 let mid = (lo + hi) * 0.5;
                 let md = curl_barrel_sdf(eye + ray_dir * mid, best_y, shore_dir, barrel_h, time);
                 lo = select(mid, lo, md < 0.04);
@@ -2394,8 +2201,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             b_col += lit_sun * ggx_spec(bn_p, v, sun_dir, 0.052) * 1.45;
 
             // Warped billowing 3D froth crest cap + vertical waterfall ribbons + lacy wall tendrils (zero horizontal seam).
-            let b_warp = fbm4(vec2<f32>(b_across * 1.15, b_pos.y * 1.35 + time * 0.12));
-            let b_froth_m = fbm4(b_pos.xz * 1.85 + vec2<f32>(b_warp * 1.6, -time * 0.14) + b_pos.y * 1.45);
+            let b_warp = fbm2(vec2<f32>(b_across * 1.15, b_pos.y * 1.35 + time * 0.12));
+            let b_froth_m = fbm2(b_pos.xz * 1.85 + vec2<f32>(b_warp * 1.6, -time * 0.14) + b_pos.y * 1.45);
             let b_froth_f = fbm2(vec2<f32>(b_across * 4.8 - b_warp * 1.1, b_pos.y * 5.2 + dot(b_pos.xz, shore_dir) * 2.4));
             let b_froth = saturate(b_froth_m * 0.54 + b_froth_f * 0.46);
             let front_lip = smoothstep(0.15, -0.55, dot(bn.xz, shore_dir));
@@ -2431,10 +2238,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let spray_halo = exp(-max(min_bd, 0.0) * 2.4) * smoothstep(barrel_h * 0.36, barrel_h * 0.88, min_by - best_y) * smoothstep(0.10, 0.42, shore_prox) * (1.0 - smoothstep(75.0, 110.0, best_t));
         if (spray_halo > 0.015) {
             let s_uv = (eye.xz + ray_dir.xz * best_t) * 1.25 + vec2<f32>(time * 0.18, -time * 0.12);
-            let s_mist = fbm4(s_uv * 0.85);
-            let s_d1 = bubble_particles(s_uv * 2.2, time * 1.2, saturate(spray_halo * 1.20));
-            let s_d2 = bubble_particles(s_uv * 4.4 - vec2<f32>(3.1, 1.7), time * 1.6, saturate(spray_halo * 1.05));
-            let s_alpha = saturate(spray_halo * (smoothstep(0.32, 0.82, s_mist) * 0.44 + s_d1 * 0.72 + s_d2 * 0.64)) * u.optics.w;
+            let s_mist = fbm2(s_uv * 0.85);
+            let s_fg = foam_grain(s_uv * 1.35, time * 1.2);
+            let s_alpha = saturate(spray_halo * (smoothstep(0.32, 0.82, s_mist) * 0.44 + s_fg.y * 0.78 + s_fg.x * 0.28)) * u.optics.w;
             let s_col = mix(vec3<f32>(0.84, 0.95, 0.99), vec3<f32>(0.97, 0.99, 1.00), smoothstep(0.2, 0.8, s_alpha)) * max(daylight, 0.20);
             final_col = mix(final_col, s_col, s_alpha * 0.86);
         }
