@@ -1264,26 +1264,44 @@ fn hash3(p: vec3<f32>) -> vec3<f32> {
     return fract((q.xxy + q.yxx) * q.zyx);
 }
 
+fn hash3_u(ci: vec3<u32>) -> vec3<f32> {
+    // High-precision integer hash avoids float32 sin() banding and axis-aligned seams.
+    var h = ci.x * 374761393u + ci.y * 668265263u + ci.z * 2147483647u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    let h2 = (h * 2246822519u) ^ (h >> 11u);
+    let h3 = (h2 * 3266489917u) ^ (h2 >> 15u);
+    return vec3<f32>(
+        f32(h & 0xFFFFu),
+        f32(h2 & 0xFFFFu),
+        f32(h3 & 0xFFFFu),
+    ) * (1.0 / 65535.0);
+}
+
 fn tileable_worley(uvw: vec3<f32>, freq: f32) -> f32 {
     let p = uvw * freq;
     let id = floor(p);
     let f = fract(p);
-    var min_d = 1.0;
+    let fi = max(i32(round(freq)), 1);
+    let k_smooth = 12.0;
+    var acc = 0.0;
     for (var z: i32 = -1; z <= 1; z = z + 1) {
         for (var y: i32 = -1; y <= 1; y = y + 1) {
             for (var x: i32 = -1; x <= 1; x = x + 1) {
                 let off = vec3<f32>(f32(x), f32(y), f32(z));
-                let fi = max(i32(round(freq)), 1);
                 let ci = vec3<i32>(floor(id + off + vec3<f32>(0.5)));
-                let cell = vec3<f32>(((ci % vec3<i32>(fi)) + vec3<i32>(fi)) % vec3<i32>(fi));
-                let rnd = hash3(cell) * 0.78 + vec3<f32>(0.11);
+                let wrapped = ((ci % vec3<i32>(fi)) + vec3<i32>(fi)) % vec3<i32>(fi);
+                let rnd = hash3_u(vec3<u32>(wrapped)) * 0.72 + vec3<f32>(0.14);
                 let diff = off + rnd - f;
-                min_d = min(min_d, dot(diff, diff));
+                let d = sqrt(dot(diff, diff) + 1e-6);
+                acc += exp(-k_smooth * d);
             }
         }
     }
-    // Convex spherical dome profile: tightly packed rounded bulbs with crisp V-notch valleys at cell seams.
-    return saturate(1.0 - min_d * 1.55);
+    // Log-sum-exp smooth-F1 Worley: velvety convex cauliflower bulbs with zero seams or blockiness.
+    let sd = -log(max(acc, 1e-8)) * (1.0 / k_smooth);
+    let t = saturate(1.0 - sd * 1.15);
+    return t * t * (3.0 - 2.0 * t);
 }
 
 fn tileable_cell_hash(id: vec3<f32>, off: vec3<f32>, freq: f32) -> f32 {
@@ -1436,6 +1454,14 @@ fn remap(v: f32, l0: f32, h0: f32, l1: f32, h1: f32) -> f32 {
     return clamp(l1 + (v - l0) * (h1 - l1) / max(h0 - l0, 1e-4), min(l1, h1), max(l1, h1));
 }
 
+fn rot3d_octave(uv: vec3<f32>, c: f32, s: f32) -> vec3<f32> {
+    let x = uv.x * c - uv.z * s;
+    let z = uv.x * s + uv.z * c;
+    let y = uv.y * c - z * s * 0.5;
+    let z2 = uv.y * s * 0.5 + z * c;
+    return vec3<f32>(x, y, z2);
+}
+
 fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> f32 {
     if (u.layer.z <= 0.001 || u.layer.w <= 0.001) { return 0.0; }
     let h_raw = shell_height(pos, eye_xz);
@@ -1479,7 +1505,7 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let warp_s = textureSampleLevel(shape_tex, linear_samp, base_uv * 0.58 + vec3<f32>(0.37, 0.19, 0.73), 0.0);
     let twist = (warp_s.rgb - vec3<f32>(0.5)) * 0.26;
     let s = textureSampleLevel(shape_tex, linear_samp, base_uv + twist, 0.0);
-    let s2 = textureSampleLevel(shape_tex, linear_samp, base_uv * 1.85 - twist.brg * 0.90 + vec3<f32>(0.11, 0.53, 0.29), 0.0);
+    let s2 = textureSampleLevel(shape_tex, linear_samp, rot3d_octave(base_uv, 0.802, 0.597) * 1.72 + vec3<f32>(0.11, 0.53, 0.29), 0.0);
     // Convex additive Worley displacement across 3 harmonic octaves (carves crisp V-notch cauliflower creases).
     let b1 = s.g;
     let b2 = s2.b;
@@ -1498,7 +1524,7 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let safe_df = saturate(detail_fade);
     if (safe_df > 0.01 && base > 0.008) {
         let d_pos = pos + shear * 1.04 + vec3<f32>(drift.x * 1.12, time * wind * 0.6, drift.y * 1.12);
-        let d1 = textureSampleLevel(detail_tex, linear_samp, d_pos * 0.00142, 0.0);
+        let d1 = textureSampleLevel(detail_tex, linear_samp, rot3d_octave(d_pos * 0.00142, 0.868, -0.497), 0.0);
         let floret = saturate(d1.r * 0.56 + d1.g * 0.30 + d1.b * 0.14);
         let shell_mask = (1.0 - smoothstep(0.38, 0.90, base)) * smoothstep(0.008, 0.07, base);
         base = saturate(base + (floret - 0.46) * 0.28 * safe_df * shell_mask);
