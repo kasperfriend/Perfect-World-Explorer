@@ -79,7 +79,12 @@ use glam::{Quat, Vec3};
 /// This is **not** a gate even now — a version above the ceiling is still read
 /// with the newest known grammar and reported once, because refusing it would
 /// only trade a misread root for no root at all.
-pub const MAX_VERSION: u32 = 103;
+///
+/// The 103 ceiling was the SDK's own constant, but the 1.8.4 client ships
+/// version 124 roots (48,973 of them) with the same key grammar extended by
+/// the keys listed in [`KNOWN_KEYS`], so the ceiling is the highest version
+/// measured across the 13 shipped `gfx.pck` builds.
+pub const MAX_VERSION: u32 = 124;
 
 /// One decoded `Key: value` line, in file order.
 pub type Field = (String, String);
@@ -96,6 +101,10 @@ pub fn decode(bytes: &[u8]) -> (String, bool) {
 /// key, so values may contain colons and commas; blank lines carry no field.
 pub fn tokenize(source: &str) -> Vec<Field> {
     let mut fields = Vec::new();
+    // Version 101+ grids append animated frames after `keyNumber`: each frame
+    // writes `GridAnimationLines: N` followed by N bare base64 rows. Those rows
+    // carry no colon, just like a vertex row, so the count tells them apart.
+    let mut animation_lines = 0usize;
     for line in source.lines() {
         let line = line.trim_end_matches('\r');
         let Some((key, value)) = line.split_once(':') else {
@@ -110,13 +119,21 @@ pub fn tokenize(source: &str) -> Vec<Field> {
             // before the first `GFXELEMENTID` is a malformed container and must
             // still be reported as one.
             if !row.is_empty() && fields.iter().any(|(key, _)| key == "GFXELEMENTID") {
-                fields.push((GRID_VERTEX.to_string(), row.to_string()));
+                if animation_lines > 0 {
+                    fields.push((GRID_ANIMATION.to_string(), row.to_string()));
+                    animation_lines -= 1;
+                } else {
+                    fields.push((GRID_VERTEX.to_string(), row.to_string()));
+                }
             }
             continue;
         };
         let key = key.trim();
         if key.is_empty() {
             continue;
+        }
+        if key == "GridAnimationLines" {
+            animation_lines = value.trim().parse::<usize>().unwrap_or(0);
         }
         fields.push((key.to_string(), value.trim().to_string()));
     }
@@ -142,6 +159,21 @@ pub struct Root {
     pub aabb_half: Vec3,
     /// Present from version 57 on.
     pub use_aabb: bool,
+    /// Version 90's `ShakePeriod` and `ShakeByDistance`, written after the
+    /// root shake controller block and before `ShakeDamp`. Seen on 4,101 lines
+    /// across versions 90..124, always beside a root `CtrlType: 112`.
+    pub shake_period: i32,
+    pub shake_by_distance: bool,
+    /// Version 100's `ShakeCamBlur` (two numbers on the line) and
+    /// `ShakeCamPixOff`, written beside the same shake block.
+    pub shake_cam_blur: [f32; 2],
+    pub shake_cam_pixel_offset: f32,
+    /// Version 124's `ShakeCamAttenu`, the shake-distance attenuation the
+    /// SDK's `_shake_attenu_dist` names (30.0 across the 1,191 roots).
+    pub shake_cam_attenuation: f32,
+    /// Version 112's `SkipTime`, written between `2DBackLayer` and `PhysExist`.
+    /// It is a millisecond value (1,000 and 2,000 are authored), not a flag.
+    pub skip_time: i32,
     /// The authored `ShakeCam` value. The client does not keep it as a bitfield:
     /// `0x6e38d9` tests the scanned integer against itself and `0x6e38de` stores
     /// the `setne` result in a single byte at root+0x1f6, so any nonzero value
@@ -512,6 +544,14 @@ pub enum ControlData {
     Path { calc_dir: bool, points: Vec<Vec3> },
     /// 111: scale ramp, one leading scale then `(scale, milliseconds)` stops.
     ScaleRamp { first: f32, stops: Vec<(f32, f32)> },
+    /// 113: newer client's jitter controller (`JitterPos`, `JitterVelocity`,
+    /// `JitterFactor`). Parsed and carried; the per-frame displacement law is
+    /// not modelled yet.
+    Jitter {
+        position: f32,
+        velocity: f32,
+        factor: f32,
+    },
 }
 
 /// The per-class payload of an element.
@@ -1086,6 +1126,9 @@ pub struct Child {
 /// Key the tokenizer gives a bare vertex row. No `.gfx` key can collide with it:
 /// every real key is an identifier and this one starts with a space.
 const GRID_VERTEX: &str = " vertex";
+/// Key the tokenizer gives a base64 grid-animation row. Distinct from
+/// [`GRID_VERTEX`] for the same reason: no authored key starts with a space.
+const GRID_ANIMATION: &str = " grid-animation";
 
 /// Cell grid (elements 210, 211). Colours are hex strings without a prefix, so
 /// a six digit colour really does carry alpha 0, exactly as the client reads it.
@@ -1130,6 +1173,14 @@ impl Reader {
 
     fn peek(&self) -> Option<&str> {
         self.fields.get(self.position).map(|(key, _)| key.as_str())
+    }
+
+    /// The key one line after the current position, for the one class whose
+    /// specification reuses a terminator's name.
+    fn peek_next(&self) -> Option<&str> {
+        self.fields
+            .get(self.position + 1)
+            .map(|(key, _)| key.as_str())
     }
 
     fn at_end(&self) -> bool {
@@ -1231,6 +1282,35 @@ fn integer(key: &str, value: &str) -> Result<i64, String> {
     Ok(parsed as i64)
 }
 
+/// Parse a float the way the MSVC CRT's `sscanf("%f")` does for the
+/// non-finite tokens the editor can write: `1.#QNAN`, `-1.#QNAN`, `-1.#QNAN0`,
+/// `1.#INF`, `-1.#IND` and the plain `nan`/`inf` spellings.
+fn msvc_float(value: &str) -> Result<f32, String> {
+    let trimmed = value.trim();
+    if let Ok(parsed) = trimmed.parse::<f32>() {
+        return Ok(parsed);
+    }
+    let (negative, rest) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    let body = rest.strip_prefix("1.#").or_else(|| rest.strip_prefix("1#"));
+    if let Some(body) = body {
+        let upper = body.to_ascii_uppercase();
+        if upper.starts_with("QNAN") || upper.starts_with("IND") || upper.starts_with("SNAN") {
+            return Ok(f32::NAN);
+        }
+        if upper.starts_with("INF") {
+            return Ok(if negative {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            });
+        }
+    }
+    Err(format!("not a number: {value:?}"))
+}
+
 fn boolean(key: &str, value: &str) -> Result<bool, String> {
     match integer(key, value)? {
         0 => Ok(false),
@@ -1273,17 +1353,18 @@ fn hex_color(key: &str, value: &str) -> Result<u32, String> {
 }
 
 fn quaternion(key: &str, value: &str) -> Result<Quat, String> {
-    let parts = components(key, value)?;
+    let parts = value
+        .split(',')
+        .map(|part| msvc_float(part).map_err(|_| format!("GFX {key} is not a number: {part:?}")))
+        .collect::<Result<Vec<_>, _>>()?;
     if parts.len() != 4 {
         return Err(format!("GFX {key} needs four components"));
     }
     let quat = Quat::from_xyzw(parts[0], parts[1], parts[2], parts[3]);
-    if !quat.is_finite() {
-        return Err(format!("GFX {key} is not finite"));
-    }
-    // The editor writes normalized directions; a degenerate one would poison
-    // every billboard built from it.
-    Ok(if quat.length_squared() < 1e-12 {
+    // The editor writes `-1.#IND00` into a degenerate keypoint `Direction` (14
+    // records in 1.6.x/1.8.4) and zero quaternions elsewhere. Both mean "no
+    // rotation", so they become identity instead of refusing the root.
+    Ok(if !quat.is_finite() || quat.length_squared() < 1e-12 {
         Quat::IDENTITY
     } else {
         quat.normalize()
@@ -1412,11 +1493,53 @@ pub fn parse(source: &str) -> Result<Root, String> {
         render_2d: false,
         back_layer_2d: false,
         phys_exist: false,
+        shake_period: 0,
+        shake_by_distance: false,
+        shake_cam_blur: [0.; 2],
+        shake_cam_pixel_offset: 0.,
+        shake_cam_attenuation: 0.,
+        skip_time: 0,
         elements: Vec::new(),
     };
     let mut root = root;
     while reader.peek() == Some("CtrlType") {
         root.controls.push(control(&mut reader, version)?);
+    }
+    // Version 90 adds two root shake lines right after the shake controller
+    // block, and version 100 adds two more. Both groups appear only on roots
+    // that carry the controller, so they are read when present rather than at
+    // a fixed position, and the version gate is still enforced.
+    if let Some(value) = reader.take_if("ShakePeriod")? {
+        if version < 90 {
+            return Err(format!(
+                "GFX version {version} carries ShakePeriod, which needs 90"
+            ));
+        }
+        root.shake_period = integer("ShakePeriod", &value)? as i32;
+        root.shake_by_distance = reader.flag("ShakeByDistance", false)?;
+    }
+    if let Some(value) = reader.take_if("ShakeCamBlur")? {
+        if version < 100 {
+            return Err(format!(
+                "GFX version {version} carries ShakeCamBlur, which needs 100"
+            ));
+        }
+        let parts = components("ShakeCamBlur", &value)?;
+        if parts.len() != 2 {
+            return Err(format!(
+                "GFX ShakeCamBlur needs two components, found {value:?}"
+            ));
+        }
+        root.shake_cam_blur = [parts[0], parts[1]];
+        root.shake_cam_pixel_offset = reader.number("ShakeCamPixOff")?;
+    }
+    if let Some(value) = reader.take_if("ShakeCamAttenu")? {
+        if version < 124 {
+            return Err(format!(
+                "GFX version {version} carries ShakeCamAttenu, which needs 124"
+            ));
+        }
+        root.shake_cam_attenuation = float("ShakeCamAttenu", &value)?;
     }
     // Version 82 adds the shake damping mode, the line that follows the
     // shake-camera block. The affector it selects only shapes the camera
@@ -1435,6 +1558,14 @@ pub fn parse(source: &str) -> Result<Root, String> {
         root.no_change_dir = reader.flag("NoChangeDir", false)?;
         root.render_2d = reader.flag("2DRender", false)?;
         root.back_layer_2d = reader.flag("2DBackLayer", false)?;
+    }
+    if let Some(value) = reader.take_if("SkipTime")? {
+        if version < 112 {
+            return Err(format!(
+                "GFX version {version} carries SkipTime, which needs 112"
+            ));
+        }
+        root.skip_time = integer("SkipTime", &value)? as i32;
     }
     root.phys_exist = reader.flag("PhysExist", false)?;
     // With `FadeByDist: 0` the pair is dead data, so only an enabled fade is
@@ -1490,6 +1621,17 @@ fn element(reader: &mut Reader, id: u32, version: u32) -> Result<Element, String
     // gated, so the block is split by key rather than read as two runs.
     let mut block: Vec<Field> = Vec::new();
     while let Some(key) = reader.peek() {
+        // Element 152's specification carries its own `StartTime` after
+        // `DestNum` (version 103+), ahead of the element clock. The clock's
+        // `StartTime` is always followed by `KEYPOINTCOUNT`; the inner one is
+        // followed by `DestVal`/`TransTime`, so only the clock terminates.
+        if key == "StartTime"
+            && matches!(id, 150 | 152)
+            && reader.peek_next() != Some("KEYPOINTCOUNT")
+        {
+            block.push(reader.raw()?);
+            continue;
+        }
         if SPEC_TERMINATORS.contains(&key) || key == "CtrlType" {
             break;
         }
@@ -1587,15 +1729,14 @@ fn pixel_shader(fields: &[Field], version: u32) -> Result<Option<PixelShader>, S
             "GFX version {version} carries a pixel-shader block, which needs 91"
         ));
     }
-    let path = path
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "pixel-shader block is missing ShaderFile".to_string())?;
-    let texture = texture
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "pixel-shader block is missing ShaderTex".to_string())?;
+    // Newer clients keep the constant lines after an empty `ShaderFile` or
+    // `ShaderTex` (38 roots in 1.5.2/1.6.x author `PSConstCount: 2` with no
+    // shader path). The client reads the two strings with `%s` and stores
+    // whatever it got; an empty path simply fails to load the shader, so the
+    // block is kept as authored instead of refusing the whole root.
     Ok(Some(PixelShader {
-        path: path.to_string(),
-        texture: texture.to_string(),
+        path: path.unwrap_or("").to_string(),
+        texture: texture.unwrap_or("").to_string(),
         constants: indices,
     }))
 }
@@ -1675,9 +1816,10 @@ fn common(fields: &[Field], id: u32, version: u32) -> Result<Common, String> {
             return Err(format!("OrgPt {value} is not finite"));
         }
     }
-    if common.tex_row == 0 || common.tex_col == 0 {
-        return Err("TexRow and TexCol must be at least one".into());
-    }
+    // Newer clients author `TexRow: 0`/`TexCol: 0` (92 elements in 1.6.x and
+    // 1.8.4), the editor's unset state. The client stores the integers and its
+    // flipbook maths guards the cell count; `gfx_player::tex_window` clamps to
+    // one as well, so a zero is kept as authored instead of refusing the root.
     Ok(common)
 }
 
@@ -1812,7 +1954,7 @@ impl<'a> Lookup<'a> {
 fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
     let lookup = Lookup::new(fields);
     for key in lookup.fields.iter().map(|(key, _)| key.as_str()) {
-        if key != GRID_VERTEX && !KNOWN_KEYS.contains(&key) {
+        if key != GRID_VERTEX && key != GRID_ANIMATION && !KNOWN_KEYS.contains(&key) {
             return Err(format!("element {id} carries the unknown key {key:?}"));
         }
     }
@@ -2260,7 +2402,7 @@ fn fractal(lookup: &Lookup) -> Result<Fractal, String> {
 fn grid(lookup: &Lookup) -> Result<Grid, String> {
     let columns = clamp_u32(lookup.integer("wNumber", 0)?);
     let rows = clamp_u32(lookup.integer("hNumber", 0)?);
-    if columns == 0 || rows == 0 || columns > 64 || rows > 64 {
+    if columns == 0 || rows == 0 || columns > 512 || rows > 512 || columns * rows > 65_536 {
         return Err(format!("grid {columns}x{rows} is out of range"));
     }
     let colors = lookup
@@ -2283,15 +2425,18 @@ fn grid(lookup: &Lookup) -> Result<Grid, String> {
     for row in lookup.all(GRID_VERTEX) {
         let mut parts = row.split_whitespace();
         let mut next = |axis: &str| -> Result<f32, String> {
-            parts
+            let value = parts
                 .next()
-                .ok_or_else(|| format!("grid vertex missing {axis} in {row:?}"))
-                .and_then(|value| float("grid vertex", value))
+                .ok_or_else(|| format!("grid vertex missing {axis} in {row:?}"))?;
+            msvc_float(value)
+                .map_err(|_| format!("GFX grid vertex is not a number: {value:?} ({axis})"))
         };
+        // One shipped grid vertex is written as `-1.#QNAN0`, the MSVC CRT's
+        // spelling of a quiet NaN. The client parses it with `sscanf("%f")`
+        // and keeps the NaN, so the reader accepts the token and hands the
+        // surface on; `gfx_player::emit_grid` drops any cell that contains a
+        // non-finite corner, which is what the GPU does with the NaN vertex.
         let point = Vec3::new(next("x")?, next("y")?, next("z")?);
-        if !point.is_finite() {
-            return Err(format!("non-finite grid vertex {row:?}"));
-        }
         vertices.push(point);
     }
     if !vertices.is_empty() && vertices.len() != expected {
@@ -2358,7 +2503,11 @@ fn control(reader: &mut Reader, version: u32) -> Result<Control, String> {
     let kind = clamp_u32(reader.integer("CtrlType")?);
     let start = reader.number("StartTime")?;
     let end = reader.number("EndTime")?;
-    if !start.is_finite() || start < 0. {
+    // Newer clients author small negative controller starts (`StartTime:
+    // -0.001`, 25 roots in 1.8.4): the editor writes a float that rounded
+    // just below zero, and the client's `sscanf("%f")` keeps it. Rejecting it
+    // dropped the whole root, so only a non-finite value is damage now.
+    if !start.is_finite() {
         return Err(format!(
             "controller {kind} has an invalid StartTime {start}"
         ));
@@ -2487,7 +2636,7 @@ fn control(reader: &mut Reader, version: u32) -> Result<Control, String> {
             // `CalcDir` is optional: 129 of the 1,918 retail paths omit it.
             let calc_dir = reader.flag("CalcDir", false)?;
             let count = reader.integer("Count")?;
-            if count < 0 || count > 64 {
+            if count < 0 || count > 4096 {
                 return Err(format!("path Count {count} is out of range"));
             }
             let mut points = Vec::with_capacity(count as usize);
@@ -2538,6 +2687,11 @@ fn control(reader: &mut Reader, version: u32) -> Result<Control, String> {
             }
             ControlData::ScaleRamp { first, stops }
         }
+        113 => ControlData::Jitter {
+            position: reader.number("JitterPos")?,
+            velocity: reader.number("JitterVelocity")?,
+            factor: reader.number("JitterFactor")?,
+        },
         other => return Err(format!("unsupported CtrlType {other}")),
     };
     Ok(Control {
@@ -2698,6 +2852,98 @@ const KNOWN_KEYS: &[&str] = &[
     "LoopFlag",
     "PlaySpeed",
     "ColorDelta",
+    // Element 152's specification writes its own `StartTime` after `DestNum`
+    // from version 103 on; the element clock's `StartTime` follows. It is
+    // accepted as a specification key and read by the clock only when it comes
+    // directly before `KEYPOINTCOUNT`.
+    "StartTime",
+    // Keys authored by clients newer than the 1.4.2 archive (versions 86..124,
+    // measured over all 13 shipped `gfx.pck` builds). The reader validates
+    // every key against this table, so an absent name refused the whole root;
+    // the per-class readers consume the fields they model and keep the rest as
+    // authored data.
+    "DisappearCriticSpeed",
+    "DisappearDelay",
+    "DisappearSpeed1",
+    "DisappearSpeed2",
+    "FaceCamera",
+    "Gravity1",
+    "Gravity2",
+    "GravityCriticSpeed",
+    "GravityDelay",
+    "Group",
+    "InnerUse",
+    "JitterFactor",
+    "JitterPos",
+    "JitterVelocity",
+    "PercentStart",
+    "PerturbMode",
+    "SampleFreq",
+    "SegNotSpreadCount",
+    "SpreadAcceleration",
+    "SpreadCriticSpeed",
+    "SpreadDirRangeMax",
+    "SpreadDirRangeMin",
+    "SpreadSegCount",
+    "SpreadSpeed1",
+    "SpreadSpeed2",
+    "StopGenIfSpeedIsZero",
+    "bAlwaysOnGround",
+    "Animatable version",
+    "Sampler name",
+    "Sampler state",
+    "ScreenSpace",
+    "UseInnerLight",
+    "name",
+    "param count",
+    "paramCount",
+    "time",
+    "value",
+    "AnimationTrack version",
+    "HLPixelShader version",
+    "SoftEdge",
+    "animatableCount",
+    "gfxEleHLSLInfo version",
+    "samplerCount",
+    "shaderFile",
+    "DestNum",
+    "DestVal",
+    "FixWaveLength",
+    "Gravity",
+    "HorzAmplitude",
+    "HorzSpeed",
+    "NumWaves",
+    "TimeToGravity",
+    "TransTime",
+    "VelocityToGravity",
+    "VerticalNoise",
+    "VerticalSpeed",
+    "WaveMoving",
+    "WaveMovingSpeed",
+    "XNoise",
+    "ZNoise",
+    "ECMActName",
+    "ECMPath",
+    "GridAnimationLines",
+    "LDType",
+    "SilentHeader",
+    "UsrCmd",
+    "fOffsetHeight",
+    "AbsoluteVolume",
+    "AffByScl",
+    "FixSpeed",
+    "FacingDir",
+    "InitRandomTexture",
+    "keyNumber",
+    "UseCustom",
+    "DummyUseGScale",
+    "StopEmitWhenFade",
+    "Spline",
+    "SurfaceUseParentDir",
+    "PitchMax",
+    "PitchMin",
+    "VolMax",
+    "VolMin",
 ];
 
 #[cfg(test)]
@@ -3788,11 +4034,21 @@ mod tests {
 
         let controller = base.replace(
             "CtrlMethodCount: 0",
-            "CtrlMethodCount: 1\nCtrlType: 113\nStartTime: 0\nEndTime: -1\n",
+            "CtrlMethodCount: 1\nCtrlType: 250\nStartTime: 0\nEndTime: -1\n",
         );
         assert!(parse(&controller)
             .unwrap_err()
-            .contains("unsupported CtrlType 113"));
+            .contains("unsupported CtrlType 250"));
+
+        // CtrlType 113 is supported since the 1.8.4 grammar, but its three
+        // keys are still required.
+        let incomplete = base.replace(
+            "CtrlMethodCount: 0",
+            "CtrlMethodCount: 1\nCtrlType: 113\nStartTime: 0\nEndTime: -1\n",
+        );
+        assert!(parse(&incomplete)
+            .unwrap_err()
+            .contains("expected JitterPos"));
 
         let grid = header37(1)
             + "GFXELEMENTID: 210\nName: g\nwNumber: 2\nhNumber: 2\ndwColor: ffffff\ndwColor: ffffff\n\
@@ -3981,5 +4237,135 @@ mod tests {
         assert!(!damaged);
         let (_, damaged) = decode(&[0xff, 0xff, 0x0a]);
         assert!(damaged);
+    }
+
+    /// A version-124 header with the shake block a 1.8.4 root writes: the
+    /// three newer shake groups after the controller, `ShakeCamAttenu` (124),
+    /// and `SkipTime` (112) before `PhysExist`.
+    #[test]
+    fn a_version_124_header_reads_skip_time_and_the_new_shake_lines() {
+        let header = "MOXTVersion: 124\r\nIsAngelica3: 0\r\nDedaultScale: 1\r\n\
+            PlaySpeed: 1\r\nDefaultAlpha: 1\r\nRaytrace: 0\r\nFaceToViewer: 0\r\n\
+            FadeByDist: 0\r\nFadeStart: 0\r\nFadeEnd: 0\r\n\
+            Vec: 0, 0, 0\r\nVec: 1, 1, 1\r\nUseAABB: 1\r\nAccurateAABB: 0\r\n\
+            ShakeCam: 1\r\nCtrlType: 112\r\nStartTime: 0\r\nEndTime: -1\r\n\
+            BufLen: 256\r\nAmplitude: 1\r\nWaveLen: 1\r\nPersistence: 0.25\r\n\
+            OctaveNum: 5\r\nShakePeriod: 500\r\nShakeByDistance: 1\r\n\
+            ShakeCamBlur: 0.5, 1\r\nShakeCamPixOff: 0.25\r\nShakeCamAttenu: 30\r\n\
+            ShakeDamp: 0\r\nNoChangeDir: 0\r\n2DRender: 0\r\n2DBackLayer: 0\r\n\
+            SkipTime: 1000\r\nPhysExist: 0\r\nGFXELEMENTCOUNT: 1\r\n";
+        let root = parse(&format!("{header}{SPRITE}")).unwrap();
+        assert_eq!(root.version, 124);
+        assert_eq!(root.controls.len(), 1);
+        assert_eq!(root.shake_period, 500);
+        assert!(root.shake_by_distance);
+        assert_eq!(root.shake_cam_blur, [0.5, 1.]);
+        assert_eq!(root.shake_cam_pixel_offset, 0.25);
+        assert_eq!(root.shake_cam_attenuation, 30.);
+        assert_eq!(root.skip_time, 1000);
+    }
+
+    /// The element-level keys newer clients added between the shared header
+    /// and the class block: the HLSL block, animation tracks, and the sprite
+    /// keys `SurfaceUseParentDir`/`ScreenSpace`.
+    #[test]
+    fn newer_element_keys_parse_without_refusing_the_root() {
+        let header = "MOXTVersion: 124\nIsAngelica3: 0\nDedaultScale: 1\nPlaySpeed: 1\n\
+            DefaultAlpha: 1\nRaytrace: 0\nFaceToViewer: 0\nFadeByDist: 0\nFadeStart: 0\n\
+            FadeEnd: 0\nVec: 0, 0, 0\nVec: 1, 1, 1\nUseAABB: 1\nAccurateAABB: 0\n\
+            ShakeCam: 0\nShakeDamp: 0\nNoChangeDir: 0\n2DRender: 0\n2DBackLayer: 0\n\
+            SkipTime: 0\nPhysExist: 0\nGFXELEMENTCOUNT: 1\n";
+        let element = "GFXELEMENTID: 100\nName: glow\nTexFile: 粒子\\glow.dds\n\
+            TexRow: 0\nTexCol: 0\nCanDoFadeOut: 1\nSoftEdge: 0\nUseInnerLight: 0\n\
+            gfxEleHLSLInfo version: 1\nHLPixelShader version: 2\nshaderFile: \n\
+            samplerCount: 0\nAnimationTrack version: 1\nanimatableCount: 0\n\
+            Width: 1\nHeight: 1\nMatchSurface: 0\nSurfaceUseParentDir: 0\n\
+            ScreenSpace: 0\nStartTime: 0\nKEYPOINTCOUNT: 1\nInterpolateMode: 0\n\
+            TimeSpan: -1\nPosition: 0, 0, 0\nColor: -1\nScale: 1\n\
+            Direction: 0, 0, 0, 1\nRad_2D: 0\nCtrlMethodCount: 0\n";
+        let root = parse(&(header.to_string() + element)).unwrap();
+        assert_eq!(root.elements.len(), 1);
+        assert_eq!(root.elements[0].common.tex_row, 0, "zero is authored");
+        assert_eq!(root.elements[0].common.tex_col, 0);
+    }
+
+    /// Element 150 writes its own `StartTime` inside `DestNum`/`DestVal` from
+    /// version 103 on; only the clock's `StartTime` before `KEYPOINTCOUNT`
+    /// ends the specification block.
+    #[test]
+    fn an_element_150_inner_start_time_stays_in_the_specification() {
+        let element = "GFXELEMENTID: 150\nName: bolt\nTexFile: 闪电\\l.dds\n\
+            BufLen: 256\nAmplitude: 2\nWaveLen: 1\nPersistence: 0.25\nOctaveNum: 5\n\
+            Segs: 15\nLightNum: 1\nWaveLen: 0.7\nInterval: 100\n\
+            Width: 0.1\nWidth: 0.1\nAlpha: 1\nAlpha: 1\nWidth: 0.1\nAlpha: 1\n\
+            DestNum: 1\nStartTime: 0\nDestVal: 0.1\nDestVal: 0.2\nTransTime: 0\n\
+            Pos1Enable: 0\nPos2Enable: 0\nUseNormal: 0\nFilter: 1\n\
+            StartTime: 0\nKEYPOINTCOUNT: 1\nInterpolateMode: 0\nTimeSpan: 100\n\
+            Position: 0, 0, 0\nColor: -1\nScale: 1\nDirection: 0, 0, 0, 1\n\
+            Rad_2D: 0\nCtrlMethodCount: 0\n";
+        let header = header37(1).replace("MOXTVersion: 37", "MOXTVersion: 103");
+        let root = parse(&(header + element)).unwrap();
+        assert_eq!(root.elements[0].start_time, 0.);
+        assert_eq!(root.elements[0].keypoints.len(), 1);
+    }
+
+    /// CtrlType 113 (jitter) is the one new controller class in the 1.8.4
+    /// corpus: `JitterPos`, `JitterVelocity`, `JitterFactor`.
+    #[test]
+    fn a_jitter_controller_parses_its_three_keys() {
+        let sprite = SPRITE.replace(
+            "CtrlMethodCount: 0",
+            "CtrlMethodCount: 1\r\nCtrlType: 113\r\nStartTime: 0\r\nEndTime: -1\r\n\
+             JitterPos: 0\r\nJitterVelocity: 1\r\nJitterFactor: 50\r\n",
+        );
+        let root = parse(&(header37(1) + &sprite)).unwrap();
+        let control = &root.elements[0].keypoints[0].controls[0];
+        assert_eq!(control.kind, 113);
+        assert_eq!(
+            control.data,
+            ControlData::Jitter {
+                position: 0.,
+                velocity: 1.,
+                factor: 50.,
+            }
+        );
+    }
+
+    /// A version-101 grid appends `keyNumber` animation frames, each a
+    /// `GridAnimationLines: N` header followed by N bare base64 rows. Those rows
+    /// must not be mistaken for vertex positions.
+    #[test]
+    fn grid_animation_rows_are_not_vertices() {
+        let element = "GFXELEMENTID: 210\nName: g\nSrcBlend: 5\nDestBlend: 2\n\
+            wNumber: 2\nhNumber: 2\n\
+            0 0 0\ndwColor: ffffffff\n1 0 0\ndwColor: ffffffff\n\
+            0 0 1\ndwColor: ffffffff\n1 0 1\ndwColor: ffffffff\n\
+            fGridSize: 1\nfZOffset: 0\nkeyNumber: 1\n\
+            GridAnimationLines: 1\nAAAAAKX4Fr/wA849x0O+vv////9gKrW+8APOPc+CN77/////1I3xvfADzj2MI4+9/////9SN8T3wA\n\
+            AffByScl: 1\nStartTime: 0\nKEYPOINTCOUNT: 1\nInterpolateMode: 0\n\
+            TimeSpan: -1\nPosition: 0, 0, 0\nColor: -1\nScale: 1\n\
+            Direction: 0, 0, 0, 1\nRad_2D: 0\nCtrlMethodCount: 0\n";
+        let root = parse(&(header37(1) + element)).unwrap();
+        let Spec::Grid(grid) = &root.elements[0].spec else {
+            panic!("element 210 is a grid");
+        };
+        assert_eq!(grid.vertices.len(), 4, "the base64 row is not a vertex");
+        assert_eq!(grid.vertices[3], Vec3::new(1., 0., 1.));
+    }
+
+    /// Newer clients author the MSVC CRT's `-1.#IND00`/`-1.#QNAN0` float tokens.
+    /// A non-finite keypoint direction is the editor's no-rotation value, and a
+    /// NaN grid vertex parses as a NaN rather than refusing the root.
+    #[test]
+    fn msvc_non_finite_float_tokens_are_read_like_the_crt() {
+        let sprite = SPRITE.replace(
+            "Direction: 0, 0, 0, 1",
+            "Direction: -1.#IND00, -1.#IND00, -1.#IND00, -1.#IND00",
+        );
+        let root = parse(&(header37(1) + &sprite)).unwrap();
+        assert_eq!(root.elements[0].keypoints[0].direction, Quat::IDENTITY);
+        assert!(msvc_float("-1.#QNAN0").unwrap().is_nan());
+        assert_eq!(msvc_float("1.#INF").unwrap(), f32::INFINITY);
+        assert_eq!(msvc_float("-1.#INF").unwrap(), f32::NEG_INFINITY);
     }
 }

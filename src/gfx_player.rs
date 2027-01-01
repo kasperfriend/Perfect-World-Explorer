@@ -3027,6 +3027,10 @@ fn apply_controls(state: &mut CtrlState, key: &KeyPoint, sampled: &Sampled, dt: 
                     state.scale_override = Some(sample_ramp(*first, stops, age));
                 }
             }
+            ControlData::Jitter { .. } => {
+                // Newer client's CtrlType 113: parsed and carried, not yet
+                // applied to the element's sampled keys.
+            }
             ControlData::Path { .. } => {
                 let Some(points) = &state.path_points else {
                     continue;
@@ -5590,6 +5594,12 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
                     Vec3::new(x + half, grid.z_offset, z + half),
                 ]
             };
+            // One shipped grid authors a `-1.#QNAN0` vertex, which the client
+            // parses as a NaN and the GPU clips. Skip any cell whose corners
+            // are not finite instead of pushing NaN positions into the batch.
+            if corners.iter().any(|corner| !corner.is_finite()) {
+                continue;
+            }
             for (slot, corner) in corners.into_iter().enumerate() {
                 positions[slot] = matrix.transform_point3(corner).to_array();
             }
@@ -6834,6 +6844,9 @@ fn integrate(
             }
             ControlData::ScaleRamp { first, stops } => {
                 state.scale = sample_ramp(*first, stops, state.age);
+            }
+            ControlData::Jitter { .. } => {
+                // CtrlType 113 (particle jitter): parsed, not yet applied.
             }
             ControlData::Path { points, .. } => {
                 if points.len() > 1 {
