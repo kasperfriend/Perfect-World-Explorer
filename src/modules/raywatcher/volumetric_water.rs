@@ -2342,9 +2342,9 @@ fn eval_waves_gerstner(
     let uv0 = xz * (1.0 / 88.0);
     let uv1 = xz * (1.0 / 57.0);
     let uv2 = xz * (1.0 / 16.0);
-    let n0 = mix(texture_bicubic_arr(uv0, 0), textureSampleLevel(fft_norm_tex, fft_samp, uv0, 0, 0.0), min(1.0, (128.0 / 88.0) * 0.1));
-    let n1 = mix(texture_bicubic_arr(uv1, 1), textureSampleLevel(fft_norm_tex, fft_samp, uv1, 1, 0.0), min(1.0, (128.0 / 57.0) * 0.1));
-    let n2 = mix(texture_bicubic_arr(uv2, 2), textureSampleLevel(fft_norm_tex, fft_samp, uv2, 2, 0.0), min(1.0, (128.0 / 16.0) * 0.1));
+    let n0 = textureSampleLevel(fft_norm_tex, fft_samp, uv0, 0, 0.0);
+    let n1 = textureSampleLevel(fft_norm_tex, fft_samp, uv1, 1, 0.0);
+    let n2 = textureSampleLevel(fft_norm_tex, fft_samp, uv2, 2, 0.0);
 
     let norm_fade = mix(0.08, 1.0, exp(-dist * 0.0175));
     let grad = (n0.xy * 1.0 + n1.xy * 1.0 + n2.xy * 0.25) * norm_fade * clamp(0.45 + w_amp * 0.42, 0.25, 1.85);
@@ -2717,16 +2717,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // True vertical water depth prevents stretched/vanishing shoreline foam at grazing angles.
     let signed_depth = select(80.0, best_y - scene_world.y, depth > 0.00001);
-    // Wave-synced rising/falling wet shoreline tide band driven by incoming swell phase.
-    let tide_hit_xz = eye.xz + ray_dir.xz * best_t;
-    let tide_wave = 0.08 * sin(dot(tide_hit_xz, vec2<f32>(0.916, 0.401)) * 0.137 + time * 0.95);
-    let wet_min = -0.28 + tide_wave * 0.65;
+    // Smooth wet shoreline band without linear sinusoidal wave stripes.
+    let wet_min = -0.24;
     if (signed_depth < wet_min) {
         textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(0.0));
         return;
     }
     // Wet-bank darkening & glossy sheen slightly above waterline eliminates hard shore seam.
-    let wet_top = 0.01 + max(tide_wave, 0.0) * 0.35;
+    let wet_top = 0.01;
     if (signed_depth <= wet_top && u.flags.z != 0u) {
         let wet = smoothstep(wet_min, wet_top, signed_depth);
         let dry_col = textureSampleLevel(raster_bg, linear_samp, uv, 0.0).rgb;
@@ -2951,22 +2949,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Soft organic particle-like seafoam speckle (zero 3x3 loops or sharp contour rings).
         let lace_ribbons = saturate(froth_fine * 0.58 + froth_grain_a.y * 0.62);
 
-        let wash = 0.12 * sin(time * 2.0 + froth_macro * 4.5);
+        let wash = (froth_macro - 0.5) * 0.16;
         let meniscus_base = (1.0 - smoothstep(0.0, 0.34, water_depth + wash * 0.55))
             * smoothstep(0.01, 0.08, water_depth);
-        let shore_surf_base = (1.0 - smoothstep(0.10, 1.75, water_depth + wash))
+        let shore_surf_base = (1.0 - smoothstep(0.10, 1.65, water_depth + wash))
             * smoothstep(0.04, 0.24, water_depth);
 
+        // Drive breaking foam strictly from FFT wave height, steepness & Jacobian fold (zero flat parallel wave lines).
         let crest_norm = saturate(disp_y / max(w_amp, 0.20) * 0.55 + 0.45);
-        let swell_ph = dot(hit_pos.xz, shore_dir) * 0.24 + time * 1.35 + (froth_macro - 0.5) * 2.6;
-        let lp = max(0.5 + 0.5 * sin(swell_ph), 0.0);
-        let lp2 = lp * lp;
-        let lp4 = lp2 * lp2;
-        // Focused exponent (9.0) sculptures froth tightly onto the curling lip so the jewel-teal wave face shines through.
-        let lip_band = lp4 * lp4 * lp;
-        let break_energy = saturate((wave_steepness * 1.35 + crest_norm * 0.65 + fold * 1.35 + lip_band * 0.92 - 0.86) * shore_prox);
+        let break_energy = saturate((wave_steepness * 1.15 + crest_norm * 0.48 + fold * 1.35 - 0.82) * shore_prox);
 
-        // Luminous submerged turquoise bubble boil beneath curling lips.
+        // Luminous submerged turquoise bubble boil beneath breaking FFT crests.
         let under_boil = smoothstep(0.03, 0.42, break_energy)
             * (1.0 - smoothstep(0.52, 0.94, break_energy))
             * smoothstep(0.28, 0.72, froth_cloud)
@@ -2974,7 +2967,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let seafoam_mint = vec3<f32>(0.14, 0.82, 0.76) * max(daylight, 0.18) * mix(0.85, 1.15, brightness * 0.5);
         final_col = mix(final_col, seafoam_mint, clamp(under_boil * u.optics.w, 0.0, 0.72));
 
-        // Tight sculpted white crest billows + crisp lacy whitewash shore surf.
+        // Organic FFT crest froth + soft lacy shoreline surf (no parallel flat striped wave bands).
         lip_foam = smoothstep(0.18, 0.58, break_energy)
             * smoothstep(0.32, 0.68, froth_cloud)
             * depth_atten;
@@ -2982,12 +2975,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let shore_surf = shore_surf_base * smoothstep(0.30, 0.76, froth_cloud * 0.58 + lace_ribbons * 0.52);
         shore_surf_out = shore_surf;
 
-        let trail_phase = sin(swell_ph - 1.15 + (froth_macro - 0.5) * 1.8);
-        let trail_band = smoothstep(0.02, 0.74, trail_phase) * (1.0 - smoothstep(0.76, 1.0, trail_phase)) * shore_prox;
-        let trail_foam = trail_band * smoothstep(0.34, 0.78, froth_cloud * 0.48 + lace_ribbons * 0.62) * smoothstep(0.22, 1.6, water_depth) * foam_fade * 0.72;
         let wake_lacy = smoothstep(0.05, 0.55, wake_foam) * smoothstep(0.26, 0.70, froth_cloud * 0.62 + lace_ribbons * 0.48);
 
-        let total_foam = clamp((meniscus * 0.94 + shore_surf * 0.86 + lip_foam * 1.18 + trail_foam + wake_lacy * 0.74) * u.optics.w, 0.0, 0.98);
+        let total_foam = clamp((meniscus * 0.88 + shore_surf * 0.78 + lip_foam * 1.12 + wake_lacy * 0.74) * u.optics.w, 0.0, 0.98);
         total_foam_out = total_foam;
         if (total_foam > 0.01) {
             let foam_white = clamp(vec3<f32>(0.93, 0.96, 0.99) * (0.55 + 0.45 * max(daylight, 0.22)) + sun_col * 0.14, vec3<f32>(0.24), vec3<f32>(1.0));

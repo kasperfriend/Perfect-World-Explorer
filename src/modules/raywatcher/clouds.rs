@@ -1282,8 +1282,8 @@ fn tileable_worley(uvw: vec3<f32>, freq: f32) -> f32 {
             }
         }
     }
-    // Full-range spherical billow profile (1.0 at center, 0.0 deep valley) for crisp cauliflower domes.
-    return saturate(1.0 - sqrt(max(min_d, 0.0)) * 1.32);
+    // Squared-distance dome profile: puffy rounded cauliflower crowns with steep sharp crevices between cells.
+    return saturate(1.0 - min_d * 1.48);
 }
 
 fn tileable_cell_hash(id: vec3<f32>, off: vec3<f32>, freq: f32) -> f32 {
@@ -1327,8 +1327,8 @@ fn bake_shape(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w2 = tileable_worley(uvw, 8.0);
     let w3 = tileable_worley(uvw, 16.0);
     let worley_fbm = w1 * 0.625 + w2 * 0.25 + w3 * 0.125;
-    // Remap Perlin through inverted Worley for crisp cauliflower cumulus lobes.
-    let perlin_worley = saturate((pf - (1.0 - worley_fbm) * 0.35) / max(1.0 - (1.0 - worley_fbm) * 0.35, 0.25));
+    // Clustered Perlin-Worley cauliflower bank mass: multiple bumpy crowns fused into cohesive bunches.
+    let perlin_worley = saturate(pf * 0.56 + worley_fbm * 0.68 - 0.18);
     textureStore(out_3d, vec3<i32>(gid), clamp(vec4<f32>(perlin_worley, w1, w2, w3), vec4<f32>(0.0), vec4<f32>(1.0)));
 }
 
@@ -1450,65 +1450,65 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
         cos(cp.y * 2.1 + sin(cp.x * 1.3)) * 52.0,
         -sin(cp.x * 2.1 + cos(cp.y * 1.3)) * 52.0,
     ) * (0.35 + 0.65 * h_raw);
-    let weather_uv = (pos.xz + drift + curl * 0.65) * 0.00014;
+    // Broad cohesive weather cells group cumulus into large real cloud banks instead of separate round spheres.
+    let weather_uv = (pos.xz + drift + curl * 0.65) * 0.000105;
     let weather = textureSampleLevel(weather_tex, linear_samp, weather_uv, 0.0);
 
-    // Drifting macro weather front slowly modulates coverage between fair-weather puffs and denser cloud banks.
-    let front_uv = (pos.xz + drift * 0.35) * 0.000042;
+    // Drifting macro weather front modulates bank density & cumulus tower height.
+    let front_uv = (pos.xz + drift * 0.35) * 0.000038;
     let front = 0.5 + 0.5 * sin(front_uv.x * 2.3 + cos(front_uv.y * 1.9 + time * wind * 0.006));
-    let front_boost = mix(0.84, 1.24, smoothstep(0.25, 0.78, front));
+    let front_boost = mix(0.86, 1.26, smoothstep(0.22, 0.76, front));
 
-    // Vary local dome altitude per weather cell so clouds never sit on one flat ceiling plane.
-    let h = saturate(h_raw * mix(0.84, 1.18, weather.b) * mix(1.06, 0.92, smoothstep(0.35, 0.85, front)));
+    // Vary local turret altitude per weather cell so tops step organically across each bank.
+    let h = saturate(h_raw * mix(0.80, 1.22, weather.b) * mix(1.06, 0.90, smoothstep(0.35, 0.85, front)));
     if (h <= 0.001 || h >= 0.999) { return 0.0; }
 
     let global_cov = saturate(u.layer.z);
-    let w_cov = smoothstep(0.32, 0.86, weather.r * front_boost);
-    let base_cov = smoothstep(0.0, 0.92, global_cov);
+    let w_cov = smoothstep(0.22, 0.72, weather.r * front_boost);
+    let base_cov = smoothstep(0.0, 0.90, global_cov);
     let overcast_fill = smoothstep(0.68, 1.0, global_cov);
-    let local_cov = saturate(mix(w_cov * base_cov * 1.35, 1.0, overcast_fill * 0.72) * smoothstep(0.0, 0.08, global_cov));
-    let anvil = smoothstep(0.58, 0.90, weather.r) * smoothstep(0.55, 0.88, h);
-    let h_grad = saturate(height_gradient(h, mix(weather.g, 0.62, 0.30)) + anvil * 0.24);
+    let local_cov = saturate(mix(w_cov * base_cov * 1.42, 1.0, overcast_fill * 0.72) * smoothstep(0.0, 0.08, global_cov));
+    let anvil = smoothstep(0.50, 0.84, weather.r) * smoothstep(0.52, 0.86, h);
+    let h_grad = saturate(height_gradient(h, mix(weather.g, 0.66, 0.38)) + anvil * 0.28);
     if (h_grad <= 0.004 || local_cov <= 0.03) { return 0.0; }
 
-    // Wind-sheared 3D billow coordinates tilt towering cumulus and break flat horizontal slicing.
-    let shear = vec3<f32>(h * 115.0, 0.0, -h * 72.0);
-    let base_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00072;
-    // Domain-warp the cauliflower coordinates so neighboring turrets twist and intertwine into each other.
-    let warp_s = textureSampleLevel(shape_tex, linear_samp, base_uv * 0.62 + vec3<f32>(0.37, 0.19, 0.73), 0.0);
-    let twist = (warp_s.rgb - vec3<f32>(0.5)) * 0.24;
+    // Wind-sheared 3D billow coordinates tilt towering bunches and break horizontal slicing.
+    let shear = vec3<f32>(h * 125.0, 0.0, -h * 78.0);
+    let base_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00064;
+    // Domain-warp once so neighboring towers fuse, twist, and stack into connected cauliflower bunches.
+    let warp_s = textureSampleLevel(shape_tex, linear_samp, base_uv * 0.58 + vec3<f32>(0.37, 0.19, 0.73), 0.0);
+    let twist = (warp_s.rgb - vec3<f32>(0.5)) * 0.26;
     let s = textureSampleLevel(shape_tex, linear_samp, base_uv + twist, 0.0);
-    let s2 = textureSampleLevel(shape_tex, linear_samp, base_uv * 1.68 - twist.brg * 0.85 + vec3<f32>(0.11, 0.53, 0.29), 0.0);
-    // Sharp interlocking cauliflower knots: overlapping max-domes with deep crevice carving between sub-lobes.
-    let lobe_a = saturate(s.g * 1.18);
-    let lobe_b = saturate(s2.b * 1.24);
-    let lobe_c = saturate(s.a * 1.22);
-    let seam = 1.0 - smoothstep(0.14, 0.64, abs(lobe_a - lobe_b));
-    let interlock = saturate(max(lobe_a, lobe_b * 0.94) - seam * (1.0 - lobe_c) * 0.30);
-    let cauli = saturate(mix(lobe_a * 0.42 + lobe_b * 0.58, interlock, 0.80));
-    let turret_h = h_grad * (0.72 + 0.50 * max(lobe_a, lobe_b * 0.65));
-    let env = local_cov * turret_h * 1.44;
-    var base = saturate(env - (1.0 - cauli) * 0.94);
-    base = max(base - 0.045, 0.0) * (1.0 / 0.955);
+    let s2 = textureSampleLevel(shape_tex, linear_samp, base_uv * 1.85 - twist.brg * 0.90 + vec3<f32>(0.11, 0.53, 0.29), 0.0);
+    // Start from the connected Perlin-Worley bank mass (s.r) and stack multi-scale cauliflower crowns on top.
+    let bank_mass = s.r;
+    let crowns = saturate(max(s.g * 1.08, s2.b * 1.04) * 0.72 + s.b * 0.28);
+    let sub_seam = 1.0 - smoothstep(0.10, 0.52, abs(s.g - s2.b));
+    let cluster = saturate(mix(bank_mass, crowns, 0.62) - sub_seam * (1.0 - s2.a) * 0.24);
+    let turret_h = h_grad * (0.68 + 0.58 * max(bank_mass, crowns * 0.85));
+    let env = local_cov * turret_h * 1.52;
+    var base = saturate(env - (1.0 - cluster) * 0.92);
+    base = max(base - 0.048, 0.0) * (1.0 / 0.952);
     if (base <= 0.004) { return 0.0; }
 
-    // Crisp intertwining floret carving across both rims and sunlit cauliflower faces.
+    // Dual-frequency floret erosion carves sharp packed cauliflower bumps across BOTH rims and sunlit faces.
     let safe_df = saturate(detail_fade);
-    if (safe_df > 0.01 && base > 0.008) {
-        let d_warp = (s2.brg - vec3<f32>(0.5)) * 0.18;
-        let detail_uv = (pos + shear * 1.06 + vec3<f32>(drift.x * 1.15, time * wind * 0.7, drift.y * 1.15)) * 0.00148 + d_warp;
-        let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
-        let d_hi = saturate(max(d.r, d.g * 0.92));
-        let d_seam = 1.0 - smoothstep(0.12, 0.58, abs(d.r - d.g));
-        let puff = saturate(d_hi - d_seam * (1.0 - d.b) * 0.28);
-        let edge_band = (1.0 - smoothstep(0.36, 0.86, base)) * smoothstep(0.01, 0.08, base);
-        let erode = (1.0 - puff) * 0.34 * safe_df * edge_band;
-        base = saturate(base - erode);
+    if (safe_df > 0.01 && base > 0.006) {
+        let d_warp = (s2.brg - vec3<f32>(0.5)) * 0.22;
+        let d_pos = pos + shear * 1.06 + vec3<f32>(drift.x * 1.15, time * wind * 0.7, drift.y * 1.15);
+        let d1 = textureSampleLevel(detail_tex, linear_samp, d_pos * 0.00145 + d_warp, 0.0);
+        let d2 = textureSampleLevel(detail_tex, linear_samp, d_pos * 0.00320 - d_warp.gbr * 0.8, 0.0);
+        let head = saturate(max(d1.r, d1.g * 0.90) - (1.0 - smoothstep(0.08, 0.48, abs(d1.r - d1.g))) * 0.22);
+        let floret = saturate(d2.r * 0.55 + d2.g * 0.30 + d2.b * 0.15);
+        let puff = saturate(head * 0.62 + floret * 0.38);
+        // Erode outer 85% of the shell so visible faces break into tight crisp cauliflower knots, not smooth balloons.
+        let erode_mask = (1.0 - smoothstep(0.42, 0.95, base)) * smoothstep(0.006, 0.06, base);
+        base = saturate(base - (1.0 - puff) * 0.42 * safe_df * erode_mask);
     }
 
-    // Crisp opaque cumulonimbus shell prevents sky or distant whitened terrain from bleeding through.
-    let crisp = smoothstep(0.02, 0.11, base);
-    return crisp * base * u.layer.w * 0.26;
+    // Crisp opaque cumulonimbus shell prevents sky or distant terrain from bleeding through.
+    let crisp = smoothstep(0.025, 0.095, base);
+    return crisp * base * u.layer.w * 0.27;
 }
 
 // Upper altocumulus / cirrocumulus volumetric deck (independent wind shear & altitude).
@@ -1720,7 +1720,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var bump_relief = 1.0;
         if (detail_fade > 0.05 && transmittance > 0.08) {
             let bump_d = sample_cloud_density(pos + sun_dir * 32.0, eye.xz, detail_fade * 0.75);
-            bump_relief = clamp(1.0 + (density - bump_d) * 14.5, 0.42, 1.62);
+            bump_relief = clamp(1.0 + (density - bump_d) * 16.5, 0.38, 1.68);
         }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
