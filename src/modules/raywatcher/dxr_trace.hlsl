@@ -1111,7 +1111,10 @@ uint adaptive_ray_samples(uint2 pixel, float dist, float3 normal, float roughnes
         float neighbour_luma = luma(src_gbuf_raster.Load(int3(q, 0)).rgb);
         colour_edge = max(colour_edge, abs(neighbour_luma - centre_luma));
     }
-    float complexity = max(normal_edge * 2.0, max(depth_edge * 5.0, colour_edge * 2.0));
+    // Avoid spiking thin geometry (grass/leaves/railings) straight to max samples,
+    // which magnifies reservoir firefly variance against smoother neighbours.
+    float complexity = max(normal_edge * 1.4, max(depth_edge * 2.5, colour_edge * 1.6));
+    complexity = min(complexity, 0.72);
     complexity = max(complexity, (1.0 - smoothstep(0.0, 320.0, dist)) * 0.20);
     complexity = max(complexity, saturate((0.36 - roughness) / 0.36) * 0.20);
     bool gi_enabled = ((uint(round(params.effects.y)) & 16u) != 0u)
@@ -1664,7 +1667,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         if (bits_gi && !is_water && max_bounces >= 1u && params.tuning.w > 0.0 && gi_fade > 0.01) {
             float gi_shadow_max_t = min(params.lens.y, 200.0);
             float day_gi_scale = 0.08 + 0.92 * sun_strength;
-            float bounce_norm_gain = 1.28 / (1.0 + float(max_bounces - 1u) * 0.085);
+            float bounce_norm_gain = 1.25;
             float3 cur_origin = ray_origin;
             float3 cur_normal = normal;
             float3 cur_t = t_axis;
@@ -1684,10 +1687,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             gi_total_rays += 1.0;
 
             for (uint bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                float cur_max_t = min(params.lens.y, (bounce == 0u) ? 90.0 : ((bounce == 1u) ? 46.0 : 28.0));
-                float u1 = frac(rand01(state) + float(bounce) * 0.61803399);
-                float phi = rot_angle + 1.0471975 + float(s) * 1.61803399
-                    + float(bounce) * 2.39996323 + rand01(state) * 0.45;
+                float cur_max_t = min(params.lens.y, (bounce == 0u) ? 90.0 : ((bounce == 1u) ? 64.0 : ((bounce == 2u) ? 48.0 : 38.0)));
+                float inv_s = 1.0 / max(float(samples), 1.0);
+                float u1 = frac((float(s) + 0.5) * inv_s + rand01(state) * (0.45 * inv_s) + float(bounce) * 0.61803399);
+                float phi = rot_angle + 1.0471975 + float(s) * 2.39996323
+                    + float(bounce) * 1.61803399 + rand01(state) * 0.28;
                 float r = sqrt(u1);
                 float s_phi, c_phi;
                 sincos(phi, s_phi, c_phi);
@@ -1834,22 +1838,24 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                         b0_normal = bhit.normal;
                         b0_dist = path_dist;
                     }
-                    // Improvement #5: feed secondary bounces (1..2) into the 3D World-Space Radiance Cache too.
-                    if (bounce >= 1u && bounce <= 2u && b_cam_d > 8.5 && luma(incoming) > 0.025 && ((id.x + id.y + uint(params.frame.x) + bounce) & 3u) == 0u) {
-                        rc_update(bhit_world, bhit.normal, path_dist, incoming * 0.65);
+                    // Idea #2: gentle hemisphere colour-bleed bias (grass below, warm eaves/sky above).
+                    float hemi_bias = (bounce == 0u) ? lerp(1.08, 0.96, saturate(d.y * 0.5 + 0.5)) : 1.0;
+                    // Feed bounces 1..5 into the 3D World-Space Radiance Cache.
+                    if (bounce >= 1u && bounce <= 5u && b_cam_d > 8.5 && luma(incoming) > 0.025 && ((id.x + id.y + uint(params.frame.x) + bounce) & 3u) == 0u) {
+                        rc_update(bhit_world, bhit.normal, path_dist, incoming * 0.68);
                     }
-                    gi_sample += throughput * min(incoming, float3(3.2, 3.2, 3.2));
-                    // Improvement #6: Physically grounded bounce reflectance conditioned on metalness & depth.
-                    float dielectric = 1.0 - saturate(bmat.surface.y) * 0.65;
-                    float depth_decay = (bounce == 0u) ? 0.88 : ((bounce == 1u) ? 0.82 : 0.76);
+                    gi_sample += throughput * min(incoming * hemi_bias, float3(3.2, 3.2, 3.2));
+                    // Physically grounded bounce reflectance preserving energy across bounces 1..6.
+                    float dielectric = 1.0 - saturate(bmat.surface.y) * 0.60;
+                    float depth_decay = (bounce == 0u) ? 0.94 : ((bounce == 1u) ? 0.90 : ((bounce == 2u) ? 0.86 : 0.82));
                     float3 bounce_albedo = clamp(
-                        pow(max(b_chroma, float3(0.02, 0.02, 0.02)), float3(0.66, 0.66, 0.66)) * (depth_decay * dielectric),
-                        float3(0.14, 0.14, 0.14),
-                        float3(0.86, 0.86, 0.86));
+                        pow(max(b_chroma, float3(0.02, 0.02, 0.02)), float3(0.62, 0.62, 0.62)) * (depth_decay * dielectric),
+                        float3(0.18, 0.18, 0.18),
+                        float3(0.90, 0.90, 0.90));
                     throughput *= bounce_albedo;
-                    // Improvement #4: Unbiased Russian Roulette termination for deep bounces (bounce >= 2).
-                    if (bounce >= 2u) {
-                        float p_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.15, 0.92);
+                    // Delay Russian Roulette to bounce >= 4 so bounces 1..4 are always traced when requested.
+                    if (bounce >= 4u) {
+                        float p_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.30, 0.94);
                         if (rand01(state) > p_survive) {
                             float4 tail_c = rc_query(bhit_world, bhit.normal, path_dist);
                             if (tail_c.w >= 2.0) {
@@ -1886,8 +1892,10 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                         float3 warm_cool = lerp(float3(0.76, 0.84, 1.22), float3(1.26, 0.94, 0.68), sun_align * 0.5 + 0.5);
                         vivid_sky *= lerp(float3(1.0, 1.0, 1.0), warm_cool, golden_w * 0.55);
                     }
+                    float horizon_t = 1.0 - saturate(abs(d.y));
+                    float3 moon_grad = lerp(float3(0.04, 0.06, 0.13), float3(0.09, 0.14, 0.24), horizon_t * horizon_t);
                     float3 moon_floor = bits_moonlit_night
-                        ? (float3(0.06, 0.09, 0.16) * (1.0 - smoothstep(0.05, 0.35, sun_strength)))
+                        ? (moon_grad * (1.0 - smoothstep(0.05, 0.35, sun_strength)))
                         : float3(0.0, 0.0, 0.0);
                     float sky_gain = (bounce == 0u) ? 0.36 : 0.34;
                     gi_sample += throughput * (vivid_sky * (sky_gain * day_gi_scale) + moon_floor);
@@ -1903,7 +1911,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 float comp = 2.2 + (gi_peak - 2.2) / (1.0 + (gi_peak - 2.2) * 0.65);
                 gi_sample *= (comp / gi_peak);
             }
-            float3 gi_candidate = min(gi_sample * gi_fade, float3(4.0, 4.0, 4.0));
+            // Idea #1: distance-aware firefly clamp prevents single bright hits from hijacking ReSTIR.
+            float ff_cap = lerp(1.45, 2.80, smoothstep(0.0, 40.0, dist));
+            float3 gi_candidate_raw = gi_sample * gi_fade;
+            float ff_lum = luma(gi_candidate_raw);
+            float3 gi_candidate = (ff_lum > ff_cap) ? (gi_candidate_raw * (ff_cap / max(ff_lum, 1e-4))) : gi_candidate_raw;
             if (params.restir.x > 0.5) {
                 float candidate_cosine = max(dot(normal, gi_first_direction), 0.001);
                 float candidate_target = max(luma(gi_candidate) * candidate_cosine, 1e-5);
@@ -2140,7 +2152,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float3 spec_n = is_water ? water_ripple_normal(world_pos, pl_normal, params.point_light_bvh_meta.y) : pl_normal;
             float eff_sat = max(eff_col.r, max(eff_col.g, eff_col.b)) - min(eff_col.r, min(eff_col.g, eff_col.b));
             float wet_fx_boost = (is_water || wet_gloss < 0.85) ? (1.0 + eff_sat * 0.55) : 1.0;
-            float spec_lobe = is_thin_fol ? 0.0 : eval_point_light_ggx(spec_n, -view_dir, l_dir_eval, pl_rough, r_emit_s, pl_dist) * wet_fx_boost;
+            float coat_lobe = (!is_water && !is_thin_fol && pl_rough < 0.35) ? eval_point_light_ggx(spec_n, -view_dir, l_dir_eval, max(pl_rough * 0.45, 0.04), r_emit_s * 0.65, pl_dist) * 0.28 : 0.0;
+            float spec_lobe = is_thin_fol ? 0.0 : (eval_point_light_ggx(spec_n, -view_dir, l_dir_eval, pl_rough, r_emit_s, pl_dist) * wet_fx_boost + coat_lobe);
             float k_d = max(1.0 - min(spec_lobe * 0.45, 0.65), 0.35);
             float ies_w = point_light_ies_shape(pl_kind, l_dir_eval);
             float scatter_w = (is_water || is_thin_fol) ? 1.0 : world_scatter_breakup(world_pos);
@@ -2348,7 +2361,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     float3 bent_normal = (dot(accum_bent_n, accum_bent_n) > 1e-4) ? normalize(accum_bent_n) : normal;
     float3 avg_refl = accum_reflection * inv + point_light_halos;
     float avg_refl_dist = accum_refl_dist * inv;
-    float3 avg_gi = accum_gi * inv + sss_light;
+    float cavity_boost = lerp(1.22, 1.0, saturate(avg_open));
+    float3 avg_gi = accum_gi * (inv * cavity_boost) + sss_light;
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce
     // (open hilltops catch cool silver-blue moonlight; deep shade/alleys stay pitch black).
