@@ -754,7 +754,9 @@ mod gpu {
                 count: None,
             };
 
-            let make_comp = |label: &'static str, wgsl: &'static str, layout: &wgpu::BindGroupLayout| {
+            let make_comp = |label: &'static str,
+                             wgsl: &'static str,
+                             layout: &wgpu::BindGroupLayout| {
                 let module = super::super::shader_cache::create_shader_module(device, label, wgsl);
                 let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some(label),
