@@ -2407,8 +2407,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         }
 
         if (bits_gi && !is_water && max_bounces >= 1u && params.tuning.w > 0.0 && gi_fade > 0.01) {
-            let bounce_max_t = min(params.lens.y, 70.0);
-            let day_gi_scale = 0.04 + 0.96 * sun_strength;
+            let gi_shadow_max_t = min(params.lens.y, 200.0);
+            let day_gi_scale = 0.08 + 0.92 * sun_strength;
+            let bounce_norm_gain = 1.28 / (1.0 + f32(max_bounces - 1u) * 0.085);
             var cur_origin = ray_origin;
             var cur_onb = onb;
             var cur_bias = bias;
@@ -2423,13 +2424,15 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             gi_total_rays = gi_total_rays + 1.0;
 
             for (var bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                let u1 = next_f32(&state);
-                let phi = rot_angle + 1.0471975 + f32(s) * 2.39996323
-                    + f32(bounce) * 1.9132 + next_f32(&state) * 0.65;
+                // Improvement #10: Golden-ratio decorrelated bounce azimuth + adaptive per-bounce horizon (#7).
+                let cur_max_t = min(params.lens.y, select(select(28.0, 46.0, bounce == 1u), 90.0, bounce == 0u));
+                let u1 = fract(next_f32(&state) + f32(bounce) * 0.61803399);
+                let phi = rot_angle + 1.0471975 + f32(s) * 1.61803399
+                    + f32(bounce) * 2.39996323 + next_f32(&state) * 0.45;
                 let r = sqrt(u1);
                 let d = cur_onb * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
                 if (bounce == 0u) { gi_first_direction = d; }
-                let bhit = closest_hit(cur_origin, d, cur_bias, bounce_max_t);
+                let bhit = closest_hit(cur_origin, d, cur_bias, cur_max_t);
                 if (bhit.index != 0xffffffffu) {
                     if (bounce == 0u) {
                         gi_first_position = cur_origin + d * bhit.t;
@@ -2440,9 +2443,10 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     path_dist = path_dist + bhit.t;
                     let b_bias = max(bias, path_dist * 0.004);
                     var b_shadow = 1.0;
-                    if (bits_shadows && b_ndl > 0.06) {
+                    // Improvement #10: skip secondary sun shadow rays at midnight for speed & parity with DXR.
+                    if (bits_shadows && sun_strength > 0.02 && b_ndl > 0.04) {
                         let bhit_pos = bhit_world + bhit.normal * b_bias;
-                        if (occluded(bhit_pos, params.sun_dir.xyz, b_bias * 0.5, params.lens.y, state ^ (11u + bounce * 37u))) {
+                        if (occluded(bhit_pos, params.sun_dir.xyz, b_bias * 0.5, gi_shadow_max_t, state ^ (11u + bounce * 37u))) {
                             b_shadow = 0.0;
                         }
                     }
@@ -2500,7 +2504,15 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                                     let ci = params.point_lights_col_int[pli];
                                     let pkind = classify_point_light(pr.w, ci.rgb, ci.w);
                                     let anim = point_light_anim(pr.xyz, pkind, gi_time);
-                                    gi_pl_direct = gi_pl_direct + (ci.rgb * anim.rgb) * (ci.w * anim.a * att * (r_ndl / d_l) * 2.25);
+                                    // Improvement #1: fast anti-leak visibility ray for the dominant bounce point light on bounce 0..1.
+                                    var bpl_vis = 1.0;
+                                    if (bits_shadows && bounce <= 1u && gi_hits == 0u && d_l > 2.0 && ci.w * att > 0.08) {
+                                        let self_c = clamp(pr.w * 0.08, 1.2, 2.8);
+                                        if (d_l > self_c + b_bias && occluded_point_light(bhit_world + bhit.normal * b_bias, to_pl / d_l, b_bias * 0.5, d_l - self_c, 0.0, state ^ (pli * 97u + bounce * 31u))) {
+                                            bpl_vis = 0.0;
+                                        }
+                                    }
+                                    gi_pl_direct = gi_pl_direct + (ci.rgb * anim.rgb) * (ci.w * anim.a * att * (r_ndl / d_l) * bpl_vis * 2.25);
                                     gi_hits = gi_hits + 1u;
                                 }
                             } else {
@@ -2512,35 +2524,70 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         }
                         gi_pl_direct = min(gi_pl_direct, vec3<f32>(3.4));
                     }
+                    // Improvement #3: Emissive mesh & glow-map indirect bounce parity across all bounces.
+                    let b_max_c = max(b_base_albedo.r, max(b_base_albedo.g, b_base_albedo.b));
+                    let b_min_c = min(b_base_albedo.r, min(b_base_albedo.g, b_base_albedo.b));
+                    let b_sat = select(0.0, (b_max_c - b_min_c) / b_max_c, b_max_c > 1e-4);
+                    var mesh_emissive = vec3<f32>(0.0);
+                    if (bkind > 2.5 && b_max_c > 0.62 && b_sat > 0.38) {
+                        let em_w = smoothstep(0.62, 0.90, b_max_c) * smoothstep(0.38, 0.72, b_sat);
+                        let trim_boost = select(0.85, 1.45, bmaterial.surface.w < 0.92 && bmaterial.surface.w > 0.20);
+                        mesh_emissive = b_base_albedo * (em_w * trim_boost * 1.35);
+                    }
                     let off_in = b_chroma * (
-                        params.sun_colour.xyz * (b_ndl * b_shadow * 2.40)
+                        params.sun_colour.xyz * (b_ndl * b_shadow * 2.40 * sun_strength)
                         + gi_pl_direct
-                        + params.ambient.xyz * (params.tuning.z * 0.22));
+                        + params.ambient.xyz * (params.tuning.z * 0.22)) + mesh_emissive;
                     var incoming = off_in;
-                    if (bounce == 0u && bhit.t < 28.0 && b_ndl > 0.04) {
+                    // Improvement #2: preserve point-light & emissive bounce when mixing with on-screen radiance (even at night).
+                    let b_cam_d = length(bhit_world - params.eye.xyz);
+                    if (bounce == 0u && bhit.t < 28.0 && b_cam_d > 8.5) {
                         let b_screen = sample_screen_radiance(bhit_world, bhit.t);
                         let b_w = clamp(b_screen.a, 0.0, 1.0);
-                        let on_in = b_screen.rgb * (b_ndl * b_shadow * 1.45 * sun_strength + 0.18 * day_gi_scale);
-                        incoming = mix(off_in, on_in, b_w);
+                        let scr_peak = max(b_screen.r, max(b_screen.g, b_screen.b));
+                        let scr_min = min(b_screen.r, min(b_screen.g, b_screen.b));
+                        let scr_sat = select(0.0, (scr_peak - scr_min) / scr_peak, scr_peak > 1e-4);
+                        let scr_emissive = select(
+                            vec3<f32>(0.0),
+                            b_screen.rgb * (smoothstep(0.58, 0.95, scr_peak) * smoothstep(0.35, 0.68, scr_sat) * 1.15),
+                            scr_peak > 0.58 && scr_sat > 0.35,
+                        );
+                        let on_in = b_screen.rgb * (b_ndl * b_shadow * 1.45 * sun_strength + 0.18 * day_gi_scale)
+                            + b_chroma * gi_pl_direct + scr_emissive;
+                        incoming = mix(off_in, max(on_in, mesh_emissive), b_w);
                     }
-                    if (bounce + 1u == max_bounces && max_bounces >= 2u) {
+                    // Improvement #5: read radiance cache on final bounce (or early-terminated paths) and feed bounces 0..2 back.
+                    let is_tail = (bounce + 1u == max_bounces) && (max_bounces >= 2u);
+                    if (is_tail) {
                         let cached = rc_query(bhit_world, bhit.normal, path_dist);
                         if (cached.w >= 2.0) {
-                            incoming = incoming + b_chroma * min(cached.rgb, vec3<f32>(2.0)) * 0.45;
+                            incoming = incoming + b_chroma * min(cached.rgb, vec3<f32>(2.4)) * 0.44;
                         }
                     }
-                    if (bounce == 0u && luminance(incoming) > 0.02 && ((id.x + id.y + u32(params.frame.x)) & 3u) == 0u) {
-                        rc_update(bhit_world, bhit.normal, path_dist, incoming);
+                    if (bounce <= 2u && b_cam_d > 8.5 && luminance(incoming) > 0.025 && ((id.x + id.y + u32(params.frame.x) + bounce) & 3u) == 0u) {
+                        rc_update(bhit_world, bhit.normal, path_dist, incoming * select(1.0, 0.65, bounce > 0u));
                     }
                     gi_sample = gi_sample + throughput * min(incoming, vec3<f32>(3.2));
-                    // Same perceptually lifted bounce reflectance as the DXR
-                    // path, so bounces above 2 keep real indirect energy.
+                    // Improvement #6: Physically grounded bounce reflectance conditioned on metalness & depth.
+                    let dielectric = 1.0 - clamp(bmaterial.surface.y, 0.0, 1.0) * 0.65;
+                    let depth_decay = select(select(0.76, 0.82, bounce == 1u), 0.88, bounce == 0u);
                     let bounce_albedo = clamp(
-                        pow(max(b_chroma, vec3<f32>(0.02)), vec3<f32>(0.62)) * 0.88,
-                        vec3<f32>(0.28),
-                        vec3<f32>(0.88));
+                        pow(max(b_chroma, vec3<f32>(0.02)), vec3<f32>(0.66)) * (depth_decay * dielectric),
+                        vec3<f32>(0.14),
+                        vec3<f32>(0.86));
                     throughput = throughput * bounce_albedo;
-                    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.012) {
+                    // Improvement #4: Unbiased Russian Roulette termination for deep bounces (bounce >= 2).
+                    if (bounce >= 2u) {
+                        let p_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.15, 0.92);
+                        if (next_f32(&state) > p_survive) {
+                            let tail_c = rc_query(bhit_world, bhit.normal, path_dist);
+                            if (tail_c.w >= 2.0) {
+                                gi_sample = gi_sample + throughput * b_chroma * min(tail_c.rgb, vec3<f32>(2.0)) * 0.35;
+                            }
+                            break;
+                        }
+                        throughput = throughput / p_survive;
+                    } else if (max(throughput.r, max(throughput.g, throughput.b)) < 0.012) {
                         break;
                     }
                     cur_origin = bhit_world + bhit.normal * b_bias;
@@ -2565,12 +2612,20 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         let warm_cool = mix(vec3<f32>(0.76, 0.84, 1.22), vec3<f32>(1.26, 0.94, 0.68), sun_align * 0.5 + 0.5);
                         vivid_sky = vivid_sky * mix(vec3<f32>(1.0), warm_cool, golden_w * 0.55);
                     }
+                    // Improvement #8: Preserve cool moonlit sky bounce on night scenes when open sky is hit.
+                    let moon_floor = select(vec3<f32>(0.0), vec3<f32>(0.06, 0.09, 0.16) * (1.0 - smoothstep(0.05, 0.35, sun_strength)), bits_moonlit_night);
                     let sky_gain = select(0.34, 0.36, bounce == 0u);
-                    gi_sample = gi_sample + throughput * vivid_sky * (sky_gain * day_gi_scale);
+                    gi_sample = gi_sample + throughput * (vivid_sky * (sky_gain * day_gi_scale) + moon_floor);
                     break;
                 }
             }
-            gi_sample = gi_sample * (params.tuning.w * 1.25 * (1.0 - fog_t));
+            // Improvement #9: Bounce-count-aware normalization + soft-shoulder rolloff to prevent multi-bounce blowout.
+            gi_sample = gi_sample * (params.tuning.w * bounce_norm_gain * (1.0 - fog_t));
+            let gi_peak = max(gi_sample.r, max(gi_sample.g, gi_sample.b));
+            if (gi_peak > 2.2) {
+                let comp = 2.2 + (gi_peak - 2.2) / (1.0 + (gi_peak - 2.2) * 0.65);
+                gi_sample = gi_sample * (comp / gi_peak);
+            }
             let gi_candidate = min(gi_sample * gi_fade, vec3<f32>(3.2));
             if (params.restir.x > 0.5) {
                 let candidate_cosine = max(dot(normal, gi_first_direction), 0.001);

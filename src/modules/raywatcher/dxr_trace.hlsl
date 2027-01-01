@@ -1596,9 +1596,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         // world effects, and emissive meshes smoothly into shadowed open spaces & corners,
         // feeding the converged multi-bounce path back into the 3D World-Space Radiance Cache.
         if (bits_gi && !is_water && max_bounces >= 1u && params.tuning.w > 0.0 && gi_fade > 0.01) {
-            float bounce_max_t = min(params.lens.y, 110.0);
-            float gi_shadow_max_t = min(params.lens.y, 220.0);
-            float day_gi_scale = 0.04 + 0.96 * sun_strength;
+            float gi_shadow_max_t = min(params.lens.y, 200.0);
+            float day_gi_scale = 0.08 + 0.92 * sun_strength;
+            float bounce_norm_gain = 1.28 / (1.0 + float(max_bounces - 1u) * 0.085);
             float3 cur_origin = ray_origin;
             float3 cur_normal = normal;
             float3 cur_t = t_axis;
@@ -1618,16 +1618,17 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             gi_total_rays += 1.0;
 
             for (uint bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                float u1 = rand01(state);
-                float phi = rot_angle + 1.0471975 + float(s) * 2.39996323
-                    + float(bounce) * 1.9132 + rand01(state) * 0.65;
+                float cur_max_t = min(params.lens.y, (bounce == 0u) ? 90.0 : ((bounce == 1u) ? 46.0 : 28.0));
+                float u1 = frac(rand01(state) + float(bounce) * 0.61803399);
+                float phi = rot_angle + 1.0471975 + float(s) * 1.61803399
+                    + float(bounce) * 2.39996323 + rand01(state) * 0.45;
                 float r = sqrt(u1);
                 float s_phi, c_phi;
                 sincos(phi, s_phi, c_phi);
                 float z = sqrt(max(0.0, 1.0 - u1));
                 float3 d = cur_t * (r * c_phi) + cur_b * (r * s_phi) + cur_normal * z;
                 if (bounce == 0u) gi_first_direction = d;
-                Hit bhit = closest_hit(cur_origin, d, cur_bias, bounce_max_t, opaque_offset, tri_count);
+                Hit bhit = closest_hit(cur_origin, d, cur_bias, cur_max_t, opaque_offset, tri_count);
                 if (bhit.index != 0xffffffffu) {
                     if (bounce == 0u) {
                         gi_first_position = cur_origin + d * bhit.t;
@@ -1706,7 +1707,14 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                                     float4 ci = params.point_lights_col_int[pli];
                                     uint pkind = classify_point_light(pr.w, ci.rgb, ci.w);
                                     float4 anim = point_light_anim(pr.xyz, pkind, gi_time);
-                                    gi_pl_direct += (ci.rgb * anim.rgb) * (ci.w * anim.a * att * (r_ndl * inv_d) * 2.25);
+                                    float bpl_vis = 1.0;
+                                    if (bits_shadows && bounce <= 1u && gi_hits == 0u && d_l > 2.0 && ci.w * att > 0.08) {
+                                        float self_c = clamp(pr.w * 0.08, 1.2, 2.8);
+                                        if (d_l > self_c + b_bias && occluded_point_light(bhit_world + bhit.normal * b_bias, to_pl * inv_d, b_bias * 0.5, d_l - self_c, 0.0, 0.14, opaque_offset, tri_count)) {
+                                            bpl_vis = 0.0;
+                                        }
+                                    }
+                                    gi_pl_direct += (ci.rgb * anim.rgb) * (ci.w * anim.a * att * (r_ndl * inv_d) * bpl_vis * 2.25);
                                     gi_hits++;
                                 }
                             } else {
@@ -1760,15 +1768,31 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                         b0_normal = bhit.normal;
                         b0_dist = path_dist;
                     }
+                    // Improvement #5: feed secondary bounces (1..2) into the 3D World-Space Radiance Cache too.
+                    if (bounce >= 1u && bounce <= 2u && b_cam_d > 8.5 && luma(incoming) > 0.025 && ((id.x + id.y + uint(params.frame.x) + bounce) & 3u) == 0u) {
+                        rc_update(bhit_world, bhit.normal, path_dist, incoming * 0.65);
+                    }
                     gi_sample += throughput * min(incoming, float3(3.2, 3.2, 3.2));
-                    // Perceptually lifted bounce reflectance so bounces 2..6 preserve real indirect energy
-                    // across stone/wood/terrain instead of dying out after bounce 2.
+                    // Improvement #6: Physically grounded bounce reflectance conditioned on metalness & depth.
+                    float dielectric = 1.0 - saturate(bmat.surface.y) * 0.65;
+                    float depth_decay = (bounce == 0u) ? 0.88 : ((bounce == 1u) ? 0.82 : 0.76);
                     float3 bounce_albedo = clamp(
-                        pow(max(b_chroma, float3(0.02, 0.02, 0.02)), float3(0.62, 0.62, 0.62)) * 0.88,
-                        float3(0.28, 0.28, 0.28),
-                        float3(0.88, 0.88, 0.88));
+                        pow(max(b_chroma, float3(0.02, 0.02, 0.02)), float3(0.66, 0.66, 0.66)) * (depth_decay * dielectric),
+                        float3(0.14, 0.14, 0.14),
+                        float3(0.86, 0.86, 0.86));
                     throughput *= bounce_albedo;
-                    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.012) {
+                    // Improvement #4: Unbiased Russian Roulette termination for deep bounces (bounce >= 2).
+                    if (bounce >= 2u) {
+                        float p_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.15, 0.92);
+                        if (rand01(state) > p_survive) {
+                            float4 tail_c = rc_query(bhit_world, bhit.normal, path_dist);
+                            if (tail_c.w >= 2.0) {
+                                gi_sample += throughput * b_chroma * min(tail_c.rgb, float3(2.0, 2.0, 2.0)) * 0.35;
+                            }
+                            break;
+                        }
+                        throughput /= p_survive;
+                    } else if (max(throughput.r, max(throughput.g, throughput.b)) < 0.012) {
                         break;
                     }
                     cur_origin = bhit_world + bhit.normal * b_bias;
@@ -1796,15 +1820,23 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                         float3 warm_cool = lerp(float3(0.76, 0.84, 1.22), float3(1.26, 0.94, 0.68), sun_align * 0.5 + 0.5);
                         vivid_sky *= lerp(float3(1.0, 1.0, 1.0), warm_cool, golden_w * 0.55);
                     }
+                    float3 moon_floor = bits_moonlit_night
+                        ? (float3(0.06, 0.09, 0.16) * (1.0 - smoothstep(0.05, 0.35, sun_strength)))
+                        : float3(0.0, 0.0, 0.0);
                     float sky_gain = (bounce == 0u) ? 0.36 : 0.34;
-                    gi_sample += throughput * vivid_sky * (sky_gain * day_gi_scale);
+                    gi_sample += throughput * (vivid_sky * (sky_gain * day_gi_scale) + moon_floor);
                     break;
                 }
             }
             if (has_b0 && luma(gi_sample) > 0.02 && ((id.x + id.y + uint(params.frame.x)) & 3u) == 0u) {
                 rc_update(b0_world, b0_normal, b0_dist, min(gi_sample, float3(2.8, 2.8, 2.8)));
             }
-            gi_sample *= (params.tuning.w * 1.25 * (1.0 - fog_t));
+            gi_sample *= (params.tuning.w * bounce_norm_gain * (1.0 - fog_t));
+            float gi_peak = max(gi_sample.r, max(gi_sample.g, gi_sample.b));
+            if (gi_peak > 2.2) {
+                float comp = 2.2 + (gi_peak - 2.2) / (1.0 + (gi_peak - 2.2) * 0.65);
+                gi_sample *= (comp / gi_peak);
+            }
             float3 gi_candidate = min(gi_sample * gi_fade, float3(4.0, 4.0, 4.0));
             if (params.restir.x > 0.5) {
                 float candidate_cosine = max(dot(normal, gi_first_direction), 0.001);

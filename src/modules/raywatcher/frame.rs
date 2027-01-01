@@ -443,6 +443,55 @@ pub fn point_light_anim_modulation(
     }
 }
 
+/// Smooth bounce-count-aware GI normalization multiplier matching WGSL/HLSL so
+/// increasing `light_bounces` from 1 through 6 progressively enriches indirect
+/// bleed without over-brightening or blowing out white architecture.
+pub fn multi_bounce_gain(max_bounces: u32) -> f32 {
+    if max_bounces == 0 {
+        return 0.0;
+    }
+    let b = max_bounces.min(6) as f32;
+    // Gentle sub-linear compensation keeps 1-bounce punchy and 2..6 bounces balanced.
+    1.28 / (1.0 + (b - 1.0) * 0.085)
+}
+
+/// Adaptive per-bounce trace horizon (world units) matching WGSL/HLSL:
+/// bounce 0 reaches further for clean room/courtyard bleed while deeper bounces
+/// focus on local surfaces and canopies to save traversal cost.
+pub fn bounce_ray_horizon(camera_far: f32, bounce: u32) -> f32 {
+    let cap = match bounce {
+        0 => 90.0,
+        1 => 46.0,
+        _ => 28.0,
+    };
+    camera_far.max(0.0).min(cap)
+}
+
+/// Unbiased Russian Roulette continuation probability for multi-bounce paths.
+/// Always survives bounces 0 and 1 so 1-2 bounce GI never drops early.
+pub fn russian_roulette_survival(throughput: Vec3, bounce: u32) -> f32 {
+    if bounce < 2 {
+        return 1.0;
+    }
+    throughput.x.max(throughput.y).max(throughput.z).clamp(0.15, 0.92)
+}
+
+/// Physically-grounded diffuse bounce reflectance modulated by metalness and bounce depth.
+pub fn bounce_diffuse_reflectance(chroma: Vec3, metalness: f32, bounce: u32) -> Vec3 {
+    let dielectric = 1.0 - metalness.clamp(0.0, 1.0) * 0.65;
+    let depth_decay = match bounce {
+        0 => 0.88,
+        1 => 0.82,
+        _ => 0.76,
+    };
+    let lifted = Vec3::new(
+        chroma.x.max(0.02).powf(0.66),
+        chroma.y.max(0.02).powf(0.66),
+        chroma.z.max(0.02).powf(0.66),
+    );
+    (lifted * (depth_decay * dielectric)).clamp(Vec3::splat(0.14), Vec3::splat(0.86))
+}
+
 /// Unified Karis/Frostbite smooth windowed inverse-square falloff with emitter-core
 /// radius clamping (matches WGSL `gpu.rs` and HLSL `dxr_trace.hlsl`).
 pub fn point_light_falloff(distance: f32, radius: f32) -> f32 {
@@ -1670,6 +1719,32 @@ mod tests {
             max_m = max_m.max(m);
         }
         assert!(max_m > min_m + 0.05);
+    }
+
+    #[test]
+    fn multi_bounce_helpers_normalize_and_terminate_cleanly() {
+        assert_eq!(multi_bounce_gain(0), 0.0);
+        let g1 = multi_bounce_gain(1);
+        let g3 = multi_bounce_gain(3);
+        let g6 = multi_bounce_gain(6);
+        assert!(g1 > g3 && g3 > g6 && g6 > 0.8);
+
+        assert!(bounce_ray_horizon(1000.0, 0) > bounce_ray_horizon(1000.0, 1));
+        assert!(bounce_ray_horizon(1000.0, 1) > bounce_ray_horizon(1000.0, 2));
+        assert_eq!(bounce_ray_horizon(20.0, 0), 20.0);
+
+        // Russian Roulette never drops bounce 0 or 1, and clamps deep bounces cleanly.
+        assert_eq!(russian_roulette_survival(Vec3::splat(0.1), 0), 1.0);
+        assert_eq!(russian_roulette_survival(Vec3::splat(0.1), 1), 1.0);
+        let p_low = russian_roulette_survival(Vec3::splat(0.05), 3);
+        let p_high = russian_roulette_survival(Vec3::splat(0.99), 3);
+        assert!((p_low - 0.15).abs() < 1e-6);
+        assert!((p_high - 0.92).abs() < 1e-6);
+
+        // Metals retain less diffuse bounce energy than dielectric stone/plaster.
+        let stone = bounce_diffuse_reflectance(Vec3::splat(0.6), 0.0, 0);
+        let metal = bounce_diffuse_reflectance(Vec3::splat(0.6), 0.9, 0);
+        assert!(stone.x > metal.x);
     }
 
     #[test]
