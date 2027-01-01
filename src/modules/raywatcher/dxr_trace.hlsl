@@ -2071,10 +2071,14 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float raw_cos = dot(pl_normal, to_l) * inv_pl_dist;
             // Gentle wrap-Lambert prevents harsh triangle-edge jumps on low-poly terrain slopes
             // while still rejecting genuinely back-facing building walls.
-            if (raw_cos <= -0.04) {
+            bool is_thin_fol = is_foliage_surf || (raster_rgb.g > raster_rgb.b * 1.08 && raster_rgb.g > 0.08)
+                || (raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.16);
+            if (!is_thin_fol && raw_cos <= -0.04) {
                 continue;
             }
-            float pl_ndl = pow(saturate((raw_cos + 0.04) / 1.04), 1.12);
+            float pl_ndl = is_thin_fol
+                ? clamp((raw_cos + 0.48) / 1.48, 0.18, 1.0)
+                : pow(saturate((raw_cos + 0.04) / 1.04), 1.12);
             if (pl_ndl <= 0.001) {
                 continue;
             }
@@ -2091,10 +2095,10 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
             float wet_gloss = bits_weather ? lerp(1.0, 0.42, smoothstep(0.60, 0.92, pl_normal.y)) : 1.0;
             float pl_rough = clamp(roughness * wet_gloss, 0.08, 1.0);
-            float spec_lobe = eval_point_light_ggx(pl_normal, -view_dir, l_dir_eval, pl_rough, r_emit_s, pl_dist);
+            float spec_lobe = is_thin_fol ? 0.0 : eval_point_light_ggx(pl_normal, -view_dir, l_dir_eval, pl_rough, r_emit_s, pl_dist);
             float k_d = max(1.0 - min(spec_lobe * 0.45, 0.65), 0.35);
             float ies_w = point_light_ies_shape(pl_kind, l_dir_eval);
-            float scatter_w = is_water ? 1.0 : world_scatter_breakup(world_pos);
+            float scatter_w = (is_water || is_thin_fol) ? 1.0 : world_scatter_breakup(world_pos);
             float w = eff_int * atten * ies_w * scatter_w * (pl_ndl * k_d + spec_lobe * (is_water ? 1.25 : 0.85));
             float arch_boost = (pl_kind == 2u || pl_kind == 3u || pl_kind == 4u) ? 1.25 : 1.0;
             float p_hat = max(luma(eff_col), 0.05) * w * arch_boost;
@@ -2107,17 +2111,18 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 exact_cols[cand_count] = eff_col;
             }
             cand_count = cand_count + 1u;
-            float pl_ws_hash = frac(sin(dot(floor(world_pos * 1.5), float3(12.9898, 78.233, 37.719)) + float(li) * 2.71) * 43758.5453);
-            float pl_ws_hash2 = frac(sin(dot(floor(world_pos * 1.5), float3(39.346, 11.135, 83.155)) + float(li) * 4.19) * 43758.5453);
             res0_wsum += p_hat;
-            if (pl_ws_hash * res0_wsum <= p_hat) {
+            res1_wsum += p_hat;
+            if (p_hat > res0_phat) {
+                res1_idx = res0_idx;
+                res1_phat = res0_phat;
+                res1_col = res0_col;
+                res1_w = res0_w;
                 res0_idx = li;
                 res0_phat = p_hat;
                 res0_col = eff_col;
                 res0_w = w;
-            }
-            res1_wsum += p_hat;
-            if (pl_ws_hash2 * res1_wsum <= p_hat) {
+            } else if (p_hat > res1_phat) {
                 res1_idx = li;
                 res1_phat = p_hat;
                 res1_col = eff_col;
@@ -2152,15 +2157,15 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     float3 l_t = normalize(cross(l_up, l_dir));
                     float3 l_b = cross(l_dir, l_t);
                     float self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    float stable_ang = frac(sin(dot(floor(world_pos.xz * 2.0), float2(12.9898, 78.233)) + float(idx) * 1.37) * 43758.5453) * 6.2831853;
-                    uint area_taps = is_area ? 2u : 1u;
+                    float smooth_ang = float(idx) * 2.39996323 + float(ci) * 1.0471975;
+                    uint area_taps = is_area ? 4u : 2u;
                     float vis_acc = 0.0;
                     for (uint ai = 0u; ai < area_taps; ai = ai + 1u) {
-                        float ang = stable_ang + float(ci) * 2.39996323 + float(ai) * 3.14159265;
+                        float ang = smooth_ang + float(ai) * (6.2831853 / float(area_taps));
                         float sa, ca;
                         sincos(ang, sa, ca);
-                        float rad_s = r_emit * ((ai == 0u) ? 0.72 : 0.58);
-                        float y_off = ((ai == 0u) ? 0.35 : -0.35) * y_spread;
+                        float rad_s = r_emit * (((ai & 1u) == 0u) ? 0.78 : 0.45);
+                        float y_off = (((ai & 1u) == 0u) ? 0.32 : -0.32) * y_spread;
                         float3 jitter_pt = pl_pr.xyz + (l_t * ca + l_b * sa) * rad_s + float3(0.0, y_off, 0.0);
                         float3 j_vec = jitter_pt - ray_origin;
                         float j_dist = length(j_vec);
@@ -2207,15 +2212,15 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     float3 l_b = cross(l_dir, l_t);
                     float self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
                     float pl_dyn_skip2 = (normal.y > 0.72) ? 0.14 : 0.62;
-                    float stable_ang_r = frac(sin(dot(floor(world_pos.xz * 2.0), float2(12.9898, 78.233)) + float(idx) * 1.91) * 43758.5453) * 6.2831853;
-                    uint taps_r = is_area_r ? 2u : 1u;
+                    float smooth_ang_r = float(idx) * 2.39996323 + float(ri) * 1.5707963;
+                    uint taps_r = is_area_r ? 4u : 2u;
                     float vis_acc_r = 0.0;
                     for (uint ai = 0u; ai < taps_r; ai = ai + 1u) {
-                        float ang = stable_ang_r + float(ri) * 2.39996323 + 1.1 + float(ai) * 3.14159265;
+                        float ang = smooth_ang_r + float(ai) * (6.2831853 / float(taps_r));
                         float sa, ca;
                         sincos(ang, sa, ca);
-                        float rad_s = r_emit_base * ((ai == 0u) ? 0.72 : 0.58);
-                        float y_off = ((ai == 0u) ? 0.35 : -0.35) * y_spread_r;
+                        float rad_s = r_emit_base * (((ai & 1u) == 0u) ? 0.78 : 0.45);
+                        float y_off = (((ai & 1u) == 0u) ? 0.32 : -0.32) * y_spread_r;
                         float3 jitter_pt = pl_pr.xyz + (l_t * ca + l_b * sa) * rad_s + float3(0.0, y_off, 0.0);
                         float3 j_vec = jitter_pt - ray_origin;
                         float j_dist = length(j_vec);
@@ -2243,7 +2248,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float comp = 1.35 + (pl_peak - 1.35) / (1.0 + (pl_peak - 1.35) * 0.65);
             point_lighting *= (comp / pl_peak);
         }
-        float3 surf_tint = lerp(float3(1.0, 1.0, 1.0), clamp(raster_rgb * 2.2, float3(0.25, 0.25, 0.25), float3(1.35, 1.35, 1.35)), 0.30);
+        bool is_fol_tint = is_foliage_surf || (raster_rgb.g > raster_rgb.b * 1.08 && raster_rgb.g > 0.08)
+            || (raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.16);
+        float3 surf_tint = lerp(float3(1.0, 1.0, 1.0), clamp(raster_rgb * 2.0, float3(0.38, 0.38, 0.38), float3(1.28, 1.28, 1.28)), is_fol_tint ? 0.08 : 0.24);
         point_lighting = min(point_lighting * surf_tint * (1.0 - fog_t), float3(2.8, 2.8, 2.8));
         // Feature #3: Nighttime foliage/grass SSS glow when torches/lanterns shine through leaves.
         if (is_foliage_surf && luma(point_lighting) > 0.04) {

@@ -2869,12 +2869,19 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     }
                     let pl_dist = sqrt(pl_d2);
                     let l_dir = to_l / pl_dist;
+                    let is_thin_fol = (raster_rgb.g > raster_rgb.b * 1.08 && raster_rgb.g > 0.08)
+                        || (raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.16);
                     let raw_cos = dot(pl_normal, l_dir);
-                    if (raw_cos <= -0.04) {
+                    if (!is_thin_fol && raw_cos <= -0.04) {
                         continue;
                     }
-                    // Natural Oren-Nayar-inspired falloff removes flat circular wrap blobs on ground.
-                    let pl_ndl = pow(clamp((raw_cos + 0.04) / 1.04, 0.0, 1.0), 1.12);
+                    // Smooth wrap ONLY on grass/foliage/thin cards to eliminate pixelated light/dark edges;
+                    // solid ground/walls keep crisp Oren-Nayar-like falloff.
+                    let pl_ndl = select(
+                        pow(clamp((raw_cos + 0.04) / 1.04, 0.0, 1.0), 1.12),
+                        clamp((raw_cos + 0.48) / 1.48, 0.18, 1.0),
+                        is_thin_fol,
+                    );
                     if (pl_ndl <= 0.001) {
                         continue;
                     }
@@ -2888,14 +2895,17 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let eff_col = pl_ci.rgb * pl_anim.rgb;
                     let eff_int = pl_ci.w * pl_anim.a;
                     let r_emit_s = clamp(pl_pr.w * 0.045, 0.20, 1.80);
-                    // Round 3 #7: Rain/snow wet-surface gloss boost on exposed upward faces during weather.
                     let wet_gloss = select(1.0, mix(1.0, 0.42, smoothstep(0.60, 0.92, pl_normal.y)), bits_weather);
                     let pl_rough = clamp(roughness * wet_gloss, 0.08, 1.0);
-                    let spec_lobe = eval_point_light_ggx(pl_normal, -view_dir, l_dir, pl_rough, r_emit_s, pl_dist);
-                    // Round 3 #6: Energy-conserving diffuse/specular split (k_d reduced by specular Fresnel).
+                    // Disable high-frequency GGX spikes on grass/foliage/thin cards so they never pixelate.
+                    let spec_lobe = select(
+                        eval_point_light_ggx(pl_normal, -view_dir, l_dir, pl_rough, r_emit_s, pl_dist),
+                        0.0,
+                        is_thin_fol,
+                    );
                     let k_d = max(1.0 - min(spec_lobe * 0.45, 0.65), 0.35);
                     let ies_w = point_light_ies_shape(pl_kind, l_dir);
-                    let scatter_w = select(world_scatter_breakup(point), 1.0, is_water);
+                    let scatter_w = select(world_scatter_breakup(point), 1.0, is_water || is_thin_fol);
                     let w = eff_int * atten * ies_w * scatter_w * (pl_ndl * k_d + spec_lobe * select(0.85, 1.25, is_water));
                     let arch_boost = select(1.0, 1.25, pl_kind == 2u || pl_kind == 3u || pl_kind == 4u);
                     let p_hat = max(luminance(eff_col), 0.05) * w * arch_boost;
@@ -2908,17 +2918,19 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         exact_cols[cand_count] = eff_col;
                     }
                     cand_count = cand_count + 1u;
-                    let pl_ws_hash = fract(sin(dot(floor(point.xyz * 1.5), vec3<f32>(12.9898, 78.233, 37.719)) + f32(li) * 2.71) * 43758.5453);
-                    let pl_ws_hash2 = fract(sin(dot(floor(point.xyz * 1.5), vec3<f32>(39.346, 11.135, 83.155)) + f32(li) * 4.19) * 43758.5453);
+                    // Deterministic top-2 tracking: zero floor() blocks, zero random noise, zero flicker!
                     res0_wsum = res0_wsum + p_hat;
-                    if (pl_ws_hash * res0_wsum <= p_hat) {
+                    res1_wsum = res1_wsum + p_hat;
+                    if (p_hat > res0_phat) {
+                        res1_idx = res0_idx;
+                        res1_phat = res0_phat;
+                        res1_col = res0_col;
+                        res1_w = res0_w;
                         res0_idx = li;
                         res0_phat = p_hat;
                         res0_col = eff_col;
                         res0_w = w;
-                    }
-                    res1_wsum = res1_wsum + p_hat;
-                    if (pl_ws_hash2 * res1_wsum <= p_hat) {
+                    } else if (p_hat > res1_phat) {
                         res1_idx = li;
                         res1_phat = p_hat;
                         res1_col = eff_col;
@@ -2953,14 +2965,14 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let y_spread = select(0.0, clamp(pl_pr.w * 0.08, 0.50, 2.60), is_area);
                     let l_onb = orthonormal_basis(l_dir);
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    // Temporally stable spatial hash prevents shadow flicker while moving closer.
-                    let stable_ang = fract(sin(dot(floor(point.xz * 2.0), vec2<f32>(12.9898, 78.233)) + f32(idx) * 1.37) * 43758.5453) * (2.0 * PI);
-                    let area_taps = select(1u, 2u, is_area);
+                    // Continuous symmetric multi-tap disc (ZERO floor() blocks, smooth soft penumbrae!).
+                    let smooth_ang = f32(idx) * 2.39996323 + f32(ci) * 1.0471975;
+                    let area_taps = select(2u, 4u, is_area);
                     var vis_acc = 0.0;
                     for (var ai = 0u; ai < area_taps; ai = ai + 1u) {
-                        let ang = stable_ang + f32(ci) * 2.39996323 + f32(ai) * 3.14159265;
-                        let rad_s = r_emit * select(0.58, 0.72, ai == 0u);
-                        let y_off = select(-0.35, 0.35, ai == 0u) * y_spread;
+                        let ang = smooth_ang + f32(ai) * (2.0 * PI / f32(area_taps));
+                        let rad_s = r_emit * select(0.45, 0.78, (ai & 1u) == 0u);
+                        let y_off = select(-0.32, 0.32, (ai & 1u) == 0u) * y_spread;
                         let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * rad_s + vec3<f32>(0.0, y_off, 0.0);
                         let j_vec = jitter_pt - ray_origin;
                         let j_dist = length(j_vec);
@@ -3003,13 +3015,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let y_spread_r = select(0.0, clamp(pl_pr.w * 0.08, 0.45, 2.40), is_area_r);
                     let l_onb = orthonormal_basis(l_dir);
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    let stable_ang_r = fract(sin(dot(floor(point.xz * 2.0), vec2<f32>(12.9898, 78.233)) + f32(idx) * 1.91) * 43758.5453) * (2.0 * PI);
-                    let taps_r = select(1u, 2u, is_area_r);
+                    let smooth_ang_r = f32(idx) * 2.39996323 + f32(ri) * 1.5707963;
+                    let taps_r = select(2u, 4u, is_area_r);
                     var vis_acc_r = 0.0;
                     for (var ai = 0u; ai < taps_r; ai = ai + 1u) {
-                        let ang = stable_ang_r + f32(ri) * 2.39996323 + 1.1 + f32(ai) * 3.14159265;
-                        let rad_s = r_emit_base * select(0.58, 0.72, ai == 0u);
-                        let y_off = select(-0.35, 0.35, ai == 0u) * y_spread_r;
+                        let ang = smooth_ang_r + f32(ai) * (2.0 * PI / f32(taps_r));
+                        let rad_s = r_emit_base * select(0.45, 0.78, (ai & 1u) == 0u);
+                        let y_off = select(-0.32, 0.32, (ai & 1u) == 0u) * y_spread_r;
                         let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * rad_s + vec3<f32>(0.0, y_off, 0.0);
                         let j_vec = jitter_pt - ray_origin;
                         let j_dist = length(j_vec);
@@ -3046,7 +3058,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             point_lighting = point_lighting * (comp / pl_peak);
         }
         // Round 3 #5: Subtle albedo chromatic response so colored walls/wood/leaves react naturally to lights.
-        let surf_tint = mix(vec3<f32>(1.0), clamp(raster_rgb * 2.2, vec3<f32>(0.25), vec3<f32>(1.35)), 0.30);
+        let is_fol_tint = (raster_rgb.g > raster_rgb.b * 1.08 && raster_rgb.g > 0.08)
+            || (raster_rgb.r > raster_rgb.g * 1.18 && raster_rgb.b > raster_rgb.g * 1.05 && raster_rgb.r > 0.16);
+        let surf_tint = mix(vec3<f32>(1.0), clamp(raster_rgb * 2.0, vec3<f32>(0.38), vec3<f32>(1.28)), select(0.24, 0.08, is_fol_tint));
         point_lighting = min(point_lighting * surf_tint * (1.0 - fog_t), vec3<f32>(2.8));
         // Chromatic back-lit foliage/blossom subsurface glow (parity with DXR HLSL).
         let is_green_fol = raster_rgb.g > raster_rgb.b * 1.10 && raster_rgb.g > 0.10;
