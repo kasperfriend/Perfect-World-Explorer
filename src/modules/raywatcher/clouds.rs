@@ -1500,7 +1500,7 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
 
     // Wind-sheared 3D billow coordinates tilt towering bunches and break horizontal slicing.
     let shear = vec3<f32>(h * 125.0, 0.0, -h * 78.0);
-    let base_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00064;
+    let base_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00135;
     // Domain-warp once so neighboring towers fuse, twist, and stack into connected cauliflower bunches.
     let warp_s = textureSampleLevel(shape_tex, linear_samp, base_uv * 0.58 + vec3<f32>(0.37, 0.19, 0.73), 0.0);
     let twist = (warp_s.rgb - vec3<f32>(0.5)) * 0.26;
@@ -1524,15 +1524,15 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let safe_df = saturate(detail_fade);
     if (safe_df > 0.01 && base > 0.008) {
         let d_pos = pos + shear * 1.04 + vec3<f32>(drift.x * 1.12, time * wind * 0.6, drift.y * 1.12);
-        let d1 = textureSampleLevel(detail_tex, linear_samp, rot3d_octave(d_pos * 0.00142, 0.868, -0.497), 0.0);
+        let d1 = textureSampleLevel(detail_tex, linear_samp, rot3d_octave(d_pos * 0.0036, 0.868, -0.497), 0.0);
         let floret = saturate(d1.r * 0.56 + d1.g * 0.30 + d1.b * 0.14);
-        let shell_mask = (1.0 - smoothstep(0.38, 0.90, base)) * smoothstep(0.008, 0.07, base);
-        base = saturate(base + (floret - 0.46) * 0.28 * safe_df * shell_mask);
+        let shell_mask = (1.0 - smoothstep(0.36, 0.92, base)) * smoothstep(0.008, 0.07, base);
+        base = saturate(base + (floret - 0.46) * 0.42 * safe_df * shell_mask);
     }
 
-    // Crisp velvety cumulonimbus silhouette prevents sky or distant terrain bleeding through.
-    let crisp = smoothstep(0.03, 0.12, base);
-    return crisp * base * u.layer.w * 0.26;
+    // Sharp sculpted cumulonimbus silhouette prevents sky or distant terrain bleeding through.
+    let crisp = smoothstep(0.055, 0.125, base);
+    return crisp * base * u.layer.w * 0.34;
 }
 
 // Upper altocumulus / cirrocumulus volumetric deck (independent wind shear & altitude).
@@ -1744,7 +1744,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var bump_relief = 1.0;
         if (detail_fade > 0.05 && transmittance > 0.08) {
             let bump_d = sample_cloud_density(pos + sun_dir * 32.0, eye.xz, detail_fade * 0.75);
-            bump_relief = clamp(1.0 + (density - bump_d) * 12.5, 0.42, 1.54);
+            bump_relief = clamp(1.0 + (density - bump_d) * 15.5, 0.38, 1.62);
         }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).

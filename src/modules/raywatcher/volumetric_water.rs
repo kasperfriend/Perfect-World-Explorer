@@ -1092,26 +1092,26 @@ mod gpu {
                         };
                         if speed > 0.15 && delta.length_squared() < 400.0 {
                             let fwd = delta.normalize_or_zero();
-                            // Resolve bow crest & stern trough across 3-4 sim texels (0.375 u/texel) for physical displacement.
-                            let bow = wp + fwd * 0.85;
-                            let stern = wp - fwd * 0.75;
+                            // Tightly scoped bow crest & stern trough hugging the Walker silhouette.
+                            let bow = wp + fwd * 0.42;
+                            let stern = wp - fwd * 0.36;
                             impulses[impulse_count] = [
                                 bow.x,
                                 bow.z,
-                                1.05 + speed * 0.045,
-                                (0.26 + speed * 0.038) * interaction,
+                                0.48 + speed * 0.02,
+                                (0.18 + speed * 0.025) * interaction,
                             ];
                             impulse_count += 1;
                             impulses[impulse_count] = [
                                 stern.x,
                                 stern.z,
-                                0.95 + speed * 0.035,
-                                -(0.18 + speed * 0.026) * interaction,
+                                0.42 + speed * 0.015,
+                                -(0.12 + speed * 0.018) * interaction,
                             ];
                             impulse_count += 1;
                         } else if frame.frame % 20 == 0 {
-                            // Subtle physical wading/breathing ring around stationary Walker.
-                            impulses[impulse_count] = [wp.x, wp.z, 0.92, 0.14 * interaction];
+                            // Compact wading ripple tightly hugging the stationary Walker.
+                            impulses[impulse_count] = [wp.x, wp.z, 0.42, 0.06 * interaction];
                             impulse_count += 1;
                         }
                     }
@@ -2200,11 +2200,12 @@ fn blend_live_clouds(base_col: vec3<f32>, origin: vec3<f32>, dir: vec3<f32>) -> 
 const PI: f32 = 3.14159265;
 const SIM_WORLD: f32 = 96.0;
 
-// Precision-safe hash without sin() — avoids float banding/square artifacts at large world coords.
+// Precision-safe unit-circle gradient hash (no box-corner bias or square artifacts).
 fn hash22(p: vec2<f32>) -> vec2<f32> {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
     p3 += dot(p3, p3.yzx + 33.33);
-    return -1.0 + 2.0 * fract((p3.xx + p3.yz) * p3.zy);
+    let ang = fract((p3.x + p3.y) * p3.z) * (2.0 * PI);
+    return vec2<f32>(cos(ang), sin(ang));
 }
 
 fn grad_noise(p: vec2<f32>) -> f32 {
@@ -2220,12 +2221,14 @@ fn grad_noise(p: vec2<f32>) -> f32 {
 }
 
 fn fbm2(p: vec2<f32>) -> f32 {
-    let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
+    // Non-harmonic golden-angle rotations prevent repeated lattice alignment in foam.
+    let rot1 = mat2x2<f32>(vec2<f32>(-0.7374, 0.6755), vec2<f32>(-0.6755, -0.7374));
+    let rot2 = mat2x2<f32>(vec2<f32>(0.0875, -0.9962), vec2<f32>(0.9962, 0.0875));
     var q = p;
     var sum = grad_noise(q) * 0.54;
-    q = rot * q * 2.07 + vec2<f32>(5.2, 1.3);
+    q = rot1 * q * 2.13 + vec2<f32>(5.2, 1.3);
     sum += grad_noise(q) * (0.54 * 0.48);
-    q = rot * q * 2.07 + vec2<f32>(5.2, 1.3);
+    q = rot2 * q * 2.19 + vec2<f32>(11.7, 3.9);
     sum += grad_noise(q) * (0.54 * 0.48 * 0.48);
     return sum;
 }
@@ -2949,51 +2952,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Soft organic particle-like seafoam speckle (zero 3x3 loops or sharp contour rings).
         let lace_ribbons = saturate(froth_fine * 0.58 + froth_grain_a.y * 0.62);
 
-        let wash = (froth_macro - 0.5) * 0.16;
-        let meniscus_base = (1.0 - smoothstep(0.0, 0.34, water_depth + wash * 0.55))
-            * smoothstep(0.01, 0.08, water_depth);
-        let shore_surf_base = (1.0 - smoothstep(0.10, 1.65, water_depth + wash))
-            * smoothstep(0.04, 0.24, water_depth);
-
-        // Drive breaking foam strictly from FFT wave height, steepness & Jacobian fold (zero flat parallel wave lines).
+        // Drive breaking foam strictly from FFT crest steepness & Jacobian fold (zero sharp shore contours).
         let crest_norm = saturate(disp_y / max(w_amp, 0.20) * 0.55 + 0.45);
-        let break_energy = saturate((wave_steepness * 1.15 + crest_norm * 0.48 + fold * 1.35 - 0.82) * shore_prox);
-
-        // Luminous submerged turquoise bubble boil beneath breaking FFT crests.
-        let under_boil = smoothstep(0.03, 0.42, break_energy)
-            * (1.0 - smoothstep(0.52, 0.94, break_energy))
-            * smoothstep(0.28, 0.72, froth_cloud)
-            * depth_atten * shore_prox * 0.72;
+        let break_energy = saturate(wave_steepness * 0.92 + crest_norm * 0.32 + fold * 1.15 - 0.92);
         let seafoam_mint = vec3<f32>(0.14, 0.82, 0.76) * max(daylight, 0.18) * mix(0.85, 1.15, brightness * 0.5);
-        final_col = mix(final_col, seafoam_mint, clamp(under_boil * u.optics.w, 0.0, 0.72));
 
-        // Organic FFT crest froth + soft lacy shoreline surf (no parallel flat striped wave bands).
-        lip_foam = smoothstep(0.18, 0.58, break_energy)
-            * smoothstep(0.32, 0.68, froth_cloud)
+        // Organic FFT whitecap froth only (no depth-contour meniscus or shore surf lines).
+        lip_foam = smoothstep(0.24, 0.68, break_energy)
+            * smoothstep(0.36, 0.74, froth_cloud)
             * depth_atten;
-        let meniscus = meniscus_base * smoothstep(0.22, 0.66, froth_cloud * 0.70 + lace_ribbons * 0.40);
-        let shore_surf = shore_surf_base * smoothstep(0.30, 0.76, froth_cloud * 0.58 + lace_ribbons * 0.52);
-        shore_surf_out = shore_surf;
+        shore_surf_out = 0.0;
 
-        let wake_lacy = smoothstep(0.05, 0.55, wake_foam) * smoothstep(0.26, 0.70, froth_cloud * 0.62 + lace_ribbons * 0.48);
+        let wake_lacy = smoothstep(0.12, 0.65, wake_foam) * smoothstep(0.34, 0.76, froth_cloud * 0.62 + lace_ribbons * 0.48);
 
-        let total_foam = clamp((meniscus * 0.88 + shore_surf * 0.78 + lip_foam * 1.12 + wake_lacy * 0.74) * u.optics.w, 0.0, 0.98);
+        let total_foam = clamp((lip_foam * 0.92 + wake_lacy * 0.38) * u.optics.w, 0.0, 0.95);
         total_foam_out = total_foam;
         if (total_foam > 0.01) {
             let foam_white = clamp(vec3<f32>(0.93, 0.96, 0.99) * (0.55 + 0.45 * max(daylight, 0.22)) + sun_col * 0.14, vec3<f32>(0.24), vec3<f32>(1.0));
             let foam_shadow_blue = vec3<f32>(0.28, 0.47, 0.64) * max(daylight, 0.20);
             let foam_aqua = mix(seafoam_mint * 1.15, foam_white, 0.40);
 
-            // Stronger 3D billowing pillow micro-normal gives foam rich cool-blue crevices & crisp sunlit white crowns.
-            let foam_gx = fbm2(hit_pos.xz * 1.45 + f_warp * 2.1 + f_drift + vec2<f32>(0.13, 0.0)) - froth_macro;
-            let foam_gz = fbm2(hit_pos.xz * 1.45 + f_warp * 2.1 + f_drift + vec2<f32>(0.0, 0.13)) - froth_macro;
-            let fn_raw = normal + vec3<f32>(-foam_gx * 5.6, 0.0, -foam_gz * 5.6) * total_foam;
+            // Smooth, low-gain foam shading avoids grid cell facets while preserving soft depth.
+            let foam_gx = fbm2(hit_pos.xz * 1.45 + f_warp * 2.1 + f_drift + vec2<f32>(0.28, 0.0)) - froth_macro;
+            let foam_gz = fbm2(hit_pos.xz * 1.45 + f_warp * 2.1 + f_drift + vec2<f32>(0.0, 0.28)) - froth_macro;
+            let fn_raw = normal + vec3<f32>(-foam_gx * 0.65, 0.0, -foam_gz * 0.65) * total_foam;
             let foam_n = fn_raw * inverseSqrt(max(dot(fn_raw, fn_raw), 1e-8));
 
             let foam_ndotl = max(dot(foam_n, sun_dir), 0.0);
-            let lit_w = saturate(foam_ndotl * 0.78 + smoothstep(0.36, 0.80, froth_cloud) * 0.36);
-            let foam_core = mix(foam_shadow_blue, foam_white, smoothstep(0.16, 0.78, lit_w));
-            let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.52, total_foam));
+            let lit_w = saturate(foam_ndotl * 0.68 + smoothstep(0.30, 0.82, froth_cloud) * 0.42);
+            let foam_core = mix(foam_shadow_blue, foam_white, smoothstep(0.18, 0.82, lit_w));
+            let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.16, 0.56, total_foam));
             final_col = mix(final_col, foam_albedo, total_foam);
         }
     }
@@ -3011,7 +2999,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Optional 3D raymarched plunging curling wave barrels (12 adaptive steps + 2-step bisection refinement).
-    if (curl_waves_enabled && shore_prox > 0.10 && best_t < 115.0 && water_depth > 0.30 && water_depth < 14.5 && wave_h > 0.06) {
+    // Plunging shore barrel SDF disabled: avoids sharp contour lines hugging walls and ledges.
+    if (false && curl_waves_enabled && shore_prox > 0.10 && best_t < 115.0 && water_depth > 0.30 && water_depth < 14.5 && wave_h > 0.06) {
         let barrel_h = clamp(wave_h * (1.35 + 1.35 * shore_prox), 0.35, 3.15) * smoothstep(0.10, 0.42, shore_prox);
         let t_start = max(best_t - barrel_h * 4.4, 0.15);
         let t_end = best_t + barrel_h * 0.40;
