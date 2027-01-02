@@ -6990,7 +6990,15 @@ impl Renderer {
                 && gpu.can_replace_raster_effects()
                 && gpu.can_trace_this_frame(hardware_mode)
         });
-        RasterOverrides::for_plan_when_ready(&plan, rt_output_ready)
+        let mut overrides = RasterOverrides::for_plan_when_ready(&plan, rt_output_ready);
+        if self.raywatcher_gpu.is_some()
+            && plan.debug_view != crate::modules::raywatcher::plan::DebugView::RasterOnly
+        {
+            let rw_settings = self.modules.raywatcher().settings();
+            overrides.suppress_native_clouds = rw_settings.volumetric_clouds_active();
+            overrides.suppress_native_water = rw_settings.volumetric_water_active();
+        }
+        overrides
     }
 
     /// Trace and filter this frame's rays, then write the result into the world
@@ -8962,7 +8970,11 @@ impl Renderer {
         );
         self.record_actor_motion(&mut e, camera, w, h, unjittered_vp);
         lap(STAGE_ADDONS, &mut stage_ms, &mut lap_at);
-        if let Some(cloud) = &self.cloud {
+        if let Some(cloud) = self
+            .cloud
+            .as_ref()
+            .filter(|_| !self.raywatcher_overrides.suppress_native_clouds)
+        {
             cloud.draw(
                 &self.queue,
                 &mut e,
@@ -9108,52 +9120,54 @@ impl Renderer {
                 );
             });
         }
-        if !camera.water_reflections {
-            let mut e = self.device.create_command_encoder(&Default::default());
-            for batch in &visible {
-                if batch.simple {
-                    self.simple_water.draw(
+        if !camera.water_reflections || self.raywatcher_overrides.suppress_native_water {
+            if !self.raywatcher_overrides.suppress_native_water {
+                let mut e = self.device.create_command_encoder(&Default::default());
+                for batch in &visible {
+                    if batch.simple {
+                        self.simple_water.draw(
+                            &mut e,
+                            scene_target_raw,
+                            &scene_depth,
+                            &self.vertex,
+                            &self.index,
+                            batch.start,
+                            batch.end,
+                        );
+                        continue;
+                    }
+                    self.water.draw_water(
                         &mut e,
-                        scene_target_raw,
+                        scene_target,
                         &scene_depth,
                         &self.vertex,
                         &self.index,
                         batch.start,
                         batch.end,
                     );
-                    continue;
                 }
-                self.water.draw_water(
-                    &mut e,
-                    scene_target,
-                    &scene_depth,
-                    &self.vertex,
-                    &self.index,
-                    batch.start,
-                    batch.end,
-                );
-            }
-            frame_commands.push(FinishedCommand::from_encoder(e));
-            lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
-            if let Some(shore) = &self.shore {
-                let mut shore_enc = self.device.create_command_encoder(&Default::default());
-                shore.draw_into(
-                    &mut shore_enc,
-                    &self.queue,
-                    scene_target_raw,
-                    &scene_depth,
-                    matrix,
-                    camera.pos,
-                    1. - daylight,
-                    frame.elapsed,
-                    self.resident_bounds(),
-                    frame.fog_range,
-                    frame.fog_color,
-                );
-                if use_post {
-                    frame_commands.push(FinishedCommand::from_encoder(shore_enc));
-                } else {
-                    frame_commands.push(FinishedCommand::Ready(shore_enc.finish()));
+                frame_commands.push(FinishedCommand::from_encoder(e));
+                lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
+                if let Some(shore) = &self.shore {
+                    let mut shore_enc = self.device.create_command_encoder(&Default::default());
+                    shore.draw_into(
+                        &mut shore_enc,
+                        &self.queue,
+                        scene_target_raw,
+                        &scene_depth,
+                        matrix,
+                        camera.pos,
+                        1. - daylight,
+                        frame.elapsed,
+                        self.resident_bounds(),
+                        frame.fog_range,
+                        frame.fog_color,
+                    );
+                    if use_post {
+                        frame_commands.push(FinishedCommand::from_encoder(shore_enc));
+                    } else {
+                        frame_commands.push(FinishedCommand::Ready(shore_enc.finish()));
+                    }
                 }
             }
             {
@@ -9490,7 +9504,11 @@ impl Renderer {
                     (above_fog.enabled && above_fog.end > 0.0)
                         .then(|| (camera.pos.to_array(), above_fog.end * 1.15)),
                 );
-                if let Some(cloud) = &self.cloud {
+                if let Some(cloud) = self
+                    .cloud
+                    .as_ref()
+                    .filter(|_| !self.raywatcher_overrides.suppress_native_clouds)
+                {
                     cloud.draw(
                         &self.queue,
                         &mut re,
@@ -9733,7 +9751,11 @@ impl Renderer {
                 reflection_scissor,
                 reflection_dist_cull,
             );
-            if let Some(cloud) = &self.cloud {
+            if let Some(cloud) = self
+                .cloud
+                .as_ref()
+                .filter(|_| !self.raywatcher_overrides.suppress_native_clouds)
+            {
                 cloud.draw(
                     &self.queue,
                     &mut e,

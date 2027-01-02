@@ -119,10 +119,11 @@ impl TransportConfig {
     /// that no amount of bounce count fixes.
     pub fn cosine_hemisphere(&self, normal: Vec3, u1: f32, u2: f32) -> Vec3 {
         // Malley's method: sample the unit disk, lift to the hemisphere.
-        let r = u1.clamp(0., 1.).sqrt();
-        let phi = std::f32::consts::TAU * u2;
+        let u1c = if u1.is_finite() { u1.clamp(0., 1.) } else { 0. };
+        let r = u1c.sqrt();
+        let phi = std::f32::consts::TAU * if u2.is_finite() { u2 } else { 0. };
         let (sin, cos) = phi.sin_cos();
-        let local = Vec3::new(r * cos, r * sin, (1. - u1.clamp(0., 1.)).max(0.).sqrt());
+        let local = Vec3::new(r * cos, r * sin, (1. - u1c).max(0.).sqrt());
         let (tangent, bitangent) = orthonormal_basis(normal);
         (tangent * local.x + bitangent * local.y + normal * local.z).normalize_or_zero()
     }
@@ -470,20 +471,20 @@ pub fn apply_fog(colour: Vec3, params: &FrameParams, distance: f32) -> Vec3 {
 }
 
 fn linear_to_srgb(v: f32) -> f32 {
-    let v = v.max(0.0);
+    let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
     if v <= 0.0031308 {
         12.92 * v
     } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
+        1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055
     }
 }
 
 fn srgb_to_linear(v: f32) -> f32 {
-    let v = v.max(0.0);
+    let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
     if v <= 0.04045 {
         v / 12.92
     } else {
-        ((v + 0.055) / 1.055).powf(2.4)
+        ((v.max(0.0) + 0.055) / 1.055).powf(2.4)
     }
 }
 
@@ -622,7 +623,7 @@ mod tests {
         // tracer that reports the whole world as sky.
         let right = forward.cross(Vec3::Y);
         let right = if right.length_squared() > 1e-6 {
-            right.normalize()
+            right.normalize_or_zero()
         } else {
             Vec3::X
         };
@@ -674,7 +675,13 @@ mod tests {
         let view_projection = look_at(eye, Vec3::new(0., 3., 0.));
         FrameParams {
             eye,
-            inv_view_projection: view_projection.inverse(),
+            inv_view_projection: if view_projection.is_finite()
+                && view_projection.determinant().abs() > 1e-12
+            {
+                view_projection.inverse()
+            } else {
+                glam::Mat4::IDENTITY
+            },
             view_projection,
             extent: grid,
             grid,
@@ -806,7 +813,13 @@ mod tests {
         // Look straight up from above everything.
         params.eye = Vec3::new(0., 50., 0.);
         params.view_projection = look_at(params.eye, params.eye + Vec3::Y);
-        params.inv_view_projection = params.view_projection.inverse();
+        params.inv_view_projection = if params.view_projection.is_finite()
+            && params.view_projection.determinant().abs() > 1e-12
+        {
+            params.view_projection.inverse()
+        } else {
+            glam::Mat4::IDENTITY
+        };
         let config = TransportConfig::default();
         let sample = trace(
             &scene,
@@ -906,7 +919,13 @@ mod tests {
         // Below the patch, looking down at the ground under it.
         params.eye = Vec3::new(0., 4., 0.2);
         params.view_projection = look_at(params.eye, Vec3::ZERO);
-        params.inv_view_projection = params.view_projection.inverse();
+        params.inv_view_projection = if params.view_projection.is_finite()
+            && params.view_projection.determinant().abs() > 1e-12
+        {
+            params.view_projection.inverse()
+        } else {
+            glam::Mat4::IDENTITY
+        };
         let config = TransportConfig::default();
         let sampler = Sampler::new(32, 0);
         let under = trace(&scene, &params, &config, sampler, (32, 32), (0., 0.));
@@ -1040,9 +1059,7 @@ mod tests {
         );
 
         let shader = super::super::gpu::RAY_SHADER;
-        assert!(
-            shader.contains("let fog_view_z = max((params.vp * vec4<f32>(point, 1.0)).w, 0.0);")
-        );
+        assert!(shader.contains("let fog_view_z = max(dot(vp_w_row, vec4<f32>(point, 1.0)), 0.0);"));
         assert!(shader.contains("linear_to_srgb(relit), params.fog_colour.xyz"));
     }
 

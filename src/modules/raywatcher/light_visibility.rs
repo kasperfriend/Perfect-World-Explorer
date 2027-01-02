@@ -23,8 +23,8 @@ pub(crate) struct LightMapTransform {
 }
 
 pub(crate) fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTransform {
-    let direction = if direction.length_squared() > 0.5 {
-        direction.normalize()
+    let direction = if direction.is_finite() && direction.length_squared() > 0.5 {
+        direction.normalize_or_zero()
     } else {
         Vec3::Y
     };

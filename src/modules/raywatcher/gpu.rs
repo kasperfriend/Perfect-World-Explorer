@@ -123,7 +123,10 @@ fn lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> 
             || !b.is_finite()
             || (a.length_squared() > 1e-8
                 && b.length_squared() > 1e-8
-                && a.normalize().dot(b.normalize()) < 0.9999905)
+                && a.normalize_or_zero()
+                    .dot(b.normalize_or_zero())
+                    .clamp(-1.0, 1.0)
+                    < 0.9999905)
     };
     let colour_changed = |offset: usize| {
         let a =
@@ -159,7 +162,10 @@ fn major_lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19
             || !b.is_finite()
             || (a.length_squared() > 1e-8
                 && b.length_squared() > 1e-8
-                && a.normalize().dot(b.normalize()) < 0.996)
+                && a.normalize_or_zero()
+                    .dot(b.normalize_or_zero())
+                    .clamp(-1.0, 1.0)
+                    < 0.996)
     };
     let colour_changed = |offset: usize| {
         let a =
@@ -283,7 +289,7 @@ mod lighting_history_tests {
         let mut current = previous;
         current[3] *= 1.002;
         current[0] = 0.0005;
-        current[1] = (1.0f32 - current[0] * current[0]).sqrt();
+        current[1] = (1.0f32 - current[0] * current[0]).max(0.0).sqrt();
         current[7] = current[0];
         current[8] = current[1];
         assert!(!lighting_history_changed(Some(previous), current));
@@ -344,7 +350,7 @@ pub fn compute_scene_albedo_gain(
     let sun_luma = (sun_colour * sun_intensity).dot(luma_w).max(0.0);
     let amb_luma = (ambient * ambient_strength).dot(luma_w).max(0.0);
     let scene_illum = (sun_luma * 0.65 + amb_luma).max(0.08);
-    let raw_gain = (1.0 / scene_illum).clamp(1.0, 9.0);
+    let raw_gain = (1.0 / scene_illum.max(1e-4)).clamp(1.0, 9.0);
     // Keep daytime albedo gain at 1.0 so layered GI never washes daytime surfaces white,
     // while preserving full night texture recovery under point lights.
     let day_t = ((sun_luma - 0.18) / 0.22).clamp(0.0, 1.0);
@@ -534,33 +540,94 @@ impl RayParams {
         let mut light_bvh_max = [[0.0f32; 4]; 63];
         let mut light_order = [[0u32; 4]; 32];
         for (i, node) in light_bvh.nodes().iter().enumerate() {
-            light_bvh_min[i] = node.min;
-            light_bvh_max[i] = node.max;
+            if node.min.iter().all(|v| v.is_finite()) {
+                light_bvh_min[i] = node.min;
+            }
+            if node.max.iter().all(|v| v.is_finite()) {
+                light_bvh_max[i] = node.max;
+            }
         }
         for (i, &light_index) in light_bvh.order().iter().enumerate() {
             light_order[i / 4][i % 4] = light_index;
         }
         Self {
-            inv_view_projection: params.inv_view_projection.to_cols_array_2d(),
-            view_projection: params.view_projection.to_cols_array_2d(),
-            eye: params.eye.extend(-1.0e6).to_array(),
-            sun_direction: params.sun.direction.extend(0.).to_array(),
-            sun_colour: (params.sun.colour * params.sun.intensity)
-                .extend(0.)
-                .to_array(),
-            ambient: config.lighting.ambient.extend(0.).to_array(),
-            fog_colour: config.lighting.fog_colour.extend(0.).to_array(),
+            inv_view_projection: if params.inv_view_projection.is_finite() {
+                params.inv_view_projection
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            view_projection: if params.view_projection.is_finite() {
+                params.view_projection
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            eye: if params.eye.is_finite() {
+                params.eye
+            } else {
+                glam::Vec3::ZERO
+            }
+            .extend(-1.0e6)
+            .to_array(),
+            sun_direction: if params.sun.direction.is_finite() {
+                params.sun.direction.normalize_or_zero()
+            } else {
+                glam::Vec3::Y
+            }
+            .extend(0.)
+            .to_array(),
+            sun_colour: {
+                let c = params.sun.colour * params.sun.intensity;
+                if c.is_finite() {
+                    c.max(glam::Vec3::ZERO)
+                } else {
+                    glam::Vec3::ZERO
+                }
+            }
+            .extend(0.)
+            .to_array(),
+            ambient: if config.lighting.ambient.is_finite() {
+                config.lighting.ambient.max(glam::Vec3::ZERO)
+            } else {
+                glam::Vec3::ZERO
+            }
+            .extend(0.)
+            .to_array(),
+            fog_colour: if config.lighting.fog_colour.is_finite() {
+                config.lighting.fog_colour.max(glam::Vec3::ZERO)
+            } else {
+                glam::Vec3::ZERO
+            }
+            .extend(0.)
+            .to_array(),
             lens: [
-                params.near,
-                params.far,
-                params.sun.angular_radius,
-                params.sun.intensity,
+                if params.near.is_finite() {
+                    params.near.max(1e-3)
+                } else {
+                    0.1
+                },
+                if params.far.is_finite() {
+                    params.far.max(1.0)
+                } else {
+                    1000.0
+                },
+                if params.sun.angular_radius.is_finite() {
+                    params.sun.angular_radius.max(0.0)
+                } else {
+                    0.00465
+                },
+                if params.sun.intensity.is_finite() {
+                    params.sun.intensity.max(0.0)
+                } else {
+                    0.0
+                },
             ],
             extents: [
-                params.grid.0 as f32,
-                params.grid.1 as f32,
-                plan.render.0 as f32,
-                plan.render.1 as f32,
+                params.grid.0.max(1) as f32,
+                params.grid.1.max(1) as f32,
+                plan.render.0.max(1) as f32,
+                plan.render.1.max(1) as f32,
             ],
             frame: [
                 params.frame as f32,
@@ -569,10 +636,26 @@ impl RayParams {
                 if params.history_valid > 0 { 1. } else { 0. },
             ],
             tuning: [
-                params.jitter.0,
-                params.jitter.1,
-                config.ambient_strength,
-                config.bounce_strength,
+                if params.jitter.0.is_finite() {
+                    params.jitter.0
+                } else {
+                    0.0
+                },
+                if params.jitter.1.is_finite() {
+                    params.jitter.1
+                } else {
+                    0.0
+                },
+                if config.ambient_strength.is_finite() {
+                    config.ambient_strength.max(0.0)
+                } else {
+                    0.0
+                },
+                if config.bounce_strength.is_finite() {
+                    config.bounce_strength.max(0.0)
+                } else {
+                    0.0
+                },
             ],
             effects: [
                 config.reflection_roughness_cutoff,
@@ -659,21 +742,49 @@ impl DenoiseParams {
         let current_inv = params.inv_view_projection;
         Self {
             extent: [
-                extent.0 as f32,
-                extent.1 as f32,
+                extent.0.max(1) as f32,
+                extent.1.max(1) as f32,
                 iteration as f32,
-                config.temporal_floor,
+                if config.temporal_floor.is_finite() {
+                    config.temporal_floor.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             ],
             weights: [
-                config.phi_colour,
-                config.phi_normal,
-                config.phi_depth,
-                config.variance_gamma,
+                if config.phi_colour.is_finite() {
+                    config.phi_colour.max(1e-4)
+                } else {
+                    1.0
+                },
+                if config.phi_normal.is_finite() {
+                    config.phi_normal.max(1e-4)
+                } else {
+                    1.0
+                },
+                if config.phi_depth.is_finite() {
+                    config.phi_depth.max(1e-4)
+                } else {
+                    1.0
+                },
+                if config.variance_gamma.is_finite() {
+                    config.variance_gamma.max(0.0)
+                } else {
+                    1.0
+                },
             ],
             misc: [
                 DenoiseConfig::step(iteration) as f32,
-                config.variance_floor,
-                config.max_history,
+                if config.variance_floor.is_finite() {
+                    config.variance_floor.max(0.0)
+                } else {
+                    1e-5
+                },
+                if config.max_history.is_finite() {
+                    config.max_history.max(1.0)
+                } else {
+                    1.0
+                },
                 if history_valid {
                     if has_object_mv {
                         1.
@@ -684,10 +795,35 @@ impl DenoiseParams {
                     0.
                 },
             ],
-            frame: [params.jitter.0, params.jitter.1, params.frame as f32, 0.],
-            inv_view_projection: current_inv.to_cols_array_2d(),
-            prev_view_projection: crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp)
-                .to_cols_array_2d(),
+            frame: [
+                if params.jitter.0.is_finite() {
+                    params.jitter.0
+                } else {
+                    0.0
+                },
+                if params.jitter.1.is_finite() {
+                    params.jitter.1
+                } else {
+                    0.0
+                },
+                params.frame as f32,
+                0.,
+            ],
+            inv_view_projection: if current_inv.is_finite() {
+                current_inv
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            prev_view_projection: {
+                let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp);
+                if m.is_finite() {
+                    m
+                } else {
+                    glam::Mat4::IDENTITY
+                }
+            }
+            .to_cols_array_2d(),
         }
     }
 }
@@ -795,19 +931,32 @@ impl GbufPrepParams {
         let mut heights = [[0.0f32; 4]; 4];
         let count = water.len().min(16);
         for (i, w) in water.iter().take(count).enumerate() {
-            planes[i] = w.bounds;
-            heights[i / 4][i % 4] = w.height;
+            if w.bounds.iter().all(|v| v.is_finite()) && w.height.is_finite() {
+                planes[i] = w.bounds;
+                heights[i / 4][i % 4] = w.height;
+            }
         }
         Self {
-            inv_view_projection: params.inv_view_projection.to_cols_array_2d(),
-            eye: params.eye.extend(1.0).to_array(),
+            inv_view_projection: if params.inv_view_projection.is_finite() {
+                params.inv_view_projection
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            eye: if params.eye.is_finite() {
+                params.eye
+            } else {
+                glam::Vec3::ZERO
+            }
+            .extend(1.0)
+            .to_array(),
             extents: [
                 grid.0.max(1) as f32,
                 grid.1.max(1) as f32,
                 render.0.max(1) as f32,
                 render.1.max(1) as f32,
             ],
-            water_count: [count as f32, 0.0, 0.0, 0.0],
+            water_count: [count.min(16) as f32, 0.0, 0.0, 0.0],
             water_planes: planes,
             water_heights: heights,
         }
@@ -838,10 +987,10 @@ struct PrepParams {
 const WATER_HEIGHT_TOLERANCE: f32 = 0.25;
 
 fn reconstruct_pos(px: vec2<i32>, z: f32, render: vec2<f32>) -> vec3<f32> {
-    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / render;
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / max(render, vec2<f32>(1.0));
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let clip = prep.inv_vp * vec4<f32>(ndc, z, 1.0);
-    return clip.xyz / clip.w;
+    return clip.xyz / (max(abs(clip.w), 1e-6) * select(-1.0, 1.0, clip.w >= 0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -853,8 +1002,8 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let grid = prep.extents.xy;
     let render = prep.extents.zw;
-    let rmax = vec2<i32>(i32(render.x) - 1, i32(render.y) - 1);
-    let px = vec2<i32>(clamp((vec2<f32>(id.xy) + vec2<f32>(0.5)) / grid * render, vec2<f32>(0.0), render - vec2<f32>(1.0)));
+    let rmax = max(vec2<i32>(i32(render.x) - 1, i32(render.y) - 1), vec2<i32>(0));
+    let px = vec2<i32>(clamp((vec2<f32>(id.xy) + vec2<f32>(0.5)) / max(grid, vec2<f32>(1.0)) * render, vec2<f32>(0.0), max(render - vec2<f32>(1.0), vec2<f32>(0.0))));
 
     let z = textureLoad(src_depth, px, 0);
     let raster_rgb = textureLoad(src_raster, px, 0).rgb;
@@ -862,15 +1011,17 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
     if (z <= 1e-6) {
         textureStore(out_pos, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         textureStore(out_norm, vec2<i32>(id.xy), vec4<f32>(0.0, 1.0, 0.0, 1.0));
-        textureStore(out_raster, vec2<i32>(id.xy), vec4<f32>(raster_rgb, 1.0));
+        textureStore(out_raster, vec2<i32>(id.xy), vec4<f32>(max(raster_rgb, vec3<f32>(0.0)), 1.0));
         return;
     }
 
     let p = reconstruct_pos(px, z, render);
     // Boost #17: Reuse `dist` to compute `view_dir` (eliminates 1 sqrt per pixel).
     let to_p = p - prep.eye.xyz;
-    let dist = length(to_p);
-    let view_dir = to_p / max(dist, 1e-6);
+    let to_p2 = dot(to_p, to_p);
+    let inv_d = inverseSqrt(max(to_p2, 1e-12));
+    let dist = to_p2 * inv_d;
+    let view_dir = to_p * inv_d;
 
     let px_l = clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), rmax);
     let px_r = clamp(px + vec2<i32>(1, 0), vec2<i32>(0), rmax);
@@ -916,14 +1067,16 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
         has_y = true;
     }
 
-    let fallback_n = normalize(vec3<f32>(0.0, 0.6, 0.0) - view_dir * 0.8);
+    let fb_raw = vec3<f32>(0.0, 0.6, 0.0) - view_dir * 0.8;
+    let fb_l2 = dot(fb_raw, fb_raw);
+    let fallback_n = select(vec3<f32>(0.0, 1.0, 0.0), fb_raw * inverseSqrt(max(fb_l2, 1e-8)), fb_l2 > 1e-8);
     var n = fallback_n;
     if (has_x && has_y) {
         // Opt #20: Squared length check + inverseSqrt eliminates redundant sqrt in GBUF normal derivation.
         let raw_n = cross(dpdy, dpdx);
         let len2 = dot(raw_n, raw_n);
         if (len2 > 1e-12) {
-            n = raw_n * inverseSqrt(len2);
+            n = raw_n * inverseSqrt(max(len2, 1e-12));
             if (dot(n, view_dir) > 0.0) {
                 n = -n;
             }
@@ -960,8 +1113,6 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
     // Reflections are deliberately water-only. Do not infer reflectivity from
     // bright pixels, local contrast, material colour, or surface orientation:
     // those heuristics misclassify sunlit terrain and hill faces as white mirrors.
-    let is_water = roughness <= 0.12;
-
     textureStore(out_pos, vec2<i32>(id.xy), vec4<f32>(p, dist));
     textureStore(out_norm, vec2<i32>(id.xy), vec4<f32>(n, roughness));
     textureStore(out_raster, vec2<i32>(id.xy), vec4<f32>(raster_rgb, 0.0));
@@ -1092,8 +1243,8 @@ fn orthonormal_basis(n: vec3<f32>) -> mat3x3<f32> {
 }
 
 fn cosine_hemisphere(state: ptr<function, u32>, n: vec3<f32>) -> vec3<f32> {
-    let u1 = next_f32(state);
-    let r = sqrt(u1);
+    let u1 = saturate(next_f32(state));
+    let r = sqrt(max(u1, 0.0));
     let phi = next_f32(state) * 2.0 * PI;
     let x = r * cos(phi);
     let y = r * sin(phi);
@@ -1102,10 +1253,12 @@ fn cosine_hemisphere(state: ptr<function, u32>, n: vec3<f32>) -> vec3<f32> {
 }
 
 fn cone_direction(state: ptr<function, u32>, axis: vec3<f32>, radius: f32) -> vec3<f32> {
-    let r = sqrt(next_f32(state));
+    let r = sqrt(max(next_f32(state), 0.0));
     let phi = next_f32(state) * 2.0 * PI;
     let spread = r * tan(radius);
-    return normalize(axis + orthonormal_basis(axis) * vec3<f32>(cos(phi) * spread, sin(phi) * spread, 0.0));
+    let cd_raw = axis + orthonormal_basis(axis) * vec3<f32>(cos(phi) * spread, sin(phi) * spread, 0.0);
+    let cd_l2 = dot(cd_raw, cd_raw);
+    return select(axis, cd_raw * inverseSqrt(max(cd_l2, 1e-8)), cd_l2 > 1e-8);
 }
 
 fn safe_inv_dir(dir: vec3<f32>) -> vec3<f32> {
@@ -1136,7 +1289,7 @@ fn triangle_hit(tri: Tri, origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: 
     if (abs(det) < 1e-12) {
         return vec3<f32>(-1.0, 0.0, 0.0);
     }
-    let inv = 1.0 / det;
+    let inv = 1.0 / select(min(det, -1e-12), max(det, 1e-12), det >= 0.0);
     let tv = origin - a;
     let u = dot(tv, p) * inv;
     if (u < -1e-6 || u > 1.000001) {
@@ -1227,7 +1380,9 @@ fn closest_hit_impl(
         }
     }
     if (hit.index != 0xffffffffu) {
-        let geo = normalize(tris[hit.index].n.xyz);
+        let geo_raw = tris[hit.index].n.xyz;
+        let geo_l2 = dot(geo_raw, geo_raw);
+        let geo = select(vec3<f32>(0.0, 1.0, 0.0), geo_raw * inverseSqrt(max(geo_l2, 1e-12)), geo_l2 > 1e-12);
         hit.normal = select(-geo, geo, dot(geo, dir) <= 0.0);
     }
     return hit;
@@ -1252,10 +1407,10 @@ fn accept_opacity(tri_index: u32, bary: vec2<f32>, seed: u32) -> bool {
     let raw_lo = bitcast<u32>(tris[tri_index].c.w);
     let raw_hi = bitcast<u32>(tris[tri_index].n.w);
     if ((raw_lo | raw_hi) != 0u) {
-        let lo25 = unpack_alpha_mask25(tris[tri_index].c.w);
-        let hi24 = unpack_alpha_mask25(tris[tri_index].n.w);
-        let s = clamp(bary.x, 0.0, 1.0);
-        let t = clamp(bary.y / max(1.0 - s, 1e-4), 0.0, 1.0);
+        let lo25 = (raw_lo & 0x00ffffffu) | ((raw_lo >> 7u) & 0x01000000u);
+        let hi24 = (raw_hi & 0x00ffffffu) | ((raw_hi >> 7u) & 0x01000000u);
+        let s = saturate(bary.x);
+        let t = saturate(bary.y / max(1.0 - s, 1e-4));
         let ix = min(u32(s * 7.0), 6u);
         let iy = min(u32(t * 7.0), 6u);
         let bit = iy * 7u + ix;
@@ -1341,11 +1496,11 @@ fn luminance(c: vec3<f32>) -> f32 {
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let v = max(c, vec3<f32>(0.0));
-    return select(v / 12.92, pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v > vec3<f32>(0.04045));
+    return select(v / 12.92, pow(max((v + 0.055) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4)), v > vec3<f32>(0.04045));
 }
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let v = max(c, vec3<f32>(0.0));
-    return select(v * 12.92, 1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v > vec3<f32>(0.0031308));
+    return select(v * 12.92, 1.055 * pow(max(v, vec3<f32>(1e-7)), vec3<f32>(1.0 / 2.4)) - 0.055, v > vec3<f32>(0.0031308));
 }
 fn environment() -> vec3<f32> {
     if params.fog.y > params.fog.x {
@@ -1393,11 +1548,11 @@ fn point_light_falloff(dist: f32, radius: f32) -> f32 {
     if (radius <= 1e-4 || dist >= radius) {
         return 0.0;
     }
-    let ratio = dist / radius;
-    let s = max(1.0 - ratio, 0.0);
+    let inv_rad = 1.0 / max(radius, 1e-4);
+    let s = max(1.0 - dist * inv_rad, 0.0);
     let sw = s * s * (3.0 - 2.0 * s);
     let fade = sw * sw;
-    let norm_d = dist / max(radius * 0.28, 3.0);
+    let norm_d = dist * (1.0 / max(radius * 0.28, 3.0));
     return fade / (1.0 + norm_d * norm_d);
 }
 
@@ -1410,31 +1565,37 @@ fn sample_screen_radiance(world_pos: vec3<f32>, ray_t: f32) -> vec4<f32> {
     if (clip.w <= 1e-4) {
         return vec4<f32>(0.0);
     }
-    let ndc = clip.xyz / clip.w;
+    let ndc = clip.xyz / max(clip.w, 1e-5);
+    if (ndc.z < 0.0 || ndc.z > 1.0) {
+        return vec4<f32>(0.0);
+    }
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99) {
         return vec4<f32>(0.0);
     }
     let gdim = vec2<i32>(i32(params.extents.x), i32(params.extents.y));
-    let hp = clamp(vec2<i32>(uv * params.extents.xy), vec2<i32>(0), gdim - vec2<i32>(1));
+    let hp = clamp(vec2<i32>(uv * params.extents.xy), vec2<i32>(0), max(gdim - vec2<i32>(1), vec2<i32>(0)));
     let gpos = textureLoad(src_gbuf_pos, hp, 0);
     let separation = gpos.xyz - world_pos;
-    let tolerance = max(2.5, ray_t * 0.08);
-    if (gpos.w > 0.0 && dot(separation, separation) < tolerance * tolerance) {
-        let screen_dim = vec2<i32>(textureDimensions(src_screen_raster));
+    if (gpos.w > 0.0) {
+        let tolerance = max(2.5, ray_t * 0.08);
+        if (dot(separation, separation) < tolerance * tolerance) {
+        let screen_dim = max(vec2<i32>(textureDimensions(src_screen_raster)), vec2<i32>(1));
         let screen_px = clamp(
             vec2<i32>(uv * vec2<f32>(screen_dim)),
             vec2<i32>(0),
-            screen_dim - vec2<i32>(1),
+            max(screen_dim - vec2<i32>(1), vec2<i32>(0)),
         );
-        return vec4<f32>(textureLoad(src_screen_raster, screen_px, 0).rgb, 1.0);
+            return vec4<f32>(max(textureLoad(src_screen_raster, screen_px, 0).rgb, vec3<f32>(0.0)), 1.0);
+        }
     }
     return vec4<f32>(0.0);
 }
 
 // Phase 3: Sample the real rendered SkyGpu + CloudGpu 3x2 cubemap atlas.
 fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
-    let d = normalize(dir);
+    let dir_l2 = dot(dir, dir);
+    let d = select(vec3<f32>(0.0, 1.0, 0.0), dir * inverseSqrt(max(dir_l2, 1e-8)), dir_l2 > 1e-8);
     let ad = abs(d);
     var face = 0u;
     var uc = 0.0;
@@ -1453,19 +1614,21 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
         if (d.z >= 0.0) { face = 4u; uc =  d.x; vc = -d.y; }
         else            { face = 5u; uc = -d.x; vc = -d.y; }
     }
-    let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.002), vec2<f32>(0.998));
-    let dim = vec2<f32>(textureDimensions(src_sky_env));
-    let fw = dim.x / 3.0;
-    let fh = dim.y / 2.0;
+    let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
+    let dim = max(vec2<f32>(textureDimensions(src_sky_env)), vec2<f32>(1.0));
+    let fw = max(dim.x * (1.0 / 3.0), 1.0);
+    let fh = max(dim.y * 0.5, 1.0);
     let col = face % 3u;
     let row = face / 3u;
-    let fx = f32(col) * fw + fuv.x * (fw - 1.0);
-    let fy = f32(row) * fh + fuv.y * (fh - 1.0);
-    let x0 = i32(floor(fx));
-    let y0 = i32(floor(fy));
-    let x1 = min(x0 + 1, i32((col + 1u) * u32(fw)) - 1);
-    let y1 = min(y0 + 1, i32((row + 1u) * u32(fh)) - 1);
-    let frac_xy = vec2<f32>(fx - f32(x0), fy - f32(y0));
+    let fx = f32(col) * fw + fuv.x * max(fw - 1.0, 0.0);
+    let fy = f32(row) * fh + fuv.y * max(fh - 1.0, 0.0);
+    let x_max = max(min(i32(f32(col + 1u) * fw) - 1, i32(dim.x) - 1), 0);
+    let y_max = max(min(i32(f32(row + 1u) * fh) - 1, i32(dim.y) - 1), 0);
+    let x0 = clamp(i32(floor(fx)), 0, x_max);
+    let y0 = clamp(i32(floor(fy)), 0, y_max);
+    let x1 = clamp(x0 + 1, 0, x_max);
+    let y1 = clamp(y0 + 1, 0, y_max);
+    let frac_xy = clamp(vec2<f32>(fx - f32(x0), fy - f32(y0)), vec2<f32>(0.0), vec2<f32>(1.0));
     let c00 = textureLoad(src_sky_env, vec2<i32>(x0, y0), 0).rgb;
     let c10 = textureLoad(src_sky_env, vec2<i32>(x1, y0), 0).rgb;
     let c01 = textureLoad(src_sky_env, vec2<i32>(x0, y1), 0).rgb;
@@ -1488,14 +1651,14 @@ fn sample_terrain_albedo(world_pos: vec3<f32>, fallback: vec3<f32>) -> vec3<f32>
     if (u < 0.005 || u > 0.995 || v < 0.005 || v > 0.995) {
         return fallback;
     }
-    let dim = textureDimensions(src_terrain_map);
-    let fx = u * f32(dim.x - 1u);
-    let fy = v * f32(dim.y - 1u);
-    let x0 = i32(floor(fx));
-    let y0 = i32(floor(fy));
-    let x1 = min(x0 + 1, i32(dim.x) - 1);
-    let y1 = min(y0 + 1, i32(dim.y) - 1);
-    let fr = vec2<f32>(fx - f32(x0), fy - f32(y0));
+    let dim = max(textureDimensions(src_terrain_map), vec2<u32>(1u));
+    let fx = saturate(u) * f32(dim.x - 1u);
+    let fy = saturate(v) * f32(dim.y - 1u);
+    let x0 = clamp(i32(floor(fx)), 0, i32(dim.x) - 1);
+    let y0 = clamp(i32(floor(fy)), 0, i32(dim.y) - 1);
+    let x1 = clamp(x0 + 1, 0, i32(dim.x) - 1);
+    let y1 = clamp(y0 + 1, 0, i32(dim.y) - 1);
+    let fr = clamp(vec2<f32>(fx - f32(x0), fy - f32(y0)), vec2<f32>(0.0), vec2<f32>(1.0));
     let c00 = textureLoad(src_terrain_map, vec2<i32>(x0, y0), 0).rgb;
     let c10 = textureLoad(src_terrain_map, vec2<i32>(x1, y0), 0).rgb;
     let c01 = textureLoad(src_terrain_map, vec2<i32>(x0, y1), 0).rgb;
@@ -1517,7 +1680,9 @@ fn ggx_sample(normal: vec3<f32>, roughness: f32, u1: f32, u2: f32) -> vec3<f32> 
     let cos_theta = sqrt(max((1.0 - u2) / (1.0 + (a2 - 1.0) * u2), 0.0));
     let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
     let local_h = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
-    return normalize(orthonormal_basis(normal) * local_h);
+    let ggx_raw = orthonormal_basis(normal) * local_h;
+    let ggx_l2 = dot(ggx_raw, ggx_raw);
+    return select(normal, ggx_raw * inverseSqrt(max(ggx_l2, 1e-12)), ggx_l2 > 1e-12);
 }
 
 const RC_MASK: u32 = 65535u;
@@ -1526,7 +1691,7 @@ const RC_MASK: u32 = 65535u;
 // normal direction, and near/far cache scale all contribute to the key.
 fn rc_slot(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32) -> u32 {
     let cell_size = select(12.0, 4.0, cam_dist < 64.0);
-    let cell = vec3<i32>(floor(world_pos / cell_size));
+    let cell = vec3<i32>(floor(world_pos / max(cell_size, 1e-4)));
     let an = abs(normal);
     var ndir = 0u;
     if (an.x >= an.y && an.x >= an.z) {
@@ -1564,18 +1729,20 @@ fn detail_offscreen_albedo(hit_pos: vec3<f32>, hit_normal: vec3<f32>, base_albed
         let fc = vec3<i32>(floor(hit_pos * 1.4));
         var h = bitcast<u32>(fc.x) * 374761393u ^ bitcast<u32>(fc.y) * 668265263u ^ bitcast<u32>(fc.z) * 2147483647u;
         h = h ^ (h >> 15u);
-        let v = 0.85 + 0.30 * (f32(h & 0xffu) / 255.0);
+        let v = 0.85 + f32(h & 0xffu) * 0.0011764706;
         return clamp(base_albedo * v, vec3<f32>(0.02), vec3<f32>(0.95));
     }
     if (an.y < 0.55) {
         let horiz = select(hit_pos.x, hit_pos.z, an.x > an.z);
-        let row = floor(hit_pos.y * 1.25);
-        let col = floor(horiz * 0.75 + fract(row * 0.5) * 0.5);
-        let local_uv = vec2<f32>(fract(horiz * 0.75 + fract(row * 0.5) * 0.5), fract(hit_pos.y * 1.25));
+        let ry = hit_pos.y * 1.25;
+        let row = floor(ry);
+        let cx = horiz * 0.75 + fract(row * 0.5) * 0.5;
+        let col = floor(cx);
+        let local_uv = vec2<f32>(fract(cx), fract(ry));
         let mortar = select(1.0, 0.82, local_uv.x < 0.06 || local_uv.y < 0.08);
         var bh = bitcast<u32>(i32(col)) * 73856093u ^ bitcast<u32>(i32(row)) * 19349663u;
         bh = bh ^ (bh >> 13u);
-        let tone = 0.88 + 0.24 * (f32(bh & 0xffu) / 255.0);
+        let tone = 0.88 + f32(bh & 0xffu) * 0.00094117647;
         return clamp(base_albedo * (mortar * tone), vec3<f32>(0.02), vec3<f32>(0.95));
     }
     if (an.y < 0.94) {
@@ -1585,13 +1752,14 @@ fn detail_offscreen_albedo(hit_pos: vec3<f32>, hit_normal: vec3<f32>, base_albed
     let sc = vec2<i32>(floor(hit_pos.xz * 0.5));
     var sh = bitcast<u32>(sc.x) * 73856093u ^ bitcast<u32>(sc.y) * 83492791u;
     sh = sh ^ (sh >> 14u);
-    let slab = 0.91 + 0.18 * (f32(sh & 0xffu) / 255.0);
+    let slab = 0.91 + f32(sh & 0xffu) * 0.00070588235;
     return clamp(base_albedo * slab, vec3<f32>(0.02), vec3<f32>(0.95));
 }
 
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
-    let g2 = g * g;
-    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
+    let gg = clamp(g, -0.95, 0.95);
+    let g2 = gg * gg;
+    let denom = max(1.0 + g2 - 2.0 * gg * clamp(cos_theta, -1.0, 1.0), 0.05);
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
@@ -1641,19 +1809,21 @@ fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32,
                     if (ci.w < 0.05) {
                         continue;
                     }
-                    let u = clamp(d2 / max(r2_out, 0.1), 0.0, 1.0);
+                    let u = saturate(d2 / max(r2_out, 0.1));
                     let win = 1.0 - u;
-                    let orb = (win * win * win) * exp(-u * 3.5) / (1.0 + t_proj * 0.014);
+                    let orb = (win * win * win) * exp2(clamp(u, 0.0, 12.0) * -5.0494326) / (1.0 + max(t_proj, 0.0) * 0.014);
                     glow_sum = glow_sum + ci.rgb * (ci.w * orb * 0.28);
                 }
             }
         } else {
-            let left = node_index + 1u;
-            let right = u32(node_max.w);
-            stack[stack_len] = right;
-            stack_len = stack_len + 1u;
-            stack[stack_len] = left;
-            stack_len = stack_len + 1u;
+            if (stack_len + 2u <= 8u) {
+                let left = node_index + 1u;
+                let right = u32(node_max.w);
+                stack[stack_len] = right;
+                stack_len = stack_len + 1u;
+                stack[stack_len] = left;
+                stack_len = stack_len + 1u;
+            }
         }
     }
     return min(glow_sum, vec3<f32>(2.2));
@@ -1664,22 +1834,22 @@ fn trace_contact_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>, cam_dist: f32,
     if (cam_dist > 42.0) {
         return 1.0;
     }
-    let max_reach = mix(1.35, 0.55, clamp(cam_dist / 42.0, 0.0, 1.0));
+    let max_reach = mix(1.35, 0.55, saturate(cam_dist / 42.0));
     var occ = 0.0;
     let gdim = vec2<i32>(i32(params.extents.x), i32(params.extents.y));
     for (var ci = 0u; ci < 4u; ci = ci + 1u) {
-        let t_c = ((f32(ci) + 0.35 + 0.55 * jitter) / 4.0) * max_reach;
+        let t_c = (f32(ci) + 0.35 + 0.55 * jitter) * (0.25 * max_reach);
         let p_c = world_pos + sun_dir * t_c;
         let clip = params.vp * vec4<f32>(p_c, 1.0);
         if (clip.w <= 1e-4) {
             continue;
         }
-        let ndc = clip.xy / clip.w;
+        let ndc = clip.xy / max(clip.w, 1e-5);
         let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         if (uv.x < 0.005 || uv.x > 0.995 || uv.y < 0.005 || uv.y > 0.995) {
             continue;
         }
-        let hp = clamp(vec2<i32>(uv * params.extents.xy), vec2<i32>(0), gdim - vec2<i32>(1));
+        let hp = clamp(vec2<i32>(uv * params.extents.xy), vec2<i32>(0), max(gdim - vec2<i32>(1), vec2<i32>(0)));
         let gpos = textureLoad(src_gbuf_pos, hp, 0);
         if (gpos.w <= 0.0) {
             continue;
@@ -1705,7 +1875,7 @@ fn kind_colour(kind: f32) -> vec3<f32> {
 fn adaptive_ray_samples(pixel: vec2<i32>, dist: f32, normal: vec3<f32>, roughness: f32, is_water: bool, base: u32) -> u32 {
     let maximum = clamp(u32(params.restir.y), base, 8u);
     if (maximum <= base || is_water) { return base; }
-    let dimensions = vec2<i32>(textureDimensions(src_gbuf_pos));
+    let dimensions = max(vec2<i32>(textureDimensions(src_gbuf_pos)), vec2<i32>(1));
     let centre_luma = luminance(textureLoad(src_gbuf_raster, pixel, 0).rgb);
     var normal_edge = 0.0;
     var depth_edge = 0.0;
@@ -1715,14 +1885,15 @@ fn adaptive_ray_samples(pixel: vec2<i32>, dist: f32, normal: vec3<f32>, roughnes
         if (i == 1u) { offset = vec2<i32>(-1, 0); }
         if (i == 2u) { offset = vec2<i32>(0, 1); }
         if (i == 3u) { offset = vec2<i32>(0, -1); }
-        let q = clamp(pixel + offset, vec2<i32>(0), dimensions - vec2<i32>(1));
+        let q = clamp(pixel + offset, vec2<i32>(0), max(dimensions - vec2<i32>(1), vec2<i32>(0)));
         let neighbour_pos = textureLoad(src_gbuf_pos, q, 0);
         if (neighbour_pos.w <= 0.0) {
             depth_edge = max(depth_edge, 1.0);
             continue;
         }
         let neighbour_raw_n = textureLoad(src_gbuf_norm, q, 0).xyz;
-        let neighbour_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(neighbour_raw_n), length(neighbour_raw_n) > 1e-4);
+        let nn2 = dot(neighbour_raw_n, neighbour_raw_n);
+        let neighbour_n = select(vec3<f32>(0.0, 1.0, 0.0), neighbour_raw_n * inverseSqrt(max(nn2, 1e-8)), nn2 > 1e-8);
         normal_edge = max(normal_edge, 1.0 - clamp(dot(normal, neighbour_n), -1.0, 1.0));
         depth_edge = max(depth_edge, abs(neighbour_pos.w - dist) / max(dist, 1.0));
         let neighbour_luma = luminance(textureLoad(src_gbuf_raster, q, 0).rgb);
@@ -1730,14 +1901,14 @@ fn adaptive_ray_samples(pixel: vec2<i32>, dist: f32, normal: vec3<f32>, roughnes
     }
     var complexity = max(normal_edge * 2.0, max(depth_edge * 5.0, colour_edge * 2.0));
     complexity = max(complexity, (1.0 - smoothstep(0.0, 320.0, dist)) * 0.20);
-    complexity = max(complexity, clamp((0.36 - roughness) / 0.36, 0.0, 1.0) * 0.20);
+    complexity = max(complexity, saturate((0.36 - roughness) / 0.36) * 0.20);
     let gi_enabled = (u32(round(params.effects.y)) & 16u) != 0u
         && params.frame.z >= 1.0
         && params.tuning.w > 0.0;
     if (gi_enabled) {
         complexity = max(complexity, (1.0 - smoothstep(40.0, 220.0, dist)) * 0.50);
     }
-    let extra = u32(ceil(clamp(complexity, 0.0, 1.0) * f32(maximum - base)));
+    let extra = u32(ceil(saturate(complexity) * f32(maximum - base)));
     return clamp(base + extra, base, maximum);
 }
 
@@ -1796,24 +1967,33 @@ fn restir_reuse_one(
 ) {
     if (source.sample_pos_weight.w <= 0.0 || source.radiance_m.w <= 0.0 || source.receiver_pos_target.w <= 1e-5) { return; }
     let receiver_delta = source.receiver_pos_target.xyz - receiver_pos;
+    let rn2 = dot(receiver_normal, receiver_normal);
+    if (rn2 <= 1e-8) { return; }
     let receiver_plane = dot(receiver_delta, receiver_normal);
     let plane_error = abs(receiver_plane);
-    let lateral = length(receiver_delta - receiver_normal * receiver_plane);
+    let lateral_vec = receiver_delta - receiver_normal * receiver_plane;
     let max_lateral = select(max(0.25, camera_distance * 0.003), max(1.25, camera_distance * 0.012), spatial);
     let max_plane = select(max(0.08, camera_distance * 0.001), max(0.16, camera_distance * 0.003), spatial);
-    let normal_match = dot(normalize(source.receiver_normal_flags.xyz), receiver_normal);
-    if (normal_match < 0.90 || plane_error > max_plane || lateral > max_lateral) { return; }
+    let sn = source.receiver_normal_flags.xyz;
+    let sn2 = dot(sn, sn);
+    if (sn2 <= 1e-8) { return; }
+    let normal_match = dot(sn * inverseSqrt(max(sn2, 1e-8)), receiver_normal);
+    if (normal_match < 0.90 || plane_error > max_plane || dot(lateral_vec, lateral_vec) > max_lateral * max_lateral) { return; }
 
     let is_sky = source.receiver_normal_flags.w < 0.0;
     var direction = vec3<f32>(0.0, 1.0, 0.0);
     var sample_distance = 0.0;
     if (is_sky) {
-        direction = normalize(source.sample_pos_weight.xyz);
+        let sd2 = dot(source.sample_pos_weight.xyz, source.sample_pos_weight.xyz);
+        if (sd2 <= 1e-8) { return; }
+        direction = source.sample_pos_weight.xyz * inverseSqrt(max(sd2, 1e-8));
     } else {
         let to_sample = source.sample_pos_weight.xyz - receiver_pos;
-        sample_distance = length(to_sample);
-        if (sample_distance <= bias) { return; }
-        direction = to_sample / sample_distance;
+        let td2 = dot(to_sample, to_sample);
+        if (td2 <= bias * bias) { return; }
+        let inv_td = inverseSqrt(max(td2, 1e-8));
+        sample_distance = td2 * inv_td;
+        direction = to_sample * inv_td;
     }
     let cosine = max(dot(receiver_normal, direction), 0.0);
     if (cosine <= 0.01) { return; }
@@ -1856,12 +2036,13 @@ fn restir_reuse_history(
     // previous VP directly to large world coordinates loses precision as the
     // camera turns or moves far from the world origin.
     let current_clip = params.vp * vec4<f32>(point, 1.0);
+    if (current_clip.w <= 1e-5) { return; }
     let clip = params.restir_prev_clip_from_current * current_clip;
     if (clip.w <= 1e-5) { return; }
-    let ndc = clip.xy / clip.w;
+    let ndc = clip.xy / max(clip.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) { return; }
-    let previous_pixel = vec2<i32>(uv * vec2<f32>(extent));
+    let previous_pixel = clamp(vec2<i32>(uv * vec2<f32>(extent)), vec2<i32>(0), vec2<i32>(extent) - vec2<i32>(1));
     let reprojection_delta = vec2<f32>(previous_pixel) - vec2<f32>(pixel);
     if dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS {
         return;
@@ -1922,11 +2103,11 @@ fn dlss_material_guide(
             base_albedo = sample_terrain_albedo(point, base_albedo);
         }
         base_albedo = clamp(base_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
-        let metallic = clamp(material.surface.y, 0.0, 1.0);
+        let metallic = saturate(material.surface.y);
         let diffuse = base_albedo * (1.0 - metallic);
         let f0 = mix(vec3<f32>(0.04), base_albedo, metallic);
         let specular_f0 = dot(f0, vec3<f32>(0.2126, 0.7152, 0.0722));
-        return vec4<f32>(diffuse, clamp(specular_f0, 0.0, 1.0));
+        return vec4<f32>(diffuse, saturate(specular_f0));
     }
     return vec4<f32>(0.5, 0.5, 0.5, 0.04);
 }
@@ -1961,11 +2142,14 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let point = pos_d.xyz;
     let norm_r = textureLoad(src_gbuf_norm, ip, 0);
     let raw_n = norm_r.xyz;
-    let base_normal = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_n), length(raw_n) > 1e-4);
+    let rn2 = dot(raw_n, raw_n);
+    let base_normal = select(vec3<f32>(0.0, 1.0, 0.0), raw_n * inverseSqrt(max(rn2, 1e-8)), rn2 > 1e-8);
     let roughness = clamp(norm_r.w, 0.04, 1.0);
     let raster_rgba = textureLoad(src_gbuf_raster, ip, 0);
     let raster_rgb = raster_rgba.rgb;
-    let view_dir = normalize(point - params.eye.xyz);
+    let view_delta = point - params.eye.xyz;
+    let view_l2 = dot(view_delta, view_delta);
+    let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), view_delta * inverseSqrt(max(view_l2, 1e-8)), view_l2 > 1e-8);
     let is_water = roughness <= 0.12;
     // Orient the flat water plane toward the camera; below the surface the
     // legacy G-buffer normal can still point +Y, placing the RT ray origin
@@ -1997,7 +2181,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let steepness = select(1.0 - clamp(normal.y, 0.0, 1.0), 0.0, is_water);
+    let steepness = select(1.0 - saturate(normal.y), 0.0, is_water);
     let slope_bias = steepness * (0.75 + dist * 0.0065);
     let bias = max(params.effects.z, max(0.18, dist * 0.0035)) + slope_bias;
     let ray_origin = point + normal * bias + vec3<f32>(0.0, 1.0, 0.0) * (steepness * 0.55) - view_dir * (bias * 0.35);
@@ -2010,9 +2194,10 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let fog_end = params.fog.y;
     // Match D3D table fog: distance is view-space Z (clip.w), not the
     // longer Euclidean ray length at the edges of a wide field of view.
-    let fog_view_z = max((params.vp * vec4<f32>(point, 1.0)).w, 0.0);
     if (fog_end > fog_start && fog_start >= 0.0) {
-        fog_t = clamp((fog_view_z - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+        let vp_w_row = vec4<f32>(params.vp[0].w, params.vp[1].w, params.vp[2].w, params.vp[3].w);
+        let fog_view_z = max(dot(vp_w_row, vec4<f32>(point, 1.0)), 0.0);
+        fog_t = saturate((fog_view_z - fog_start) / (fog_end - fog_start));
     }
 
     let debug_mode_early = u32(round(params.counts.w));
@@ -2046,15 +2231,18 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let ao_radius = clamp(params.fog.z, 2.0, 6.0);
     let ao_samples = select(select(1u, 2u, dist < 140.0), 3u, dist < 48.0);
-    let ao_fade = 1.0 - clamp((dist - 200.0) / 40.0, 0.0, 1.0);
+    let ao_fade = 1.0 - saturate((dist - 200.0) / 40.0);
     let ign_v = ign(id.xy, u32(params.frame.x));
     let rot_angle = ign_v * (2.0 * PI);
     let onb = orthonormal_basis(normal);
     let sun_onb = orthonormal_basis(params.sun_dir.xyz);
+    let sun_h_raw = vec3<f32>(params.sun_dir.x, 0.0, params.sun_dir.z) + vec3<f32>(1e-5, 0.0, 0.0);
+    let sun_h_l2 = dot(sun_h_raw, sun_h_raw);
+    let sun_horiz_dir = select(vec3<f32>(1.0, 0.0, 0.0), sun_h_raw * inverseSqrt(max(sun_h_l2, 1e-10)), sun_h_l2 > 1e-10);
     let spread_tan = select(0.0, tan(params.lens.z), params.lens.z > 1e-4);
     let sun_luma = luminance(params.sun_colour.xyz);
     let sun_strength = smoothstep(0.28, 0.48, sun_luma);
-    let gi_fade = 1.0 - clamp((dist - 220.0) / 180.0, 0.0, 1.0);
+    let gi_fade = 1.0 - saturate((dist - 220.0) / 180.0);
 
     for (var s = 0u; s < samples; s = s + 1u) {
         // Feature #7 (Contact-Hardening Soft Shadows / PCSS) + Feature #4 (Foliage Transmission)
@@ -2063,7 +2251,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         if (bits_shadows && !is_water && n_dot_l > 0.02 && fog_t < 0.96) {
             let sun_taps = select(1u, 2u, spread_tan > 0.0 && dist < 140.0);
             var h0 = closest_hit(ray_origin, params.sun_dir.xyz, shadow_t_min, params.lens.y);
-            let terrain_self_skip = select(2.5 + steepness * 14.0 + dist * 0.025, 0.0, is_water);
+            let terrain_self_skip = 2.5 + steepness * 14.0 + dist * 0.025;
             if (h0.index != 0xffffffffu && terrain_self_skip > 0.0 && h0.t < terrain_self_skip) {
                 let hk = tris[h0.index].a.w;
                 if (hk > 1.5 && hk < 2.5 && h0.t + 0.65 < params.lens.y) {
@@ -2075,10 +2263,10 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 hit0 = occluded(ray_origin, params.sun_dir.xyz, shadow_t_min, params.lens.y, state);
             }
             var vis_sum = select(1.0, 0.0, hit0);
-            if (hit0 && h0.index != 0xffffffffu) {
+            if (hit0) {
                 let m0 = material_of(h0.index);
                 if (m0.surface.w < 0.96) {
-                    let tr = clamp((1.0 - m0.surface.w) * 0.42 + 0.10, 0.0, 1.0);
+                    let tr = saturate((1.0 - m0.surface.w) * 0.42 + 0.10);
                     trans_tint = trans_tint + clamp(m0.albedo.rgb, vec3<f32>(0.10), vec3<f32>(0.95)) * tr;
                 }
             }
@@ -2086,13 +2274,16 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let pcss_scale = select(0.75, clamp(h0.t / 18.0, 0.14, 1.45), hit0);
                 let r = sqrt(0.75) * spread_tan * pcss_scale;
                 let theta = 2.39996323 + rot_angle + f32(s) * 1.6180339;
-                let shadow_dir1 = normalize(params.sun_dir.xyz + sun_onb * vec3<f32>(cos(theta) * r, sin(theta) * r, 0.0));
+                let sd1_raw = params.sun_dir.xyz + sun_onb * vec3<f32>(cos(theta) * r, sin(theta) * r, 0.0);
+                let sd1_l2 = dot(sd1_raw, sd1_raw);
+                let shadow_dir1 = select(params.sun_dir.xyz, sd1_raw * inverseSqrt(max(sd1_l2, 1e-8)), sd1_l2 > 1e-8);
                 if (!occluded(ray_origin, shadow_dir1, shadow_t_min, params.lens.y, state ^ 1u)) {
                     vis_sum = vis_sum + 1.0;
                 }
             }
-            shadow = vis_sum / f32(sun_taps);
-            trans_tint = trans_tint / f32(sun_taps);
+            let inv_sun_taps = 1.0 / max(f32(sun_taps), 1.0);
+            shadow = vis_sum * inv_sun_taps;
+            trans_tint = trans_tint * inv_sun_taps;
             // Enhancement #10: Foliage canopy depth & warm sun-dapple contrast.
             if (dot(trans_tint, vec3<f32>(1.0)) > 1e-4) {
                 trans_tint = trans_tint * vec3<f32>(1.06, 1.10, 0.90);
@@ -2105,7 +2296,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
             // Enhancement #4: High-precision micro-contact shadows for fine grounding.
-            if (bits_contact_shadows && !is_water && shadow > 0.05 && dist < 42.0) {
+            if (bits_contact_shadows && shadow > 0.05 && dist < 42.0) {
                 shadow = shadow * trace_contact_shadow(point, params.sun_dir.xyz, dist, ign_v);
             }
         }
@@ -2118,22 +2309,23 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             var bent = vec3<f32>(0.0);
             let inv_ao_r = 1.0 / max(ao_radius, 0.5);
             for (var i = 0u; i < ao_samples; i = i + 1u) {
-                let u1 = (f32(i) + next_f32(&state)) / f32(ao_samples);
+                let u1 = saturate((f32(i) + next_f32(&state)) / max(f32(ao_samples), 1.0));
                 let phi = f32(i) * 2.39996323 + rot_angle + f32(s) * 0.7548776;
-                let r = sqrt(u1);
+                let r = sqrt(max(u1, 0.0));
                 let d = onb * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
                 let ao_hit = closest_hit(ray_origin, d, ao_t_min, ao_radius);
                 if (ao_hit.index != 0xffffffffu) {
-                    let t_norm = clamp(ao_hit.t * inv_ao_r, 0.0, 1.0);
+                    let t_norm = saturate(ao_hit.t * inv_ao_r);
                     let w_close = 1.0 - t_norm;
                     let contact_boost = select(1.0, 1.18, ao_hit.t < 1.8);
-                    occ_sum = occ_sum + clamp(w_close * sqrt(w_close) * contact_boost, 0.0, 1.0);
+                    occ_sum = occ_sum + saturate(w_close * sqrt(max(w_close, 0.0)) * contact_boost);
                 } else {
                     bent = bent + d;
                 }
             }
-            open = mix(1.0, 1.0 - clamp(occ_sum / f32(ao_samples), 0.0, 1.0), ao_fade);
-            accum_bent_n = accum_bent_n + select(normal, normalize(bent), dot(bent, bent) > 1e-4);
+            open = mix(1.0, 1.0 - saturate(occ_sum / f32(ao_samples)), ao_fade);
+            let bent2 = dot(bent, bent);
+            accum_bent_n = accum_bent_n + select(normal, bent * inverseSqrt(max(bent2, 1e-4)), bent2 > 1e-4);
         } else {
             accum_bent_n = accum_bent_n + normal;
         }
@@ -2146,16 +2338,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let refl_base_n = normal;
             // Water uses the exact planar normal so the reflected scene is stable.
             let h = refl_base_n;
-            var reflect_dir = reflect(view_dir, h);
-            if (dot(reflect_dir, refl_base_n) <= 0.0) {
-                reflect_dir = reflect(view_dir, refl_base_n);
-            }
+            let reflect_dir = reflect(view_dir, h);
             // Air/water dielectric normal-incidence reflectance (IOR 1.333).
             let f0 = select(0.04, 0.0204, is_water);
-            let m = 1.0 - clamp(dot(-view_dir, h), 0.0, 1.0);
+            let m = 1.0 - saturate(dot(-view_dir, h));
             let m2 = m * m;
             let native_min_reflect = clamp(
-                0.23 * max(params.eye.y - point.y, 0.0) / max(params.fog.w, 1e-6),
+                0.23 * max(params.eye.y - point.y, 0.0) * (1.0 / max(params.fog.w, 1e-6)),
                 0.11,
                 0.23,
             );
@@ -2174,7 +2363,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             if (rhit.index != 0xffffffffu) {
                 let hit_pos = ray_origin + reflect_dir * rhit.t;
                 let screen_col = sample_screen_radiance(hit_pos, rhit.t);
-                let screen_w = clamp(screen_col.a, 0.0, 1.0);
+                let screen_w = saturate(screen_col.a);
                 var lit = screen_col.rgb;
                 if (screen_w < 0.99) {
                     let rmaterial = material_of(rhit.index);
@@ -2231,10 +2420,10 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             gi_total_rays = gi_total_rays + 1.0;
 
             for (var bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                let u1 = next_f32(&state);
+                let u1 = saturate(next_f32(&state));
                 let phi = rot_angle + 1.0471975 + f32(s) * 2.39996323
                     + f32(bounce) * 1.9132 + next_f32(&state) * 0.65;
-                let r = sqrt(u1);
+                let r = sqrt(max(u1, 0.0));
                 let d = cur_onb * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
                 if (bounce == 0u) { gi_first_direction = d; }
                 let bhit = closest_hit(cur_origin, d, cur_bias, bounce_max_t);
@@ -2280,24 +2469,26 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                                 continue;
                             }
                             let d2 = dot(to_pl, to_pl);
-                            if (d2 <= 1e-4 || d2 >= pr.w * pr.w) {
+                            let r2 = pr.w * pr.w;
+                            if (d2 <= 1e-4 || d2 >= r2) {
                                 continue;
                             }
-                            let d_l = sqrt(d2);
+                            let inv_d = inverseSqrt(max(d2, 1e-4));
+                            let d_l = d2 * inv_d;
                             let att = point_light_falloff(d_l, pr.w);
                             let ci = params.point_lights_col_int[pli];
-                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.15);
+                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl * inv_d) * 2.15);
                         }
                         gi_pl_direct = min(gi_pl_direct, vec3<f32>(3.2));
                     }
                     let off_in = b_chroma * (
-                        params.sun_colour.xyz * (b_ndl * b_shadow * 2.40)
+                        params.sun_colour.xyz * ((b_ndl * 2.40) * b_shadow)
                         + gi_pl_direct
                         + params.ambient.xyz * (params.tuning.z * 0.22));
                     var incoming = off_in;
                     if (bounce == 0u && bhit.t < 28.0 && b_ndl > 0.04) {
                         let b_screen = sample_screen_radiance(bhit_world, bhit.t);
-                        let b_w = clamp(b_screen.a, 0.0, 1.0);
+                        let b_w = saturate(b_screen.a);
                         let on_in = b_screen.rgb * (b_ndl * b_shadow * 1.45 * sun_strength + 0.18 * day_gi_scale);
                         incoming = mix(off_in, on_in, b_w);
                     }
@@ -2314,7 +2505,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     // Same perceptually lifted bounce reflectance as the DXR
                     // path, so bounces above 2 keep real indirect energy.
                     let bounce_albedo = clamp(
-                        pow(max(b_chroma, vec3<f32>(0.02)), vec3<f32>(0.62)) * 0.88,
+                        sqrt(max(b_chroma, vec3<f32>(0.02))) * 0.90,
                         vec3<f32>(0.28),
                         vec3<f32>(0.88));
                     throughput = throughput * bounce_albedo;
@@ -2335,11 +2526,10 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let raw_sky = min(sample_sky_env(d), vec3<f32>(1.25));
                     var vivid_sky = raw_sky;
                     if (params.sun_dir.y > 0.01 && params.sun_dir.y < 0.42 && sun_strength > 0.05) {
-                        let golden_w = 1.0 - smoothstep(0.10, 0.42, params.sun_dir.y);
-                        let sun_align = dot(
-                            normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(1e-5, 0.0, 0.0)),
-                            normalize(vec3<f32>(params.sun_dir.x, 0.0, params.sun_dir.z) + vec3<f32>(1e-5, 0.0, 0.0)),
-                        );
+                        let golden_w = select(1.0 - smoothstep(0.10, 0.42, params.sun_dir.y), 1.0, params.sun_dir.y <= 0.10);
+                        let dh_raw = vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(1e-5, 0.0, 0.0);
+                        let dh_l2 = dot(dh_raw, dh_raw);
+                        let sun_align = select(0.0, dot(dh_raw * inverseSqrt(max(dh_l2, 1e-10)), sun_horiz_dir), dh_l2 > 1e-10);
                         let warm_cool = mix(vec3<f32>(0.76, 0.84, 1.22), vec3<f32>(1.26, 0.94, 0.68), sun_align * 0.5 + 0.5);
                         vivid_sky = vivid_sky * mix(vec3<f32>(1.0), warm_cool, golden_w * 0.55);
                     }
@@ -2353,7 +2543,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             if (params.restir.x > 0.5) {
                 let candidate_cosine = max(dot(normal, gi_first_direction), 0.001);
                 let candidate_target = max(luminance(gi_candidate) * candidate_cosine, 1e-5);
-                let candidate_weight = candidate_target / candidate_cosine;
+                let candidate_weight = candidate_target / max(candidate_cosine, 1e-5);
                 restir_update(
                     &restir_current, gi_first_position, gi_candidate,
                     candidate_weight, candidate_weight, 1.0, gi_first_is_sky,
@@ -2372,7 +2562,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         if (dot(avg_trans, vec3<f32>(1.0)) > 1e-4) {
             sss_light = sss_light + avg_trans * params.sun_colour.xyz * (n_dot_l * 0.55 * (1.0 - fog_t));
         }
-        let back_dot = clamp(dot(view_dir, params.sun_dir.xyz), 0.0, 1.0);
+        let back_dot = saturate(dot(view_dir, params.sun_dir.xyz));
         let is_foliage_col = (raster_rgb.g > raster_rgb.b * 1.10 && raster_rgb.g > 0.10)
             || (raster_rgb.r > raster_rgb.g * 1.15 && raster_rgb.b > raster_rgb.g * 1.02);
         if (is_foliage_col && back_dot > 0.35 && n_dot_l < 0.35) {
@@ -2428,12 +2618,14 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     }
                 }
             } else {
-                let left = node_index + 1u;
-                let right = u32(node_max.w);
-                near_stack[near_sp] = right;
-                near_sp = near_sp + 1u;
-                near_stack[near_sp] = left;
-                near_sp = near_sp + 1u;
+                if (near_sp + 2u <= 16u) {
+                    let left = node_index + 1u;
+                    let right = u32(node_max.w);
+                    near_stack[near_sp] = right;
+                    near_sp = near_sp + 1u;
+                    near_stack[near_sp] = left;
+                    near_sp = near_sp + 1u;
+                }
             }
         }
         var pl_normal = normal;
@@ -2449,22 +2641,22 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 );
                 var n_acc = normal * 0.65;
                 for (var oi = 0u; oi < 12u; oi = oi + 1u) {
-                    let npx = clamp(cpx + offs12[oi], vec2<i32>(0), gdim_pl - vec2<i32>(1));
+                    let npx = clamp(cpx + offs12[oi], vec2<i32>(0), max(gdim_pl - vec2<i32>(1), vec2<i32>(0)));
                     let nd = textureLoad(src_gbuf_pos, npx, 0).w;
                     if (nd > 0.0 && abs(nd - dist) < d_thresh) {
                         var nn = textureLoad(src_gbuf_norm, npx, 0).xyz;
-                        let nn_l = length(nn);
-                        if (nn_l > 1e-4) {
-                            nn = nn / nn_l;
+                        let nn_l2 = dot(nn, nn);
+                        if (nn_l2 > 1e-8) {
+                            nn = nn * inverseSqrt(max(nn_l2, 1e-8));
                             if (dot(normal, nn) > 0.36) {
                                 n_acc = n_acc + nn;
                             }
                         }
                     }
                 }
-                let acc_l = length(n_acc);
-                if (acc_l > 1e-4) {
-                    pl_normal = n_acc / acc_l;
+                let acc_l2 = dot(n_acc, n_acc);
+                if (acc_l2 > 1e-8) {
+                    pl_normal = n_acc * inverseSqrt(max(acc_l2, 1e-8));
                 }
             } else {
                 let d_thresh = max(0.80, dist * 0.026);
@@ -2474,22 +2666,22 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 );
                 var n_acc = normal * 1.25;
                 for (var oi = 0u; oi < 8u; oi = oi + 1u) {
-                    let npx = clamp(cpx + offs[oi], vec2<i32>(0), gdim_pl - vec2<i32>(1));
+                    let npx = clamp(cpx + offs[oi], vec2<i32>(0), max(gdim_pl - vec2<i32>(1), vec2<i32>(0)));
                     let nd = textureLoad(src_gbuf_pos, npx, 0).w;
                     if (nd > 0.0 && abs(nd - dist) < d_thresh) {
                         var nn = textureLoad(src_gbuf_norm, npx, 0).xyz;
-                        let nn_l = length(nn);
-                        if (nn_l > 1e-4) {
-                            nn = nn / nn_l;
+                        let nn_l2 = dot(nn, nn);
+                        if (nn_l2 > 1e-8) {
+                            nn = nn * inverseSqrt(max(nn_l2, 1e-8));
                             if (dot(normal, nn) > 0.56) {
                                 n_acc = n_acc + nn;
                             }
                         }
                     }
                 }
-                let acc_l = length(n_acc);
-                if (acc_l > 1e-4) {
-                    pl_normal = n_acc / acc_l;
+                let acc_l2 = dot(n_acc, n_acc);
+                if (acc_l2 > 1e-8) {
+                    pl_normal = n_acc * inverseSqrt(max(acc_l2, 1e-8));
                 }
             }
         }
@@ -2546,13 +2738,14 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     if (pl_d2 <= 1e-6 || pl_d2 >= pl_pr.w * pl_pr.w) {
                         continue;
                     }
-                    let pl_dist = sqrt(pl_d2);
-                    let l_dir = to_l / pl_dist;
+                    let inv_pl_d = inverseSqrt(max(pl_d2, 1e-6));
+                    let pl_dist = pl_d2 * inv_pl_d;
+                    let l_dir = to_l * inv_pl_d;
                     let raw_cos = dot(pl_normal, l_dir);
                     if (raw_cos <= -0.28) {
                         continue;
                     }
-                    let pl_ndl = clamp((raw_cos + 0.32) / 1.32, 0.0, 1.0);
+                    let pl_ndl = saturate((raw_cos + 0.32) / 1.32);
                     if (pl_ndl <= 0.001) {
                         continue;
                     }
@@ -2611,11 +2804,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let r_emit = clamp(pl_pr.w * 0.032, 0.16, 1.35);
                     let l_onb = orthonormal_basis(l_dir);
                     let ang = rot_angle + f32(ci) * 2.39996323;
-                    let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(next_f32(&state)));
+                    let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(max(next_f32(&state), 0.0)));
                     let j_vec = jitter_pt - ray_origin;
-                    let j_dist = length(j_vec);
+                    let j_d2 = dot(j_vec, j_vec);
+                    let inv_jd = inverseSqrt(max(j_d2, 1e-8));
+                    let j_dist = j_d2 * inv_jd;
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 17u))) {
+                    if (j_d2 > 1e-8 && j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec * inv_jd, bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 17u))) {
                         pl_vis = 0.0;
                     }
                 }
@@ -2647,11 +2842,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let r_emit = clamp(pl_pr.w * 0.032, 0.16, 1.35);
                     let l_onb = orthonormal_basis(l_dir);
                     let ang = rot_angle + f32(ri) * 2.39996323 + 1.1;
-                    let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(next_f32(&state)));
+                    let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(max(next_f32(&state), 0.0)));
                     let j_vec = jitter_pt - ray_origin;
-                    let j_dist = length(j_vec);
+                    let j_d2 = dot(j_vec, j_vec);
+                    let inv_jd = inverseSqrt(max(j_d2, 1e-8));
+                    let j_dist = j_d2 * inv_jd;
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 29u))) {
+                    if (j_d2 > 1e-8 && j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec * inv_jd, bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 29u))) {
                         pl_vis = 0.0;
                     }
                 }
@@ -2667,7 +2864,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         let pl_peak = max(point_lighting.r, max(point_lighting.g, point_lighting.b));
         if (pl_peak > 1.35) {
             let comp = 1.35 + (pl_peak - 1.35) / (1.0 + (pl_peak - 1.35) * 0.65);
-            point_lighting = point_lighting * (comp / pl_peak);
+            point_lighting = point_lighting * (comp / max(pl_peak, 1e-5));
         }
         point_lighting = min(point_lighting * (1.0 - fog_t), vec3<f32>(2.8));
         if (bits_gi && dist > 8.5 && luminance(point_lighting) > 0.08 && ((id.x + id.y + u32(params.frame.x)) & 7u) == 0u) {
@@ -2683,15 +2880,12 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             id.xy, extent, previous_base, &state
         );
         let selected_sky = restir_current.receiver_normal_flags.w < 0.0;
-        var selected_dir = vec3<f32>(0.0, 1.0, 0.0);
-        if (selected_sky) {
-            selected_dir = normalize(restir_current.sample_pos_weight.xyz);
-        } else {
-            selected_dir = normalize(restir_current.sample_pos_weight.xyz - point);
-        }
+        let sd_vec = select(restir_current.sample_pos_weight.xyz - point, restir_current.sample_pos_weight.xyz, selected_sky);
+        let sd_l2 = dot(sd_vec, sd_vec);
+        let selected_dir = select(vec3<f32>(0.0, 1.0, 0.0), sd_vec * inverseSqrt(max(sd_l2, 1e-8)), sd_l2 > 1e-8);
         let selected_cosine = max(dot(normal, selected_dir), 0.0);
         let selected_target = luminance(restir_current.radiance_m.xyz) * selected_cosine;
-        if (restir_current.radiance_m.w > 0.0 && selected_target > 1e-5) {
+        if (restir_current.radiance_m.w > 0.0 && sd_l2 > 1e-8 && selected_target > 1e-5) {
             let normalisation = restir_current.sample_pos_weight.w
                 / max(restir_current.radiance_m.w * selected_target, 1e-5);
             // The path sample stores the cosine-weighted Monte Carlo estimate
@@ -2708,11 +2902,12 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         restir_clear(reservoir_index);
     }
 
-    let inv = 1.0 / f32(samples);
+    let inv = 1.0 / max(f32(samples), 1.0);
     let avg_shadow = accum_shadow * inv;
     let avg_open = accum_open * inv;
     let avg_refl = accum_reflection * inv + point_light_halos;
-    let bent_normal = select(normal, normalize(accum_bent_n), dot(accum_bent_n, accum_bent_n) > 1e-4);
+    let bn2 = dot(accum_bent_n, accum_bent_n);
+    let bent_normal = select(normal, accum_bent_n * inverseSqrt(max(bn2, 1e-8)), bn2 > 1e-4);
     let avg_refl_dist = accum_refl_dist * inv;
     var avg_gi = accum_gi * inv + sss_light;
 
@@ -2721,8 +2916,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let walker_ground_receiver = point.y < walker_center_y && normal.y > 0.55;
     if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && (!is_walker_surface(point) || walker_ground_receiver)) {
         let night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
-        let sky_up = clamp(bent_normal.y * 0.65 + 0.35, 0.0, 1.0);
-        let moon_align = clamp(dot(bent_normal, params.sun_dir.xyz), 0.0, 1.0) * 0.55 + 0.45;
+        let sky_up = saturate(bent_normal.y * 0.65 + 0.35);
+        let moon_align = saturate(dot(bent_normal, params.sun_dir.xyz)) * 0.55 + 0.45;
         let night_sky = min(sample_sky_env(bent_normal), vec3<f32>(0.45, 0.55, 0.75));
         let moon_bounce = mix(vec3<f32>(0.035, 0.055, 0.105), night_sky * 0.35 + vec3<f32>(0.03, 0.05, 0.09), 0.5);
         let open_gate = avg_open * avg_open;
@@ -2735,7 +2930,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         if (precip_luma > 0.45 && abs(normal.y) < 0.75) {
             let p_vis = select(1.0, avg_shadow, bits_shadows);
             let pl_glow = point_lighting * 0.45;
-            avg_gi = avg_gi + (params.sun_colour.xyz * (p_vis * sun_strength * 0.14) + pl_glow) * (1.0 - clamp(dist / 80.0, 0.0, 1.0));
+            avg_gi = avg_gi + (params.sun_colour.xyz * (p_vis * sun_strength * 0.14) + pl_glow) * (1.0 - saturate(dist / 80.0));
         }
     }
 
@@ -2744,14 +2939,14 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (layered) {
         let sun_e = max(luminance(params.sun_colour.xyz), 0.0) * n_dot_l;
         let amb_e = max(luminance(params.ambient.xyz) * params.tuning.z, 0.005);
-        let sun_f = clamp(sun_e / max(sun_e + amb_e, 1e-4), 0.0, 1.0);
+        let sun_f = saturate(sun_e / max(sun_e + amb_e, 1e-4));
         let amb_f = 1.0 - sun_f;
         let amb_base = max(amb_f, mix(0.32, 0.42, sun_strength));
         let sun_base = 1.0 - amb_base;
         let v_sun = select(1.0, avg_shadow, bits_shadows);
         // Enhancement #7 & #16: Bent-normal sky alignment + deep interior sky-portal falloff.
         let sky_portal_vis = select(1.0, mix(0.76, 1.0, gi_sky_hits / max(gi_total_rays, 1.0)), gi_total_rays > 0.5);
-        let bent_sky = mix(0.92, 1.0, clamp(bent_normal.y * 0.5 + 0.5, 0.0, 1.0));
+        let bent_sky = mix(0.92, 1.0, saturate(bent_normal.y * 0.5 + 0.5));
         let v_ao = select(1.0, avg_open * bent_sky * sky_portal_vis, bits_ao);
         let gi_active = bits_gi && !is_water && max_bounces >= 1u && params.tuning.w > 0.0 && gi_fade > 0.01;
         let amb_keep = select(1.0, mix(1.0, 0.30, gi_fade), gi_active);
@@ -2795,7 +2990,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         out_lf = 1.0;
         store_refl = vec3<f32>(0.0);
     } else if (debug_mode == 6u) {
-        out_rgb = pl_debug_lit * 2.0 + vec3<f32>(0.55, 0.04, 0.14) * clamp(pl_debug_shadow * 2.5, 0.0, 1.0);
+        out_rgb = pl_debug_lit * 2.0 + vec3<f32>(0.55, 0.04, 0.14) * saturate(pl_debug_shadow * 2.5);
         out_lf = 1.0;
         store_refl = vec3<f32>(0.0);
     } else if (debug_mode == 7u) {
@@ -2826,7 +3021,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     } else if (debug_mode == 9u) {
         let sun_e = max(luminance(params.sun_colour.xyz), 0.0) * n_dot_l;
         let amb_e = max(luminance(params.ambient.xyz) * params.tuning.z, 0.05);
-        let sun_f = clamp(sun_e / max(sun_e + amb_e, 1e-4), 0.0, 1.0);
+        let sun_f = saturate(sun_e / max(sun_e + amb_e, 1e-4));
         out_rgb = vec3<f32>(sun_f, avg_shadow, sun_f * avg_shadow);
         out_lf = 1.0;
         store_refl = vec3<f32>(0.0);
@@ -2844,16 +3039,10 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let raw_lo = bitcast<u32>(tris[ph.index].c.w);
             let raw_hi = bitcast<u32>(tris[ph.index].n.w);
             if ((raw_lo | raw_hi) != 0u) {
-                let lo25 = unpack_alpha_mask25(tris[ph.index].c.w);
-                let hi24 = unpack_alpha_mask25(tris[ph.index].n.w);
-                var total_bits = 0u;
-                for (var b = 0u; b < 25u; b = b + 1u) {
-                    total_bits = total_bits + ((lo25 >> b) & 1u);
-                }
-                for (var b = 0u; b < 24u; b = b + 1u) {
-                    total_bits = total_bits + ((hi24 >> b) & 1u);
-                }
-                primary_leaf = clamp(f32(total_bits) / 49.0, 0.0, 1.0);
+                let lo25 = (raw_lo & 0x00ffffffu) | ((raw_lo >> 7u) & 0x01000000u);
+                let hi24 = (raw_hi & 0x00ffffffu) | ((raw_hi >> 7u) & 0x01000000u);
+                let total_bits = countOneBits(lo25) + countOneBits(hi24 & 0x00ffffffu);
+                primary_leaf = saturate(f32(total_bits) / 49.0);
             }
         }
 
@@ -2971,9 +3160,9 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     var expected_prev_depth = current_depth;
     var used_obj_mv = false;
     if (params.misc.w < 1.5) {
-        let mv = textureLoad(src_motion, pixel, 0);
         let coverage = textureLoad(src_motion_coverage, pixel, 0).x;
         if (coverage >= 0.5) {
+            let mv = textureLoad(src_motion, pixel, 0);
             source = source - mv.xy;
             used_obj_mv = true;
         }
@@ -2983,10 +3172,13 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
         let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         // `params.prev_vp` holds pre-multiplied `prev_vp * inv_vp` (1 mat4 mul instead of 2).
         let prev_clip = params.prev_vp * vec4<f32>(ndc, current_depth, 1.0);
-        if (abs(prev_clip.w) <= 1e-5) {
+        if (prev_clip.w <= 1e-4) {
             return empty;
         }
-        let prev_ndc = prev_clip.xyz / prev_clip.w;
+        let prev_ndc = prev_clip.xyz / max(prev_clip.w, 1e-5);
+        if (prev_ndc.z < 0.0 || prev_ndc.z > 1.0) {
+            return empty;
+        }
         let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
         source = prev_uv * vec2<f32>(size);
         expected_prev_depth = prev_ndc.z;
@@ -2996,11 +3188,13 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     // far enough that the old pixel belongs to a different part of the image.
     // Discard long reprojections rather than dragging distant history across
     // the screen during fast flight; the current ray sample remains usable.
+    let size_f = vec2<f32>(size);
+    let size_max = size - vec2<i32>(1);
     let source_delta = source - (vec2<f32>(pixel) + vec2<f32>(0.5));
     if dot(source_delta, source_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS {
         return empty;
     }
-    if (source.x < 0.0 || source.y < 0.0 || source.x >= f32(size.x) || source.y >= f32(size.y)) {
+    if (source.x < 0.0 || source.y < 0.0 || source.x >= size_f.x || source.y >= size_f.y) {
         return empty;
     }
     if (expected_prev_depth <= 0.0) {
@@ -3013,23 +3207,27 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     let sample_pos = source - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
     let fraction = fract(sample_pos);
+    let inv_expected_prev_depth = 1.0 / max(expected_prev_depth, 1e-3);
     var colour_sum = vec3<f32>(0.0);
     var light_factor_sum = 0.0;
     var moments_sum = vec2<f32>(0.0);
     var length_sum = 0.0;
     var weight_sum = 0.0;
     for (var dy = 0; dy <= 1; dy = dy + 1) {
+        let wy = select(1.0 - fraction.y, fraction.y, dy == 1);
         for (var dx = 0; dx <= 1; dx = dx + 1) {
+            let wx = select(1.0 - fraction.x, fraction.x, dx == 1);
+            let weight = wx * wy;
+            if (weight <= 0.0) {
+                continue;
+            }
             let offset = vec2<i32>(dx, dy);
-            let tap = clamp(base + offset, vec2<i32>(0), size - vec2<i32>(1));
+            let tap = clamp(base + offset, vec2<i32>(0), size_max);
             let tap_m = textureLoad(history_moments, tap, 0);
-            let depth_error = abs(tap_m.z - expected_prev_depth) / max(expected_prev_depth, 1e-3);
+            let depth_error = abs(tap_m.z - expected_prev_depth) * inv_expected_prev_depth;
             if (tap_m.z <= 0.0 || depth_error > 0.05) {
                 continue;
             }
-            let wx = select(1.0 - fraction.x, fraction.x, dx == 1);
-            let wy = select(1.0 - fraction.y, fraction.y, dy == 1);
-            let weight = wx * wy;
             let tap_colour = textureLoad(history_colour, tap, 0);
             colour_sum += tap_colour.rgb * weight;
             light_factor_sum += tap_colour.a * weight;
@@ -3041,7 +3239,7 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     if (weight_sum <= 1e-4) {
         return empty;
     }
-    let inv_weight = 1.0 / weight_sum;
+    let inv_weight = 1.0 / max(weight_sum, 1e-6);
     var out: ReprojectResult;
     out.colour = colour_sum * inv_weight;
     out.light_factor = light_factor_sum * inv_weight;
@@ -3061,8 +3259,8 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= u32(size.x) || id.y >= u32(size.y)) {
         return;
     }
-    let gdim = textureDimensions(src_colour);
-    let gmax = vec2<i32>(i32(gdim.x) - 1, i32(gdim.y) - 1);
+    let gdim = max(textureDimensions(src_colour), vec2<u32>(1u));
+    let gmax = max(vec2<i32>(i32(gdim.x) - 1, i32(gdim.y) - 1), vec2<i32>(0));
     let gp = grid_coord(pixel, size, gdim);
     let cur_raw = textureLoad(src_colour, gp, 0);
     // Boost #15: Skip loading src_reflection on matte land pixels (saves 8 RGBA16F loads/px).
@@ -3074,7 +3272,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let current_lf = cur_raw.a;
     let depth = textureLoad(src_depth, pixel, 0);
     if (depth <= 1e-6) {
-        textureStore(out_colour, pixel, vec4<f32>(current, current_lf));
+        textureStore(out_colour, pixel, vec4<f32>(max(current, vec3<f32>(0.0)), saturate(current_lf)));
         textureStore(out_moments, pixel, vec4<f32>(0.0, 0.0, depth, 1.0));
         return;
     }
@@ -3115,32 +3313,26 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         let inv9 = 1.0 / 9.0;
+        let weight_w = params.weights.w;
         let mean = sum * inv9;
-        let stddev = sqrt(max(sum_sq * inv9 - mean * mean, vec3<f32>(0.0))) * params.weights.w;
-        // Water reflections are stochastic one-sample signals, but fully
-        // bypassing the neighbourhood clamp lets stale reflected edges smear
-        // across the moving surface. Use a wider clamp for water while keeping
-        // the tighter variance clamp for diffuse lighting.
-        let water_clamp_radius = max(stddev * 2.0, vec3<f32>(0.08));
-        let history = select(
-            clamp(prev.colour, mean - stddev, mean + stddev),
-            clamp(prev.colour, mean - water_clamp_radius, mean + water_clamp_radius),
-            is_glossy,
-        );
+        let stddev = sqrt(max(sum_sq * inv9 - mean * mean, vec3<f32>(0.0))) * weight_w;
+        var history = clamp(prev.colour, mean - stddev, mean + stddev);
+        var water_motion_alpha = 0.0;
+        if (is_glossy) {
+            let water_clamp_radius = max(stddev * 2.0, vec3<f32>(0.08));
+            history = clamp(prev.colour, mean - water_clamp_radius, mean + water_clamp_radius);
+            water_motion_alpha = saturate(length(prev.source_delta) * 0.12);
+        }
         let current_clamped = min(current, mean * 1.75 + vec3<f32>(0.12));
         let mean_lf = sum_lf * inv9;
-        let std_lf = sqrt(max(sum_lf_sq * inv9 - mean_lf * mean_lf, 0.0)) * params.weights.w;
+        let std_lf = sqrt(max(sum_lf_sq * inv9 - mean_lf * mean_lf, 0.0)) * weight_w;
         let history_lf = clamp(prev.light_factor, mean_lf - std_lf, mean_lf + std_lf);
-        // Increase water's current-frame contribution with reprojection
-        // distance. This approximates reflected-point motion without tracing
-        // an additional reflected world position through the previous VP.
-        let water_motion_alpha = clamp(length(prev.source_delta) * 0.12, 0.0, 1.0);
         let alpha = max(
             max(1.0 / (n + 1.0), params.extent.w),
-            select(0.0, water_motion_alpha, is_glossy),
+            water_motion_alpha,
         );
         blended = mix(history, current_clamped, alpha);
-        blended_lf = clamp(mix(history_lf, current_lf, alpha), 0.0, 1.0);
+        blended_lf = saturate(mix(history_lf, current_lf, alpha));
         history_length = min(n + 1.0, history_cap);
         let lum = luminance(blended);
         m1 = mix(prev.moments.x, lum, alpha);
@@ -3178,7 +3370,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
 fn variance_of(moments: vec4<f32>) -> f32 {
     let length = moments.w;
     let variance = max(moments.y - moments.x * moments.x, 0.0);
-    let bias = select(1.0, 1.0 / max(sqrt(length), 0.25), length > 0.0);
+    let bias = select(1.0, 1.0 / max(sqrt(max(length, 0.0)), 0.25), length > 0.0);
     return max(variance * bias, params.misc.y);
 }
 
@@ -3200,8 +3392,8 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= u32(size.x) || id.y >= u32(size.y)) {
         return;
     }
-    let ndim = vec2<f32>(textureDimensions(src_normals));
-    let grid_scale = ndim / vec2<f32>(size);
+    let ndim = max(vec2<f32>(textureDimensions(src_normals)), vec2<f32>(1.0));
+    let grid_scale = ndim / max(vec2<f32>(size), vec2<f32>(1.0));
     let gmax = ndim - vec2<f32>(1.0);
     let centre_depth = textureLoad(src_depth, pixel, 0);
     if (centre_depth <= 1e-6) {
@@ -3239,8 +3431,8 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     // disoccluded (`history_len < 4`), relax luminance & light-factor edge weights
     // within strict depth/normal bounds to eliminate rotation noise, then snap
     // razor-sharp as soon as temporal history converges.
-    let disocc = 1.0 - clamp((centre_moments.w - 1.0) / 3.0, 0.0, 1.0);
-    let inv_sigma = (1.0 / max(params.weights.x * sqrt(centre_variance), 1e-6)) * mix(0.35, 0.18, disocc);
+    let disocc = 1.0 - saturate((centre_moments.w - 1.0) * 0.33333334);
+    let inv_sigma = (1.0 / max(params.weights.x * sqrt(max(centre_variance, 0.0)), 1e-6)) * mix(0.35, 0.18, disocc);
     let lf_edge_k = mix(4.5, 2.5, disocc);
     let inv_centre_depth = 1.0 / max(centre_depth, 1e-3);
     let inv_depth_denom = 1.0 / max(params.weights.z * max(abs(centre_depth), 1e-3), 1e-6);
@@ -3267,11 +3459,12 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let d1 = textureLoad(src_depth, p, 0);
-            if (d1 <= 0.0 || abs(centre_depth - d1) * inv_centre_depth > 0.05) {
+            let dz = abs(centre_depth - d1);
+            if (d1 <= 0.0 || dz * inv_centre_depth > 0.05) {
                 continue;
             }
             // Opt #18: Fast rational decay 1/(1+x+0.5*x^2) replaces transcendental exp() in 3x3 à-trous loop.
-            let xd = abs(centre_depth - d1) * inv_depth_denom;
+            let xd = dz * inv_depth_denom;
             let wd = 1.0 / (1.0 + xd + 0.5 * xd * xd);
             if (wd < 1e-4) {
                 continue;
@@ -3282,16 +3475,19 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             if (ndot <= 0.42) {
                 continue;
             }
-            let curved_seam = smoothstep(0.55, 0.88, ndot);
+            let curved_seam = select(smoothstep(0.55, 0.88, ndot), 1.0, ndot >= 0.88);
             let n2 = ndot * ndot;
             let n4 = n2 * n2;
-            let wn = curved_seam * curved_seam * (n4 * n4);
+            let wn = (curved_seam * curved_seam) * (n4 * n4);
             if (wn < 1e-4) {
+                continue;
+            }
+            let base_w = wy * kernel_weight(dx) * wn * wd;
+            if (base_w <= 1e-6) {
                 continue;
             }
             let sample_raw = textureLoad(history_colour, p, 0);
             let sample = sample_raw.rgb;
-            let base_w = wy * kernel_weight(dx) * wn * wd;
             let xl = abs(centre_lum - luminance(sample)) * inv_sigma;
             let w_rgb = base_w / (1.0 + xl + 0.5 * xl * xl);
             if (w_rgb > 1e-6) {
@@ -3313,8 +3509,8 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    let inv_w = 1.0 / weight_sum;
-    let out_lf = select(centre_raw.a, sum_lf / weight_sum_lf, filter_lf);
+    let inv_w = 1.0 / max(weight_sum, 1e-6);
+    let out_lf = select(centre_raw.a, sum_lf * (1.0 / max(weight_sum_lf, 1e-6)), filter_lf);
     textureStore(out_colour, pixel, vec4<f32>(sum * inv_w, out_lf));
     let out_m1 = select(centre_moments.x, moment1 * inv_w, step < 2);
     let out_m2 = select(centre_moments.y, moment2 * inv_w, step < 2);
@@ -3387,33 +3583,27 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
     return out;
 }
 
-fn load_unit_normal(coord: vec2<i32>) -> vec3<f32> {
-    let n = textureLoad(src_normals, coord, 0).xyz;
-    let len = length(n);
-    return select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 1e-4);
-}
-
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
-    let rdim = vec2<i32>(textureDimensions(src_raster));
-    let ddim = vec2<i32>(textureDimensions(src_depth));
-    let rt_dim = vec2<i32>(textureDimensions(src_rt));
-    let ndim = vec2<i32>(textureDimensions(src_normals));
+    let rdim = max(vec2<i32>(textureDimensions(src_raster)), vec2<i32>(1));
+    let ddim = max(vec2<i32>(textureDimensions(src_depth)), vec2<i32>(1));
+    let rt_dim = max(vec2<i32>(textureDimensions(src_rt)), vec2<i32>(1));
+    let ndim = max(vec2<i32>(textureDimensions(src_normals)), vec2<i32>(1));
 
     // Destination may be the render-extent target or the display-extent present
     // target when DLSS RR is the upscaler. Map the destination pixel back to the
     // render extent for raster and guide loads; RR output is already at display
     // extent and is read at the destination pixel directly.
-    let out_px = clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), vec2<i32>(comp_extent.xy) - vec2<i32>(1));
-    let out_uv = (vec2<f32>(out_px) + vec2<f32>(0.5)) / max(comp_extent.xy, vec2<f32>(1.0));
+    let out_px = clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), max(vec2<i32>(comp_extent.xy) - vec2<i32>(1), vec2<i32>(0)));
+    let out_uv = (vec2<f32>(out_px) + 0.5) * (1.0 / max(comp_extent.xy, vec2<f32>(1.0)));
     let raster_px = clamp(
         vec2<i32>(out_uv * vec2<f32>(rdim)),
         vec2<i32>(0),
-        rdim - vec2<i32>(1),
+        max(rdim - vec2<i32>(1), vec2<i32>(0)),
     );
     let px = select(
         raster_px,
-        clamp(out_px, vec2<i32>(0), rt_dim - vec2<i32>(1)),
+        clamp(out_px, vec2<i32>(0), max(rt_dim - vec2<i32>(1), vec2<i32>(0))),
         comp_extent.z > 0.5,
     );
     let raster = textureLoad(src_raster, raster_px, 0);
@@ -3421,7 +3611,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let dpx = clamp(
         vec2<i32>(i.uv * vec2<f32>(ddim)),
         vec2<i32>(0),
-        ddim - vec2<i32>(1),
+        max(ddim - vec2<i32>(1), vec2<i32>(0)),
     );
     let z_center = textureLoad(src_depth, dpx, 0);
     // Sky is already passed through by the reconstruction prep stage. Keep
@@ -3433,11 +3623,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let n_center_coord = clamp(
         vec2<i32>(i.uv * vec2<f32>(ndim)),
         vec2<i32>(0),
-        ndim - vec2<i32>(1),
+        max(ndim - vec2<i32>(1), vec2<i32>(0)),
     );
     let norm_raw = textureLoad(src_normals, n_center_coord, 0);
-    let n_len = length(norm_raw.xyz);
-    let n_center = select(vec3<f32>(0.0, 1.0, 0.0), norm_raw.xyz / n_len, n_len > 1e-4);
+    let n_len2 = dot(norm_raw.xyz, norm_raw.xyz);
+    let n_center = select(vec3<f32>(0.0, 1.0, 0.0), norm_raw.xyz * inverseSqrt(max(n_len2, 1e-8)), n_len2 > 1e-8);
     let center_roughness = norm_raw.w;
     let is_water = center_roughness <= 0.12;
     // Keep the native water byte-for-byte unless an RT reflection was actually
@@ -3468,14 +3658,19 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         var rt_sum = vec4<f32>(0.0);
         var w_sum = 0.0;
         let inv_rt_dim = vec2<f32>(1.0) / max(vec2<f32>(rt_dim), vec2<f32>(1.0));
+        let rt_dim_max = max(rt_dim - vec2<i32>(1), vec2<i32>(0));
+        let ddim_f = vec2<f32>(ddim);
+        let ddim_max = max(ddim - vec2<i32>(1), vec2<i32>(0));
+        let ndim_f = vec2<f32>(ndim);
+        let ndim_max = max(ndim - vec2<i32>(1), vec2<i32>(0));
         let inv_z_center = 1.0 / max(z_center, 1e-4);
         let inv_depth_scale = 1.0 / max(0.02 * max(z_center, 1e-4), 1e-5);
 
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
-                let tap = clamp(rt_base + vec2<i32>(dx, dy), vec2<i32>(0), rt_dim - vec2<i32>(1));
+                let tap = clamp(rt_base + vec2<i32>(dx, dy), vec2<i32>(0), rt_dim_max);
                 let tap_uv = (vec2<f32>(tap) + vec2<f32>(0.5)) * inv_rt_dim;
-                let tap_dpx = clamp(vec2<i32>(tap_uv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
+                let tap_dpx = clamp(vec2<i32>(tap_uv * ddim_f), vec2<i32>(0), ddim_max);
                 let z_tap = textureLoad(src_depth, tap_dpx, 0);
                 if (z_tap <= 0.0) {
                     continue;
@@ -3484,27 +3679,40 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
                 if (dz * inv_z_center > 0.05) {
                     continue;
                 }
-                let w_depth = exp(-dz * inv_depth_scale);
-
-                let tap_ncoord = clamp(vec2<i32>(tap_uv * vec2<f32>(ndim)), vec2<i32>(0), ndim - vec2<i32>(1));
+                let dz_scaled = dz * inv_depth_scale;
+                if (dz_scaled > 8.0) {
+                    continue;
+                }
+                let tap_ncoord = clamp(vec2<i32>(tap_uv * ndim_f), vec2<i32>(0), ndim_max);
                 let tap_norm_raw = textureLoad(src_normals, tap_ncoord, 0);
                 if ((tap_norm_raw.w <= 0.12) != is_water) {
                     continue;
                 }
+                let tn2 = dot(tap_norm_raw.xyz, tap_norm_raw.xyz);
                 let tap_n = select(
                     vec3<f32>(0.0, 1.0, 0.0),
-                    normalize(tap_norm_raw.xyz),
-                    length(tap_norm_raw.xyz) > 1e-4,
+                    tap_norm_raw.xyz * inverseSqrt(max(tn2, 1e-8)),
+                    tn2 > 1e-8,
                 );
                 let ndot = max(dot(n_center, tap_n), 0.0);
+                if (ndot <= 0.0) {
+                    continue;
+                }
                 let n2 = ndot * ndot;
                 let n4 = n2 * n2;
                 let n8 = n4 * n4;
                 let w_norm = n8 * n8;
+                if (w_norm < 1e-5) {
+                    continue;
+                }
 
                 let delta = vec2<f32>(tap) - rt_f;
-                let w_spatial = exp(-0.5 * dot(delta, delta));
-                let w = w_spatial * w_depth * w_norm;
+                let exp_arg = -0.5 * dot(delta, delta) - dz_scaled;
+                if (exp_arg < -11.5) {
+                    continue;
+                }
+                let neg_x = max(-exp_arg, 0.0);
+                let w = (w_norm / (1.0 + neg_x + 0.5 * neg_x * neg_x));
                 if (w > 1e-5) {
                     rt_sum = rt_sum + textureLoad(src_rt, tap, 0) * w;
                     w_sum = w_sum + w;
@@ -3512,10 +3720,10 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
             }
         }
 
-        let rt_fallback = textureLoad(src_rt, clamp(rt_base, vec2<i32>(0), rt_dim - vec2<i32>(1)), 0);
-        rt = select(rt_fallback, rt_sum / w_sum, w_sum > 1e-5);
+        let rt_fallback = textureLoad(src_rt, clamp(rt_base, vec2<i32>(0), rt_dim_max), 0);
+        rt = select(rt_fallback, rt_sum * (1.0 / max(w_sum, 1e-5)), w_sum > 1e-5);
     }
-    let light_factor = clamp(rt.a, 0.0, 1.0);
+    let light_factor = saturate(rt.a);
     // Water (`roughness <= 0.12`) carries additive mirror reflections in `rt.rgb`.
     // Land, buildings, and trees carry demodulated pure GI + point-light irradiance
     // in `rt.rgb`, modulated here by the crisp full-resolution original raster texture
@@ -3534,16 +3742,16 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let full_albedo = clamp(raster.rgb * eff_gain, vec3<f32>(0.002), vec3<f32>(0.92));
         // Add volumetric god rays (#1) & subtle calibrated glossy trim reflections (#3)
         // directly without multiplying by wall albedo.
-        let refl_dim = vec2<i32>(textureDimensions(src_reflection));
+        let refl_dim = max(vec2<i32>(textureDimensions(src_reflection)), vec2<i32>(1));
         let refl_coord = clamp(
             vec2<i32>(i.uv * vec2<f32>(refl_dim)),
             vec2<i32>(0),
-            refl_dim - vec2<i32>(1),
+            max(refl_dim - vec2<i32>(1), vec2<i32>(0)),
         );
         let add_refl = textureLoad(src_reflection, refl_coord, 0).rgb;
         layered = max(raster.rgb * light_factor + full_albedo * rt.rgb + add_refl, vec3<f32>(0.0));
     }
-    return vec4<f32>(layered, raster.a);
+    return vec4<f32>(max(layered, vec3<f32>(0.0)), saturate(raster.a));
 }
 "#;
 
@@ -3597,7 +3805,7 @@ const SCREEN_RASTER_COPY_SHADER: &str = r#"
 @compute @workgroup_size(8, 8, 1)
 fn copy_fullres(@builtin(global_invocation_id) id: vec3<u32>) {
     let dim = textureDimensions(src_raster);
-    if (id.x >= dim.x || id.y >= dim.y) {
+    if (dim.x == 0u || dim.y == 0u || id.x >= dim.x || id.y >= dim.y) {
         return;
     }
     let pixel = vec2<i32>(id.xy);
@@ -3692,6 +3900,8 @@ impl Pipelines {
             ];
             all_shaders.extend_from_slice(&super::canopy::shader_sources());
             all_shaders.extend_from_slice(&super::godrays::shader_sources());
+            all_shaders.extend_from_slice(&super::clouds::shader_sources());
+            all_shaders.extend_from_slice(&super::volumetric_water::shader_sources());
             super::shader_cache::prewarm_shaders(&all_shaders);
         }
         // These shaders reconstruct world-space positions from camera depth,
@@ -3700,6 +3910,13 @@ impl Pipelines {
         // valid SPIR-V round-trip validation is not a pixel-equivalence test.
         let create_camera_space_shader_module =
             |label, source| super::shader_cache::create_wgsl_shader_module(device, label, source);
+        let create_cached_shader_module = |label, source| {
+            if use_spirv_cache {
+                super::shader_cache::create_shader_module(device, label, source)
+            } else {
+                super::shader_cache::create_wgsl_shader_module(device, label, source)
+            }
+        };
         let gbuf_prep_module =
             create_camera_space_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);
         let gbuf_prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3739,7 +3956,7 @@ impl Pipelines {
             compilation_options: Default::default(),
             cache: pipeline_cache.as_ref(),
         });
-        let screen_raster_copy_module = create_camera_space_shader_module(
+        let screen_raster_copy_module = create_cached_shader_module(
             "raywatcher full-resolution raster copy",
             SCREEN_RASTER_COPY_SHADER,
         );
@@ -3911,7 +4128,7 @@ impl Pipelines {
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
-            blit_module: create_camera_space_shader_module("raywatcher blit", BLIT_SHADER),
+            blit_module: create_cached_shader_module("raywatcher blit", BLIT_SHADER),
             blit_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher blit"),
                 entries: &[
@@ -4722,6 +4939,7 @@ pub struct RaywatcherGpu {
     sky_env_tex: crate::mem_stats::TrackedGpuTexture,
     sky_env_view: wgpu::TextureView,
     sky_env_face_cursor: u32,
+    sky_env_frame: u32,
     sky_env_initialized: bool,
     sky_env_dirty: bool,
     sky_env_scratch: Option<(
@@ -4772,6 +4990,10 @@ pub struct RaywatcherGpu {
     canopy: Option<super::canopy::CanopyFogGpu>,
     /// Independent volumetric god rays; uses shared maps when available and an unoccluded fallback otherwise.
     godrays: Option<super::godrays::GodRaysGpu>,
+    /// RDR2-style procedural volumetric clouds, compiled lazily when enabled.
+    clouds: Option<super::clouds::VolumetricCloudsGpu>,
+    /// Volumetric interactable physical water, compiled lazily when enabled.
+    volumetric_water: Option<super::volumetric_water::VolumetricWaterGpu>,
     /// True when this frame only recorded volumetrics over the native raster scene.
     volumetrics_only_last_frame: bool,
 }
@@ -5145,8 +5367,15 @@ impl RaywatcherGpu {
         // start with 1x1 placeholders and let record() grow them to the real
         // extent. This keeps the PSOs warm without reserving two full-screen
         // volumetric target sets for effects the user may never enable.
-        let (prewarmed_canopy, prewarmed_godrays) = std::thread::scope(|scope| {
+        let (prewarmed_canopy, prewarmed_godrays, prewarmed_water) = std::thread::scope(|scope| {
             let canopy_h = scope.spawn(|| super::canopy::CanopyFogGpu::new(device, (1, 1), 2));
+            let water_h = scope.spawn(|| {
+                super::volumetric_water::VolumetricWaterGpu::new(
+                    device,
+                    (1, 1),
+                    super::volumetric_water::WaterQuality::Medium,
+                )
+            });
             let godrays = super::godrays::GodRaysGpu::new(
                 device,
                 (1, 1),
@@ -5155,6 +5384,7 @@ impl RaywatcherGpu {
             (
                 canopy_h.join().expect("canopy precompile worker panicked"),
                 godrays,
+                water_h.join().expect("water precompile worker panicked"),
             )
         });
         eprintln!(
@@ -5234,6 +5464,7 @@ impl RaywatcherGpu {
             sky_env_tex,
             sky_env_view,
             sky_env_face_cursor: 0,
+            sky_env_frame: 0,
             sky_env_initialized: false,
             sky_env_dirty: true,
             sky_env_scratch: None,
@@ -5255,6 +5486,8 @@ impl RaywatcherGpu {
             last_traced_hardware: None,
             canopy: Some(prewarmed_canopy),
             godrays: Some(prewarmed_godrays),
+            clouds: None,
+            volumetric_water: Some(prewarmed_water),
             volumetrics_only_last_frame: false,
         }
     }
@@ -6068,6 +6301,12 @@ impl RaywatcherGpu {
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.invalidate_history();
         }
+        if let Some(clouds) = self.clouds.as_mut() {
+            clouds.invalidate_history();
+        }
+        if let Some(vw) = self.volumetric_water.as_mut() {
+            vw.invalidate_history();
+        }
     }
 
     /// DXR failed and the renderer must harvest a CPU-BVH scene before the
@@ -6213,6 +6452,12 @@ impl RaywatcherGpu {
             }
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.invalidate_history();
+            }
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.invalidate_history();
+            }
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.invalidate_history();
             }
             return;
         }
@@ -6437,6 +6682,63 @@ impl RaywatcherGpu {
                     godrays.invalidate_history();
                 }
             }
+            if settings.volumetric_clouds_active() {
+                let render_extent = self.render_extent;
+                let quality = settings.volumetric_clouds_quality;
+                let clouds = self.clouds.get_or_insert_with(|| {
+                    super::clouds::VolumetricCloudsGpu::new(device, render_extent, quality)
+                });
+                clouds.record(
+                    device,
+                    queue,
+                    encoder,
+                    render_extent,
+                    params,
+                    settings,
+                    &self.depth,
+                    unjittered_vp,
+                );
+            } else if let Some(clouds) = self.clouds.as_mut() {
+                clouds.invalidate_history();
+            }
+            if settings.volumetric_water_active() {
+                let render_extent = self.render_extent;
+                let quality = settings.volumetric_water_quality;
+                let vw = self.volumetric_water.get_or_insert_with(|| {
+                    super::volumetric_water::VolumetricWaterGpu::new(device, render_extent, quality)
+                });
+                let bg_view = self.raster_copy.as_ref().map(|r| &r.3);
+                let (cloud_view, cloud_weather_view, cloud_shadow_params) = self
+                    .clouds
+                    .as_ref()
+                    .map(|c| {
+                        (
+                            c.current_cloud_view(),
+                            Some(c.weather_view()),
+                            c.cloud_shadow_params(),
+                        )
+                    })
+                    .unwrap_or((None, None, [0.0; 4]));
+                vw.record(
+                    device,
+                    queue,
+                    encoder,
+                    render_extent,
+                    params,
+                    settings,
+                    &self.depth,
+                    bg_view,
+                    &self.sky_env_view,
+                    cloud_view,
+                    cloud_weather_view,
+                    cloud_shadow_params,
+                    water,
+                    walker_pos,
+                    unjittered_vp,
+                );
+            } else if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.invalidate_history();
+            }
             self.frames = 0;
             self.prev_view_projection = None;
             self.prev_restir_view_projection = None;
@@ -6508,7 +6810,9 @@ impl RaywatcherGpu {
             pass.set_pipeline(&self.pipelines.gbuf_prep);
             pass.set_bind_group(0, bg, &[]);
             let (gw, gh) = plan.grid;
-            pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1);
+            if gw > 0 && gh > 0 {
+                pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1);
+            }
         }
 
         if let Some(queries) = timestamp_queries {
@@ -6744,7 +7048,9 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.set_bind_group(1, &self.screen_raster_bind_group, &[]);
             let (w, h) = plan.grid;
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            if w > 0 && h > 0 {
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
         }
 
         if let Some(queries) = timestamp_queries {
@@ -6874,6 +7180,63 @@ impl RaywatcherGpu {
                 godrays.invalidate_history();
             }
         }
+        if settings.volumetric_clouds_active() {
+            let render_extent = self.render_extent;
+            let quality = settings.volumetric_clouds_quality;
+            let clouds = self.clouds.get_or_insert_with(|| {
+                super::clouds::VolumetricCloudsGpu::new(device, render_extent, quality)
+            });
+            clouds.record(
+                device,
+                queue,
+                encoder,
+                render_extent,
+                params,
+                settings,
+                &self.depth,
+                unjittered_vp,
+            );
+        } else if let Some(clouds) = self.clouds.as_mut() {
+            clouds.invalidate_history();
+        }
+        if settings.volumetric_water_active() {
+            let render_extent = self.render_extent;
+            let quality = settings.volumetric_water_quality;
+            let vw = self.volumetric_water.get_or_insert_with(|| {
+                super::volumetric_water::VolumetricWaterGpu::new(device, render_extent, quality)
+            });
+            let bg_view = self.raster_copy.as_ref().map(|r| &r.3);
+            let (cloud_view, cloud_weather_view, cloud_shadow_params) = self
+                .clouds
+                .as_ref()
+                .map(|c| {
+                    (
+                        c.current_cloud_view(),
+                        Some(c.weather_view()),
+                        c.cloud_shadow_params(),
+                    )
+                })
+                .unwrap_or((None, None, [0.0; 4]));
+            vw.record(
+                device,
+                queue,
+                encoder,
+                render_extent,
+                params,
+                settings,
+                &self.depth,
+                bg_view,
+                &self.sky_env_view,
+                cloud_view,
+                cloud_weather_view,
+                cloud_shadow_params,
+                water,
+                walker_pos,
+                unjittered_vp,
+            );
+        } else if let Some(vw) = self.volumetric_water.as_mut() {
+            vw.invalidate_history();
+        }
 
         // The next frame's ReSTIR reservoirs index the ray grid as it was
         // jittered for this frame. Keep this separate from the unjittered
@@ -6998,13 +7361,15 @@ impl RaywatcherGpu {
             });
             pass.set_pipeline(&temporal_pipeline);
             pass.set_bind_group(0, &self.temporal_bind_group, &[]);
-            pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            if rw > 0 && rh > 0 {
+                pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            }
         }
         if let Some(queries) = timestamp_queries {
             encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TEMPORAL_END);
             encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_ATROUS_START);
         }
-        let iterations = config.iterations.clamp(1, MAX_PASSES as u32);
+        let iterations = config.iterations.clamp(1, (MAX_PASSES as u32).max(1));
         for iteration in 0..iterations {
             queue.write_buffer(
                 &self.atrous_uniforms[iteration as usize],
@@ -7025,7 +7390,9 @@ impl RaywatcherGpu {
             });
             pass.set_pipeline(&atrous_pipeline);
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
-            pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            if rw > 0 && rh > 0 {
+                pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            }
             drop(pass);
         }
         if let Some(queries) = timestamp_queries {
@@ -7058,7 +7425,9 @@ impl RaywatcherGpu {
                 depth_or_array_layers: 1,
             },
         );
-        self.prev_view_projection = Some(unjittered_vp);
+        if unjittered_vp.is_finite() {
+            self.prev_view_projection = Some(unjittered_vp);
+        }
     }
 
     /// Last runtime DLSS Ray Reconstruction failure diagnostic, if any.
@@ -7157,7 +7526,12 @@ impl RaywatcherGpu {
         let prev_vp_inv_vp = if reset || !history_valid {
             glam::Mat4::IDENTITY
         } else {
-            crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp)
+            let m = crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp);
+            if m.is_finite() {
+                m
+            } else {
+                glam::Mat4::IDENTITY
+            }
         }
         .to_cols_array_2d();
         let inputs = super::reconstruct::DlssRrInputs {
@@ -7170,22 +7544,50 @@ impl RaywatcherGpu {
             depth,
             raster: self.raster_copy.as_ref().map(|r| &r.3),
             layered,
-            scene_albedo_gain: self.last_scene_albedo_gain,
-            far: params.far,
+            scene_albedo_gain: if self.last_scene_albedo_gain.is_finite() {
+                self.last_scene_albedo_gain.clamp(0.1, 16.0)
+            } else {
+                1.0
+            },
+            far: if params.far.is_finite() {
+                params.far.max(1.0)
+            } else {
+                1000.0
+            },
             motion,
             motion_coverage,
             prev_vp_inv_vp,
             prev_unjittered_vp: prev_vp.to_cols_array_2d(),
-            inv_unjittered_vp: unjittered_vp.inverse().to_cols_array_2d(),
+            inv_unjittered_vp: if unjittered_vp.is_finite()
+                && unjittered_vp.determinant().abs() > 1e-12
+            {
+                unjittered_vp.inverse()
+            } else {
+                glam::Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
             history_valid,
-            jitter: params.jitter,
+            jitter: (
+                if params.jitter.0.is_finite() {
+                    params.jitter.0
+                } else {
+                    0.0
+                },
+                if params.jitter.1.is_finite() {
+                    params.jitter.1
+                } else {
+                    0.0
+                },
+            ),
             reset,
             world_to_view,
             view_to_clip,
         };
         match rr.evaluate(device, queue, post_encoder, &inputs, output) {
             Ok(()) => {
-                self.prev_view_projection = Some(unjittered_vp);
+                if unjittered_vp.is_finite() {
+                    self.prev_view_projection = Some(unjittered_vp);
+                }
                 self.dlss_rr_error = None;
                 true
             }
@@ -7225,8 +7627,8 @@ impl RaywatcherGpu {
     /// should be refreshed (initial frame or camera moved > 192u from last anchor).
     pub fn terrain_map_refresh_anchor(&self, eye_x: f32, eye_z: f32) -> Option<(f32, f32)> {
         let snap = 192.0f32;
-        let ax = (eye_x / snap).round() * snap;
-        let az = (eye_z / snap).round() * snap;
+        let ax = (eye_x / snap.max(1e-4)).round() * snap;
+        let az = (eye_z / snap.max(1e-4)).round() * snap;
         match self.terrain_map_anchor {
             Some((old_x, old_z)) if (old_x - ax).abs() < 1.0 && (old_z - az).abs() < 1.0 => None,
             _ => Some((ax, az)),
@@ -7448,11 +7850,21 @@ impl RaywatcherGpu {
             (glam::Vec3::NEG_Z, glam::Vec3::Y, 0.0, 0.0),
         ];
 
+        let env_frame = self.sky_env_frame;
+        self.sky_env_frame = self.sky_env_frame.wrapping_add(1);
         let (face_buf, face_count): ([u32; 6], usize) = if !self.sky_env_initialized {
+            if self.sky_env_scratch.is_none()
+                || !self
+                    .blit_pipeline
+                    .iter()
+                    .any(|(fmt, _)| *fmt == COLOUR_FORMAT)
+            {
+                return;
+            }
             self.sky_env_initialized = true;
             self.sky_env_dirty = true;
             ([0, 1, 2, 3, 4, 5], 6)
-        } else if self.frames % 24 == 0 {
+        } else if env_frame % 24 == 0 {
             // Opt #25: Skip downward -Y face (face 3, occluded by terrain) & amortize to 24 frames (>50% fewer offscreen sky passes).
             const LIVE_FACES: [u32; 5] = [0, 1, 2, 4, 5];
             let f = LIVE_FACES[(self.sky_env_face_cursor as usize) % 5];
@@ -7466,17 +7878,18 @@ impl RaywatcherGpu {
 
         let multi_face = faces_to_render.len() > 1;
         let sky_proj = glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0))
-            * ::glam::camera::rh::proj::directx::perspective(
+            * ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
                 90.0f32.to_radians(),
                 1.0,
-                1.0,
-                16000.0,
+                0.5f32.max(0.1),
             );
-        let cloud_proj = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
-            90.0f32.to_radians(),
-            1.0,
-            0.5,
-        );
+        // Match sky_proj's handedness X-flip so clouds align seamlessly with the sky dome in every cubemap face.
+        let cloud_proj = glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0))
+            * ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+                90.0f32.to_radians(),
+                1.0,
+                0.5f32.max(0.1),
+            );
 
         for &face in faces_to_render {
             let (dir, up, yaw, pitch) = FACES[face as usize];
@@ -7536,7 +7949,12 @@ impl RaywatcherGpu {
                 sky.draw(&mut pass, false);
             }
             if let Some(cloud) = cloud {
-                let cloud_view = ::glam::camera::rh::view::look_to_mat4(camera_pos, dir, up);
+                let safe_cam = if camera_pos.is_finite() {
+                    camera_pos
+                } else {
+                    glam::Vec3::ZERO
+                };
+                let cloud_view = ::glam::camera::rh::view::look_to_mat4(safe_cam, dir, up);
                 let cloud_mat = cloud_proj * cloud_view;
                 cloud.draw(
                     queue,
@@ -7547,7 +7965,11 @@ impl RaywatcherGpu {
                     yaw,
                     pitch,
                     cloud_detail,
-                    daylight,
+                    if daylight.is_finite() {
+                        daylight.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    },
                     fog,
                     [0.0; 4],
                     false,
@@ -7572,14 +7994,24 @@ impl RaywatcherGpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            blit_pass.set_viewport(
-                (col * SKY_ENV_FACE) as f32,
-                (row * SKY_ENV_FACE) as f32,
-                SKY_ENV_FACE as f32,
-                SKY_ENV_FACE as f32,
-                0.0,
-                1.0,
-            );
+            if SKY_ENV_FACE > 0 {
+                blit_pass.set_viewport(
+                    (col * SKY_ENV_FACE) as f32,
+                    (row * SKY_ENV_FACE) as f32,
+                    SKY_ENV_FACE as f32,
+                    SKY_ENV_FACE as f32,
+                    0.0,
+                    1.0,
+                );
+            }
+            if SKY_ENV_FACE > 0 {
+                blit_pass.set_scissor_rect(
+                    col * SKY_ENV_FACE,
+                    row * SKY_ENV_FACE,
+                    SKY_ENV_FACE,
+                    SKY_ENV_FACE,
+                );
+            }
             blit_pass.set_pipeline(blit_pipe);
             blit_pass.set_bind_group(0, blit_bg, &[]);
             blit_pass.draw(0..3, 0..1);
@@ -7687,8 +8119,8 @@ impl RaywatcherGpu {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: ext.0,
-                    height: ext.1,
+                    width: ext.0.min(source.width()),
+                    height: ext.1.min(source.height()),
                     depth_or_array_layers: 1,
                 },
             );
@@ -7718,12 +8150,18 @@ impl RaywatcherGpu {
                     ],
                 }));
         }
+        if ext.0 == 0 || ext.1 == 0 {
+            return;
+        }
+        let Some(copy_bg) = self.screen_raster_copy_bind_group.as_ref() else {
+            return;
+        };
         let mut copy_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("raywatcher full-resolution raster conversion"),
             timestamp_writes: None,
         });
         copy_pass.set_pipeline(&self.pipelines.screen_raster_copy);
-        copy_pass.set_bind_group(0, self.screen_raster_copy_bind_group.as_ref().unwrap(), &[]);
+        copy_pass.set_bind_group(0, copy_bg, &[]);
         copy_pass.dispatch_workgroups(ext.0.div_ceil(8), ext.1.div_ceil(8), 1);
     }
 
@@ -7962,6 +8400,34 @@ impl RaywatcherGpu {
                 &self.depth,
             );
         }
+        let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
+        if clouds_above {
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite_to_view(device, encoder, destination, destination_format);
+            }
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite_to_view(
+                    device,
+                    encoder,
+                    destination,
+                    destination_format,
+                    &self.depth,
+                );
+            }
+        } else {
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite_to_view(
+                    device,
+                    encoder,
+                    destination,
+                    destination_format,
+                    &self.depth,
+                );
+            }
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite_to_view(device, encoder, destination, destination_format);
+            }
+        }
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.composite(
                 device,
@@ -8002,6 +8468,22 @@ impl RaywatcherGpu {
                     &self.depth,
                 );
             }
+            let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
+            if clouds_above {
+                if let Some(vw) = self.volumetric_water.as_mut() {
+                    vw.composite(device, encoder, destination);
+                }
+                if let Some(clouds) = self.clouds.as_mut() {
+                    clouds.composite(device, encoder, destination, &self.depth);
+                }
+            } else {
+                if let Some(clouds) = self.clouds.as_mut() {
+                    clouds.composite(device, encoder, destination, &self.depth);
+                }
+                if let Some(vw) = self.volumetric_water.as_mut() {
+                    vw.composite(device, encoder, destination);
+                }
+            }
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.composite(
                     device,
@@ -8028,6 +8510,22 @@ impl RaywatcherGpu {
                     dst_extent,
                     &self.depth,
                 );
+            }
+            let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
+            if clouds_above {
+                if let Some(vw) = self.volumetric_water.as_mut() {
+                    vw.composite(device, encoder, destination);
+                }
+                if let Some(clouds) = self.clouds.as_mut() {
+                    clouds.composite(device, encoder, destination, &self.depth);
+                }
+            } else {
+                if let Some(clouds) = self.clouds.as_mut() {
+                    clouds.composite(device, encoder, destination, &self.depth);
+                }
+                if let Some(vw) = self.volumetric_water.as_mut() {
+                    vw.composite(device, encoder, destination);
+                }
             }
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.composite(
@@ -8102,6 +8600,22 @@ impl RaywatcherGpu {
                 dst_extent,
                 &self.depth,
             );
+        }
+        let clouds_above = self.clouds.as_ref().is_some_and(|c| c.camera_above_base());
+        if clouds_above {
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite(device, encoder, destination);
+            }
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite(device, encoder, destination, &self.depth);
+            }
+        } else {
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite(device, encoder, destination, &self.depth);
+            }
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite(device, encoder, destination);
+            }
         }
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.composite(
@@ -8622,7 +9136,7 @@ mod phase_r1_tests {
         let mut exercised = 0usize;
         for _ in 0..256 {
             let origin = glam::Vec3::new(next() * 45.0, next() * 24.0, next() * 45.0);
-            let direction = glam::Vec3::new(next(), next(), next()).normalize();
+            let direction = glam::Vec3::new(next(), next(), next()).normalize_or_zero();
             let max_t = 360.0f32;
             let mut candidates = Vec::new();
             let mut stack = vec![0usize];
@@ -8865,10 +9379,9 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float3 h = refl_base_n;"));
         assert!(dxr.contains("if (!is_water)"));
         assert!(dxr.contains("if (is_water && dot(normal, view_dir) > 0.0)"));
-        assert!(dxr.contains("is_water ? 0.0204"));
+        assert!(dxr.contains("float f0 = 0.0204;"));
         assert!(dxr.contains("params.point_light_bvh_meta.w"));
-        assert!(dxr.contains("is_water ? native_min_reflect : 0.0"));
-        assert!(dxr.contains("is_water ? 1.0 : 0.65"));
+        assert!(dxr.contains("max(f0 + (1.0 - f0) * (m2 * m2 * m), native_min_reflect)"));
         assert!(!dxr.contains("complexity = max(complexity, 0.42)"));
     }
 
@@ -8883,7 +9396,7 @@ mod shader_optimization_regression_tests {
         // that cosine before the 1 / target normalisation is applied.
         for cosine in [1.0_f32, 0.5, 0.1, 0.01, 0.001] {
             let target = luminance * cosine;
-            let candidate_weight = target / cosine;
+            let candidate_weight = target / cosine.max(1e-5);
             let normalisation = candidate_weight / target;
             let estimate = radiance * (normalisation * cosine);
             assert!(
@@ -8912,8 +9425,8 @@ mod shader_optimization_regression_tests {
 
     #[test]
     fn planar_water_reflects_into_the_camera_side_above_and_below_the_surface() {
-        let incoming_above = glam::Vec3::new(0.3, -0.8, 0.5).normalize();
-        let incoming_below = glam::Vec3::new(0.3, 0.8, 0.5).normalize();
+        let incoming_above = glam::Vec3::new(0.3, -0.8, 0.5).normalize_or_zero();
+        let incoming_below = glam::Vec3::new(0.3, 0.8, 0.5).normalize_or_zero();
         let normal_above = glam::Vec3::Y;
         let normal_below = glam::Vec3::NEG_Y;
         let reflected_above =

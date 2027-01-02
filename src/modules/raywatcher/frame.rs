@@ -39,6 +39,11 @@ pub struct RasterOverrides {
     /// shadows when RT sun visibility is active so each building/tree shadow
     /// darkens the surface once instead of stacking baked + RT shadows.
     pub suppress_baked_shadows: bool,
+    /// Skip native sky-dome cloud cards when Raywatcher volumetric clouds own the sky.
+    pub suppress_native_clouds: bool,
+    /// Skip native flat water and shore passes when Raywatcher volumetric water owns the surface,
+    /// keeping the true riverbed in `scene_depth`.
+    pub suppress_native_water: bool,
 }
 
 impl RasterOverrides {
@@ -50,6 +55,8 @@ impl RasterOverrides {
         reflection_pass: false,
         occlusion: false,
         suppress_baked_shadows: false,
+        suppress_native_clouds: false,
+        suppress_native_water: false,
     };
 
     /// Apply plan overrides only after a complete RT frame is available.
@@ -118,6 +125,8 @@ impl RasterOverrides {
             reflection_pass: effects.reflections,
             occlusion: effects.ambient_occlusion,
             suppress_baked_shadows: effects.shadows,
+            suppress_native_clouds: false,
+            suppress_native_water: false,
         }
     }
 
@@ -127,6 +136,8 @@ impl RasterOverrides {
             || self.reflection_pass
             || self.occlusion
             || self.suppress_baked_shadows
+            || self.suppress_native_clouds
+            || self.suppress_native_water
     }
 
     /// One-line summary for the module's status line: the effects the raster
@@ -147,6 +158,12 @@ impl RasterOverrides {
         }
         if self.suppress_baked_shadows {
             parts.push("baked shadows");
+        }
+        if self.suppress_native_clouds {
+            parts.push("clouds");
+        }
+        if self.suppress_native_water {
+            parts.push("water");
         }
         if parts.is_empty() {
             "raster effects untouched".to_string()
@@ -273,7 +290,12 @@ pub fn sky_reflection_colour(
         .normalize_or_zero()
         .dot(sun_dir.normalize_or_zero())
         .clamp(0.0, 1.0);
-    let sun_lobe = sun_colour * (sun_dot.powf(96.0) * 1.5);
+    let d2 = sun_dot * sun_dot;
+    let d4 = d2 * d2;
+    let d8 = d4 * d4;
+    let d16 = d8 * d8;
+    let d32 = d16 * d16;
+    let sun_lobe = sun_colour * ((d32 * d32 * d32) * 1.5);
     (base + sun_lobe).max(Vec3::ZERO)
 }
 
@@ -310,14 +332,20 @@ pub fn bilateral_upsample_weight(
         return 0.0;
     }
     let depth_scale = (0.02 * z_center.max(1e-4)).max(1e-5);
-    let w_depth = (-(z_center - z_sample).abs() / depth_scale).exp();
     let ndot = n_center
         .normalize_or_zero()
-        .dot(n_sample.normalize_or_zero())
-        .max(0.0);
-    let w_norm = ndot.powf(16.0);
-    let w_spatial = (-0.5 * dist_sq).exp();
-    w_spatial * w_depth * w_norm
+        .dot(n_sample.normalize_or_zero());
+    if ndot <= 0.0 {
+        return 0.0;
+    }
+    let n2 = ndot * ndot;
+    let n4 = n2 * n2;
+    let n8 = n4 * n4;
+    let w_norm = n8 * n8;
+    (-(z_center - z_sample).abs() / depth_scale.max(1e-5) - 0.5 * dist_sq)
+        .clamp(-40.0, 0.0)
+        .exp()
+        * w_norm
 }
 
 /// Evaluate a joint bilateral upsample over `(value, depth, normal, dist_sq)`
@@ -560,11 +588,11 @@ impl LightingRecord {
 
 fn srgb_to_linear(encoded: Vec3) -> Vec3 {
     let convert = |v: f32| {
-        let v = v.max(0.0);
+        let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
         if v <= 0.04045 {
             v / 12.92
         } else {
-            ((v + 0.055) / 1.055).powf(2.4)
+            ((v.max(0.0) + 0.055) / 1.055).powf(2.4)
         }
     };
     Vec3::new(convert(encoded.x), convert(encoded.y), convert(encoded.z))
@@ -614,9 +642,10 @@ pub fn tracked_celestial_light(
         let low_sun = Vec3::new(1.22, 0.58, 0.24);
         let high_sun = Vec3::new(1.12, 1.06, 0.96);
         let base_tint = low_sun.lerp(high_sun, smooth_noon);
-        let energy = (0.32 + 1.08 * elev_norm.powf(0.62)) * elev_fade;
+        let energy = (0.32 + 1.08 * elev_norm.clamp(0.0, 1.0).powf(0.62)) * elev_fade;
         let sun_col = base_tint * energy;
-        let intensity = ((0.28 + 0.72 * elev_norm.powf(0.55)) * elev_fade).clamp(0.0, 1.0);
+        let intensity =
+            ((0.28 + 0.72 * elev_norm.clamp(0.0, 1.0).powf(0.55)) * elev_fade).clamp(0.0, 1.0);
         if dir.length_squared() > 0.5 {
             return (dir, sun_col, intensity, false);
         }
@@ -1040,7 +1069,11 @@ mod tests {
         ]);
         let mut params = FrameParams {
             eye: Vec3::ZERO,
-            inv_view_projection: proj.inverse(),
+            inv_view_projection: if proj.is_finite() && proj.determinant().abs() > 1e-12 {
+                proj.inverse()
+            } else {
+                Mat4::IDENTITY
+            },
             view_projection: proj,
             extent: (1920, 1080),
             grid: (1920, 1080),
@@ -1151,7 +1184,11 @@ mod tests {
             0.5,
         );
         let vp = proj * view;
-        let inv_vp = vp.inverse();
+        let inv_vp = if vp.is_finite() && vp.determinant().abs() > 1e-12 {
+            vp.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
 
         for &dist in &[5.0_f32, 25.0, 180.0, 750.0] {
             let probe = eye + (target - eye).normalize() * dist + Vec3::new(1.5, -0.7, 0.4);

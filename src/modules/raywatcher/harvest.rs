@@ -386,14 +386,14 @@ struct CachedPageBounds {
 }
 
 struct PageGeometryCache {
-    entries: std::collections::HashMap<usize, CachedPageGeometry>,
+    entries: ahash::AHashMap<usize, CachedPageGeometry>,
     cached_triangles: usize,
     geometry_lru_head: Option<usize>,
     geometry_lru_tail: Option<usize>,
     max_triangles: usize,
     // Oversized pages bypass converted geometry, but their whole-page bounds
     // are still worth caching. This metadata cache is capped independently.
-    bounds_only: std::collections::HashMap<usize, CachedPageBounds>,
+    bounds_only: ahash::AHashMap<usize, CachedPageBounds>,
     bounds_lru_head: Option<usize>,
     bounds_lru_tail: Option<usize>,
     max_bounds_pages: usize,
@@ -402,12 +402,12 @@ struct PageGeometryCache {
 impl Default for PageGeometryCache {
     fn default() -> Self {
         Self {
-            entries: std::collections::HashMap::new(),
+            entries: ahash::AHashMap::new(),
             cached_triangles: 0,
             geometry_lru_head: None,
             geometry_lru_tail: None,
             max_triangles: MAX_CACHED_PAGE_GEOMETRY_TRIANGLES,
-            bounds_only: std::collections::HashMap::new(),
+            bounds_only: ahash::AHashMap::new(),
             bounds_lru_head: None,
             bounds_lru_tail: None,
             max_bounds_pages: 2048,
@@ -674,7 +674,8 @@ impl PageGeometryCache {
             std::sync::Arc::as_ptr(&source) as *const crate::world_objects::RtMeshTriangle as usize;
         if self.entries.contains_key(&key) {
             self.touch_geometry(key);
-            let entry = self.entries.get(&key).expect("page cache entry exists");
+        }
+        if let Some(entry) = self.entries.get(&key) {
             return (
                 Some(CachedPageData {
                     converted: std::sync::Arc::clone(&entry.converted),
@@ -1753,10 +1754,21 @@ fn push_terrain(
             index as u32
         }
     };
-    let mut x = first(min_x, field.origin.x, field.width - 1, field.cell);
-    let mut z = first(min_z, field.origin.z, field.height - 1, field.cell);
+    let mut x = first(
+        min_x,
+        field.origin.x,
+        field.width.saturating_sub(1),
+        field.cell,
+    );
+    let mut z = first(
+        min_z,
+        field.origin.z,
+        field.height.saturating_sub(1),
+        field.cell,
+    );
     // Align to the stride lattice in grid space, so a camera that moves by less
     // than one harvested cell reuses every vertex and the cache still hits.
+    let stride = stride.max(1);
     x -= x % stride;
     z -= z % stride;
     let width_usize = field.width as usize;
@@ -1919,16 +1931,18 @@ fn push_real_meshes_cancellable(
         }
         let n_len2 = m.normal.length_squared();
         let normal = if m.normal.is_finite() && (n_len2 - 1.0).abs() <= 2e-3 {
-            m.normal
-        } else if m.normal.is_finite() && n_len2 > 1e-6 {
-            m.normal * n_len2.sqrt().recip()
+            Some(m.normal)
+        } else if m.normal.is_finite() && n_len2.is_finite() && n_len2 > 1e-6 {
+            Some(m.normal * n_len2.sqrt().max(1e-6).recip())
+        } else if area2_sq.is_finite() && area2_sq > 1e-12 {
+            Some(geo * area2_sq.sqrt().max(1e-6).recip())
         } else {
-            geo * area2_sq.sqrt().recip()
+            None
         };
-        if !normal.is_finite() {
+        let Some(normal) = normal.filter(|n| n.is_finite()) else {
             dropped += 1;
             continue;
-        }
+        };
         let has_mask = m.alpha_mask != 0
             && (m.alpha_mask & RayTriangle::ALPHA_MASK49_ALL) != RayTriangle::ALPHA_MASK49_ALL;
         let opacity = if has_mask {
@@ -2178,15 +2192,13 @@ fn push_instances_chunked_cancellable(
     }
     let chunk = config.chunk_size.max(32.0);
     let far_sq = far * far;
-    let mut chunks: std::collections::HashMap<(i32, i32), Vec<(f32, usize)>> =
-        std::collections::HashMap::new();
+    let mut chunks: ahash::AHashMap<(i32, i32), Vec<(f32, usize)>> = ahash::AHashMap::new();
     for (index, inst) in instances.iter().enumerate() {
         if index & 0x3ff == 0 && harvest_cancelled(cancel) {
             return None;
         }
-        if inst.half.max_element() < config.min_instance_size * 0.5
-            || inst.half.max_element() <= 0.0
-        {
+        let max_half = inst.half.max_element();
+        if max_half < config.min_instance_size * 0.5 || max_half <= 0.0 {
             continue;
         }
         let dist_sq = inst.centre.distance_squared(eye);
@@ -2228,8 +2240,7 @@ fn push_instances_chunked_cancellable(
     }
     candidates.sort_unstable_by(by_distance);
 
-    let mut palette: std::collections::HashMap<(u8, u8, u8), u32> =
-        std::collections::HashMap::new();
+    let mut palette: ahash::AHashMap<(u8, u8, u8), u32> = ahash::AHashMap::new();
     triangles.reserve(candidates.len().saturating_mul(12));
     for (list_index, (_, index)) in candidates.into_iter().enumerate() {
         if list_index & 0x3ff == 0 && harvest_cancelled(cancel) {
@@ -2355,7 +2366,7 @@ fn push_terrain_frustum_cancellable(
             } else {
                 0.0
             };
-            let dist = (dx * dx + dz * dz).sqrt();
+            let dist = (dx * dx + dz * dz).max(0.0).sqrt();
             if dist > clamped_far {
                 continue;
             }
@@ -3462,7 +3473,7 @@ mod tests {
             let geo = super::super::bvh::triangle_normal(tri).normalize();
             let stored = Vec3::new(tri.normal[0], tri.normal[1], tri.normal[2]);
             assert!(
-                geo.y > 0.999 && stored.y > 0.999,
+                geo.is_finite() && geo.y > 0.999 && stored.y > 0.999,
                 "flat terrain geometric normal {geo:?} and stored normal {stored:?} must point +Y"
             );
             assert!(

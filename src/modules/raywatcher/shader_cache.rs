@@ -35,7 +35,7 @@ fn memory_cache() -> &'static Mutex<MemoryCache> {
 }
 
 const MAGIC: &[u8; 8] = b"PWERSPV1";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const HEADER_BYTES: usize = 8 + 4 + 32 + 4 + 32;
 const MAX_SPIRV_BYTES: usize = 16 * 1024 * 1024;
 const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -56,6 +56,13 @@ fn cache_path(key: &[u8; 32]) -> PathBuf {
         .join("raywatcher")
         .join("shaders-v1")
         .join(format!("{}.spvbin", hex(key)))
+}
+
+fn wgsl_only_marker_path(key: &[u8; 32]) -> PathBuf {
+    crate::app_paths::cache_root()
+        .join("raywatcher")
+        .join("shaders-v1")
+        .join(format!("{}.wgslonly", hex(key)))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -86,12 +93,13 @@ fn encode(key: &[u8; 32], words: &[u32]) -> Option<Vec<u8>> {
     bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes.extend_from_slice(key);
     bytes.extend_from_slice(&word_count.to_le_bytes());
-    let mut payload = Vec::with_capacity(payload_bytes);
+    let digest_offset = bytes.len();
+    bytes.extend_from_slice(&[0u8; 32]);
     for word in words {
-        payload.extend_from_slice(&word.to_le_bytes());
+        bytes.extend_from_slice(&word.to_le_bytes());
     }
-    bytes.extend_from_slice(&Sha256::digest(&payload));
-    bytes.extend_from_slice(&payload);
+    let digest = Sha256::digest(&bytes[HEADER_BYTES..]);
+    bytes[digest_offset..HEADER_BYTES].copy_from_slice(&digest);
     Some(bytes)
 }
 
@@ -122,7 +130,11 @@ fn validate_spirv(words: &[u32]) -> Result<(), String> {
     // wgpu 30 parses ShaderSource::SpirV with this same Naga front end.
     // Validate the emitted artifact before it reaches create_shader_module:
     // WGSL validation alone cannot catch a writer/reader round-trip mismatch.
-    let options = naga::front::spv::Options::default();
+    let options = naga::front::spv::Options {
+        adjust_coordinate_space: false,
+        strict_capabilities: true,
+        block_ctx_dump_prefix: None,
+    };
     let module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
         .parse()
         .map_err(|error| format!("SPIR-V round-trip parse: {error:?}"))?;
@@ -137,7 +149,13 @@ pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
         .map_err(|error| format!("WGSL validation: {error:?}"))?;
-    let options = spv::Options::default();
+    let mut options = spv::Options::default();
+    // Cached SPIR-V is re-imported into Naga by wgpu (`ShaderSource::SpirV`)
+    // before backend translation; leaving ADJUST_COORDINATE_SPACE enabled
+    // bakes a Position.y negation into vertex shaders and flips them upside down.
+    options
+        .flags
+        .remove(spv::WriterFlags::ADJUST_COORDINATE_SPACE);
     spv::write_vec(&module, &info, &options, None)
         .map_err(|error| format!("SPIR-V emit: {error:?}"))
 }
@@ -267,6 +285,13 @@ fn resolve_spirv(label: &'static str, source: &'static str) -> Option<(Arc<[u32]
             return None;
         }
     }
+    let marker = wgsl_only_marker_path(&key);
+    if marker.is_file() {
+        if let Ok(mut guard) = memory_cache().lock() {
+            guard.failed_wgsl_only.insert(key);
+        }
+        return None;
+    }
     if let Some(words) = load(&key) {
         let arc: Arc<[u32]> = Arc::from(words);
         if let Ok(mut guard) = memory_cache().lock() {
@@ -287,6 +312,15 @@ fn resolve_spirv(label: &'static str, source: &'static str) -> Option<(Arc<[u32]
             eprintln!(
                 "[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}"
             );
+            if let Some(parent) = marker.parent() {
+                if let Err(dir_err) = fs::create_dir_all(parent) {
+                    eprintln!("[Raywatcher] {label}: could not create shader cache dir: {dir_err}");
+                } else if let Err(write_err) = fs::write(&marker, FORMAT_VERSION.to_le_bytes()) {
+                    eprintln!(
+                        "[Raywatcher] {label}: could not write shader cache marker: {write_err}"
+                    );
+                }
+            }
             if let Ok(mut guard) = memory_cache().lock() {
                 guard.failed_wgsl_only.insert(key);
             }
@@ -306,9 +340,20 @@ pub(super) fn prewarm_shaders(shaders: &[(&'static str, &'static str)]) {
         }
         return;
     }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(shaders.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for &(label, source) in shaders {
-            scope.spawn(move || {
+        for _ in 0..workers {
+            let next_ref = &next;
+            scope.spawn(move || loop {
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                let Some(&(label, source)) = shaders.get(idx) else {
+                    break;
+                };
                 // The cache warm-up is a side effect; failures are logged by
                 // resolve_spirv and leave the normal WGSL path available.
                 let _prewarm_result = resolve_spirv(label, source);
@@ -343,7 +388,9 @@ pub(super) fn create_shader_module(
 ) -> wgpu::ShaderModule {
     match resolve_spirv(label, source) {
         Some((words, status)) => {
-            eprintln!("[Raywatcher] shader {status}: {label}");
+            if status != "memory hit" {
+                eprintln!("[Raywatcher] shader {status}: {label}");
+            }
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::SpirV(Cow::Borrowed(&words)),
@@ -370,6 +417,11 @@ fn shared_pipeline_cache() -> &'static Mutex<Option<wgpu::PipelineCache>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+fn last_saved_pipeline_hash() -> &'static Mutex<Option<[u8; 32]>> {
+    static HASH: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+    HASH.get_or_init(|| Mutex::new(None))
+}
+
 /// Returns a persistent `wgpu::PipelineCache` for Raywatcher pipelines when
 /// the active backend/adapter exposes `wgpu::Features::PIPELINE_CACHE`.
 ///
@@ -389,10 +441,12 @@ pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCach
         }
         return None;
     }
-    if let Ok(guard) = shared_pipeline_cache().lock() {
-        if let Some(existing) = guard.as_ref() {
-            return Some(existing.clone());
-        }
+    let mut guard = match shared_pipeline_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(existing) = guard.as_ref() {
+        return Some(existing.clone());
     }
     let path = pipeline_cache_path();
     let initial = match fs::metadata(&path) {
@@ -401,6 +455,11 @@ pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCach
         }
         _ => None,
     };
+    if let Some(bytes) = initial.as_deref() {
+        if let Ok(mut saved) = last_saved_pipeline_hash().lock() {
+            *saved = Some(Sha256::digest(bytes).into());
+        }
+    }
     let created = unsafe {
         device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
             label: Some("raywatcher pipeline cache"),
@@ -408,9 +467,7 @@ pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCach
             fallback: true,
         })
     };
-    if let Ok(mut guard) = shared_pipeline_cache().lock() {
-        *guard = Some(created.clone());
-    }
+    *guard = Some(created.clone());
     Some(created)
 }
 
@@ -425,6 +482,12 @@ pub(crate) fn save_pipeline_cache(cache: Option<&wgpu::PipelineCache>) {
     };
     if bytes.is_empty() || bytes.len() > PIPELINE_CACHE_MAX_BYTES {
         return;
+    }
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    if let Ok(saved) = last_saved_pipeline_hash().lock() {
+        if saved.as_ref() == Some(&digest) {
+            return;
+        }
     }
     let path = pipeline_cache_path();
     let Some(parent) = path.parent() else {
@@ -452,12 +515,19 @@ pub(crate) fn save_pipeline_cache(cache: Option<&wgpu::PipelineCache>) {
         drop(file);
         fs::rename(&temp, &path)
     })();
-    if let Err(error) = result {
-        remove_cache_file(&temp, "removing temporary pipeline cache");
-        eprintln!(
-            "[Raywatcher] could not write pipeline cache {}: {error}",
-            path.display()
-        );
+    match result {
+        Ok(()) => {
+            if let Ok(mut saved) = last_saved_pipeline_hash().lock() {
+                *saved = Some(digest);
+            }
+        }
+        Err(error) => {
+            remove_cache_file(&temp, "removing temporary pipeline cache");
+            eprintln!(
+                "[Raywatcher] could not write pipeline cache {}: {error}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -493,5 +563,38 @@ mod tests {
     fn naga_compiles_wgsl_to_spirv() {
         let words = compile_wgsl_to_spirv("@compute @workgroup_size(1) fn main() {}").unwrap();
         assert_eq!(words.first().copied(), Some(SPIRV_MAGIC));
+    }
+
+    #[test]
+    fn spirv_cache_does_not_flip_vertex_position_y() {
+        let wgsl_src = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }";
+        let words = compile_validated_wgsl_to_spirv(wgsl_src).unwrap();
+        let module = naga::front::spv::Frontend::new(
+            words.iter().copied(),
+            &naga::front::spv::Options {
+                adjust_coordinate_space: false,
+                strict_capabilities: true,
+                block_ctx_dump_prefix: None,
+            },
+        )
+        .parse()
+        .unwrap();
+        let has_negate = module.entry_points[0]
+            .function
+            .expressions
+            .iter()
+            .any(|(_, expr)| {
+                matches!(
+                    expr,
+                    naga::Expression::Unary {
+                        op: naga::UnaryOperator::Negate,
+                        ..
+                    }
+                )
+            });
+        assert!(
+            !has_negate,
+            "cached SPIR-V must not negate vertex Position.y via ADJUST_COORDINATE_SPACE"
+        );
     }
 }

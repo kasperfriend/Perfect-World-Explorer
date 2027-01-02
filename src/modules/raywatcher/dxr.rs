@@ -2239,7 +2239,9 @@ mod imp {
                     buf.map_persistent()?;
                     *reusable_instance_desc = Some(buf);
                 }
-                let instance_desc_ref = reusable_instance_desc.as_ref().unwrap();
+                let instance_desc_ref = reusable_instance_desc
+                    .as_ref()
+                    .ok_or("DXR instance desc buffer missing")?;
                 let tlas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
                     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
@@ -2320,14 +2322,21 @@ mod imp {
                     buf.is_scratch = true;
                     *reusable_scratch = Some((new_cap, buf));
                 }
-                let scratch_after_bytes = reusable_scratch.as_ref().unwrap().0;
+                let scratch_after_bytes = reusable_scratch
+                    .as_ref()
+                    .ok_or("DXR static scratch buffer missing")?
+                    .0;
                 eprintln!(
                     "[MEM] DXR reusable_scratch static before={:.1} MiB after={:.1} MiB required={:.1} MiB",
                     scratch_before_bytes as f64 / (1024.0 * 1024.0),
                     scratch_after_bytes as f64 / (1024.0 * 1024.0),
                     scratch_size as f64 / (1024.0 * 1024.0),
                 );
-                let scratch_gpu_va = reusable_scratch.as_ref().unwrap().1.gpu_va;
+                let scratch_gpu_va = reusable_scratch
+                    .as_ref()
+                    .ok_or("DXR static scratch buffer missing")?
+                    .1
+                    .gpu_va;
 
                 // First submit: upload scene buffers, build the BLAS, and emit
                 // the compacted-size UINT64 as part of that build. D3D12's
@@ -2977,7 +2986,10 @@ mod imp {
                     buf.map_persistent()?;
                     self.dyn_verts[s] = Some((cap, buf));
                 }
-                let vbuf = &self.dyn_verts[s].as_ref().unwrap().1;
+                let vbuf = &self.dyn_verts[s]
+                    .as_ref()
+                    .ok_or("DXR dynamic vertex buffer missing")?
+                    .1;
                 vbuf.write_upload(bytemuck::cast_slice(&verts[..vcount]))?;
 
                 let geom = GeometryDesc {
@@ -3066,7 +3078,11 @@ mod imp {
                     )?;
                     self.dyn_blas[s] = Some((cap, buf));
                 }
-                let blas_gpu_va = self.dyn_blas[s].as_ref().unwrap().1.gpu_va;
+                let blas_gpu_va = self.dyn_blas[s]
+                    .as_ref()
+                    .ok_or("DXR dynamic BLAS buffer missing")?
+                    .1
+                    .gpu_va;
                 if update_blas {
                     blas_inputs.flags |=
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
@@ -3099,7 +3115,9 @@ mod imp {
                     insts.as_ptr() as *const u8,
                     size_of::<InstanceDesc>() * 2,
                 );
-                let inst_ref = self.dyn_inst_desc[s].as_ref().unwrap();
+                let inst_ref = self.dyn_inst_desc[s]
+                    .as_ref()
+                    .ok_or("DXR dynamic instance desc buffer missing")?;
                 inst_ref.write_upload(inst_bytes)?;
 
                 let mut tlas_inputs = BuildAsInputs {
@@ -3157,7 +3175,11 @@ mod imp {
                     buf.is_scratch = true;
                     self.reusable_scratch = Some((cap, buf));
                 }
-                let scratch_after_bytes = self.reusable_scratch.as_ref().unwrap().0;
+                let scratch_after_bytes = self
+                    .reusable_scratch
+                    .as_ref()
+                    .ok_or("DXR dynamic scratch buffer missing")?
+                    .0;
                 eprintln!(
                     "[MEM] DXR reusable_scratch dynamic before={:.1} MiB after={:.1} MiB required={:.1} MiB",
                     scratch_before_bytes as f64 / (1024.0 * 1024.0),
@@ -3190,12 +3212,21 @@ mod imp {
                     )?;
                     self.dyn_tlas[s] = Some((cap, buf));
                 }
-                let tlas_gpu_va = self.dyn_tlas[s].as_ref().unwrap().1.gpu_va;
+                let tlas_gpu_va = self.dyn_tlas[s]
+                    .as_ref()
+                    .ok_or("DXR dynamic TLAS buffer missing")?
+                    .1
+                    .gpu_va;
                 if update_tlas {
                     tlas_inputs.flags |=
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
                 }
-                let scratch_va = self.reusable_scratch.as_ref().unwrap().1.gpu_va;
+                let scratch_va = self
+                    .reusable_scratch
+                    .as_ref()
+                    .ok_or("DXR dynamic scratch buffer missing")?
+                    .1
+                    .gpu_va;
 
                 let slot_idx = match self.ring.try_acquire("DXR-DynAS")? {
                     Some(index) => index,

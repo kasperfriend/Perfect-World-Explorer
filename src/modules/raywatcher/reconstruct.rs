@@ -287,7 +287,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
     let mv_scale = vec2<f32>(1.0, 1.0);
     var mv_px = vec2<f32>(0.0);
     let obj_mv = textureLoad(src_object_mv, dcoord, 0);
-    let obj_coverage = textureLoad(src_object_coverage, dcoord, 0).x;
+    let obj_coverage = saturate(textureLoad(src_object_coverage, dcoord, 0).x);
     if (obj_coverage > 0.5) {
         mv_px = obj_mv.xy * mv_scale;
     } else if (prep_u.flags.z > 0.5) {
@@ -306,20 +306,20 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
             // translation, then project that direction through the previous VP.
             let p_far = prep_u.inv_unjittered_vp * vec4<f32>(ndc, 0.0, 1.0);
             let p_near = prep_u.inv_unjittered_vp * vec4<f32>(ndc, 1.0, 1.0);
-            let far_w = max(abs(p_far.w), 1e-8) * sign(p_far.w);
-            let near_w = max(abs(p_near.w), 1e-8) * sign(p_near.w);
+            let far_w = max(abs(p_far.w), 1e-8) * select(-1.0, 1.0, p_far.w >= 0.0);
+            let near_w = max(abs(p_near.w), 1e-8) * select(-1.0, 1.0, p_near.w >= 0.0);
             let direction = p_far.xyz / far_w - p_near.xyz / near_w;
             let prev_clip = prep_u.prev_unjittered_vp * vec4<f32>(direction, 0.0);
-            if (abs(prev_clip.w) > 1e-5) {
-                let prev_ndc = prev_clip.xy / prev_clip.w;
+            if (prev_clip.w > 1e-4) {
+                let prev_ndc = prev_clip.xy / max(prev_clip.w, 1e-4);
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
                 mv_px = (prev_uv - uv_unjittered) * input_dim;
             }
         } else {
             // Finite geometry uses the f64-precomputed unjittered clip delta.
             let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0);
-            if (abs(prev_clip.w) > 1e-5) {
-                let prev_ndc = prev_clip.xyz / prev_clip.w;
+            if (prev_clip.w > 1e-4) {
+                let prev_ndc = prev_clip.xyz / max(prev_clip.w, 1e-4);
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
                 mv_px = (prev_uv - uv_unjittered) * input_dim;
             }
@@ -363,7 +363,7 @@ fn depth_aware_grid_guides(
     let grid_dim_u = textureDimensions(src_grid_position);
     let render_dim_u = textureDimensions(src_depth);
     let grid_dim = vec2<i32>(grid_dim_u);
-    let grid_max = grid_dim - vec2<i32>(1);
+    let grid_max = max(grid_dim - vec2<i32>(1), vec2<i32>(0));
 
     // At native ray-grid resolution there is no upsample to perform. Keep
     // exact texel correspondence instead of filtering neighbouring pixels.
@@ -394,8 +394,9 @@ fn depth_aware_grid_guides(
             let tap = clamp(base_coord + vec2<i32>(ox, oy), vec2<i32>(0), grid_max);
             let candidate = textureLoad(src_grid_position, tap, 0);
             let candidate_normal_raw = textureLoad(src_normals, tap, 0).xyz;
-            if (candidate.w > 0.0 && length(candidate_normal_raw) > 1e-4) {
-                let candidate_normal = normalize(candidate_normal_raw);
+            let cn2 = dot(candidate_normal_raw, candidate_normal_raw);
+            if (candidate.w > 0.0 && cn2 > 1e-8 && cn2 < 1e8) {
+                let candidate_normal = candidate_normal_raw * inverseSqrt(max(cn2, 1e-8));
                 let plane_delta = abs(dot(target_position - candidate.xyz, candidate_normal));
                 if (plane_delta < best_plane_delta) {
                     best_plane_delta = plane_delta;
@@ -409,10 +410,11 @@ fn depth_aware_grid_guides(
     }
 
     let reference_raw_normal = textureLoad(src_normals, reference_coord, 0).xyz;
+    let ref_n2 = dot(reference_raw_normal, reference_raw_normal);
     let reference_normal = select(
         vec3<f32>(0.0, 1.0, 0.0),
-        normalize(reference_raw_normal),
-        length(reference_raw_normal) > 1e-4,
+        reference_raw_normal * inverseSqrt(max(ref_n2, 1e-8)),
+        ref_n2 > 1e-8,
     );
     let inv_surface_scale = 1.0 / max(tolerance * 0.5, 0.02);
     var colour_sum = vec4<f32>(0.0);
@@ -429,20 +431,25 @@ fn depth_aware_grid_guides(
                 continue;
             }
             let tap_normal_raw = textureLoad(src_normals, tap, 0);
-            if (length(tap_normal_raw.xyz) <= 1e-4) {
+            let tn2 = dot(tap_normal_raw.xyz, tap_normal_raw.xyz);
+            if (tn2 <= 1e-8 || tn2 > 1e8) {
                 continue;
             }
-            let tap_normal = normalize(tap_normal_raw.xyz);
+            let tap_normal = tap_normal_raw.xyz * inverseSqrt(max(tn2, 1e-8));
             let surface_delta = abs(dot(target_position - candidate.xyz, tap_normal));
             if (surface_delta > tolerance) {
                 continue;
             }
-            let ndot = max(dot(reference_normal, tap_normal), 0.0);
+            let ndot = dot(reference_normal, tap_normal);
+            if (ndot <= 0.0) {
+                continue;
+            }
+            let n2 = ndot * ndot;
+            let n4 = n2 * n2;
+            let n8 = n4 * n4;
+            let w_normal = n8 * n8;
             let spatial_delta = vec2<f32>(tap) - grid_f;
-            let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));
-            let w_surface = exp(-surface_delta * inv_surface_scale);
-            let w_normal = pow(ndot, 16.0);
-            let weight = w_spatial * w_surface * w_normal;
+            let weight = exp2(clamp((-0.5 * dot(spatial_delta, spatial_delta) - surface_delta * inv_surface_scale) * 1.442695, -57.707802, 0.0)) * w_normal;
             if (weight <= 1e-6) {
                 continue;
             }
@@ -455,14 +462,16 @@ fn depth_aware_grid_guides(
     }
 
     if (weight_sum > 1e-5) {
-        result.colour = colour_sum / weight_sum;
-        result.reflection = reflection_sum / weight_sum;
-        let averaged_normal = normal_sum.xyz / weight_sum;
+        let inv_ws = 1.0 / max(weight_sum, 1e-5);
+        result.colour = max(colour_sum * inv_ws, vec4<f32>(0.0));
+        result.reflection = max(reflection_sum / weight_sum, vec4<f32>(0.0));
+        let averaged_normal = normal_sum.xyz / max(weight_sum, 1e-5);
+        let avg_n2 = dot(averaged_normal, averaged_normal);
         result.normal = vec4<f32>(
-            select(reference_normal, normalize(averaged_normal), length(averaged_normal) > 1e-4),
+            select(reference_normal, averaged_normal * inverseSqrt(max(avg_n2, 1e-8)), avg_n2 > 1e-8),
             normal_sum.w / weight_sum,
         );
-        result.albedo = albedo_sum / weight_sum;
+        result.albedo = clamp(albedo_sum / max(weight_sum, 1e-5), vec4<f32>(0.0), vec4<f32>(1.0));
         result.valid = 1u;
     } else {
         // If all neighbours were rejected by the bilateral weights, retain the
@@ -484,12 +493,12 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     // DLSS RR runs at the render extent (input == output), not at the lower
     // ray-grid extent: the color input carries the full-resolution raster plus
     // a depth-matched ray-grid sample, and depth is in render pixels.
-    let depth_dim = vec2<f32>(textureDimensions(src_depth));
-    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
+    let depth_dim = max(vec2<f32>(textureDimensions(src_depth)), vec2<f32>(1.0));
+    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), max(depth_dim - vec2<f32>(1.0), vec2<f32>(0.0))));
     let d = textureLoad(src_depth, dcoord, 0);
 
-    let rdim = vec2<f32>(textureDimensions(src_raster));
-    let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), rdim - vec2<f32>(1.0)));
+    let rdim = max(vec2<f32>(textureDimensions(src_raster)), vec2<f32>(1.0));
+    let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), max(rdim - vec2<f32>(1.0), vec2<f32>(0.0))));
     let raster_rgb = textureLoad(src_raster, rcoord, 0).rgb;
 
     // Sky pixels pass through 100% untouched so clouds never ghost and rooftop
@@ -512,16 +521,16 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     // Reconstruct the exact world-space raster surface position. The depth
     // texture was rasterised with projection jitter, so remove it before
     // unprojecting through the unjittered inverse view-projection.
-    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / max(depth_dim, vec2<f32>(1.0));
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
-    let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
+    let view_abs_w = max(abs(view_position.w), 1e-6);
     let linear_depth = clamp(
-        abs(view_position.z) / max(abs(view_position.w), 1e-6),
+        abs(view_position.z) / view_abs_w,
         1e-3,
         max(prep_u.flags.w, 1e-3),
     );
-    let ray_distance = length(view_position.xyz / view_w);
+    let ray_distance = length(view_position.xyz) / max(view_abs_w, 1e-6);
     let world_position = prep_u.inv_unjittered_vp * vec4<f32>(depth_ndc, d, 1.0);
     let world_w = select(
         max(abs(world_position.w), 1e-8),
@@ -552,7 +561,7 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     let full_albedo = clamp(raster_rgb * effective_scene_gain, vec3<f32>(0.002), vec3<f32>(0.92));
     let is_water = n.w <= 0.12;
     let modulated_gi = select(full_albedo * c.rgb, c.rgb, is_water);
-    let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
+    let base_rgb = select(c.rgb, max(raster_rgb * saturate(c.a) + modulated_gi, vec3<f32>(0.0)), layered);
     out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
     let rough = clamp(n.w, 0.02, 1.0);
     // DLSS RR consumes view-space linear depth.
@@ -587,11 +596,11 @@ fn fs_primary(i: VOut) -> FOutPrimary {
 // feed the primary color output.
 @fragment
 fn fs_secondary(i: VOut) -> FOutSecondary {
-    let depth_dim = vec2<f32>(textureDimensions(src_depth));
+    let depth_dim = max(vec2<f32>(textureDimensions(src_depth)), vec2<f32>(1.0));
     let input_dim = depth_dim;
-    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
+    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), max(depth_dim - vec2<f32>(1.0), vec2<f32>(0.0))));
     let d = textureLoad(src_depth, dcoord, 0);
-    let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / max(depth_dim, vec2<f32>(1.0));
     let mv_px = pixel_motion(uv_c, d, dcoord, input_dim);
     var out: FOutSecondary;
     out.motion = vec4<f32>(mv_px, 0.0, 0.0);
@@ -601,11 +610,11 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
         return out;
     }
     // Match the primary pass: unproject the same unjittered raster pixel.
-    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / max(depth_dim, vec2<f32>(1.0));
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
-    let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
-    let ray_distance = length(view_position.xyz / view_w);
+    let view_abs_w = max(abs(view_position.w), 1e-6);
+    let ray_distance = length(view_position.xyz) / max(view_abs_w, 1e-6);
     let world_position = prep_u.inv_unjittered_vp * vec4<f32>(depth_ndc, d, 1.0);
     let world_w = select(
         max(abs(world_position.w), 1e-8),
@@ -1355,10 +1364,13 @@ mod dlss_rr {
         /// its first native use.
         fn initialize_first_frame_validation_pixels(&self, queue: &wgpu::Queue) {
             let (width, height) = self.output_extent;
+            if width == 0 || height == 0 {
+                return;
+            }
             for (index, (grid_x, grid_y)) in RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate()
             {
-                let x = (width.saturating_mul(grid_x) / 4).min(width - 1);
-                let y = (height.saturating_mul(grid_y) / 4).min(height - 1);
+                let x = (width.saturating_mul(grid_x) / 4).min(width.saturating_sub(1));
+                let y = (height.saturating_mul(grid_y) / 4).min(height.saturating_sub(1));
                 let mut sentinel = [0u8; 8];
                 for channel in 0..3 {
                     sentinel[channel * 2..channel * 2 + 2]
@@ -1574,15 +1586,18 @@ mod dlss_rr {
                 let diffuse = std::array::from_fn::<_, 4, _>(|c| read_half(3, sample, c));
                 let specular = std::array::from_fn::<_, 4, _>(|c| read_half(4, sample, c));
                 let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
-                let depth = f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                let depth = bytes.get(depth_at..depth_at + 4).and_then(|s| s.try_into().ok()).map(f32::from_ne_bytes).unwrap_or(0.0);
                 let motion = [read_half(6, sample, 0), read_half(6, sample, 1)];
                 format!("n={normals:04x?} da={diffuse:04x?} sa={specular:04x?} d={depth:.4} mv={motion:04x?}")
             }).collect();
             let guide_valid = (0..SAMPLE_COUNT)
                 .filter(|&sample| {
                     let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
-                    let depth =
-                        f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                    let depth = bytes
+                        .get(depth_at..depth_at + 4)
+                        .and_then(|s| s.try_into().ok())
+                        .map(f32::from_ne_bytes)
+                        .unwrap_or(0.0);
                     let normals_alpha = read_half(2, sample, 3);
                     let diffuse_alpha = read_half(3, sample, 3);
                     let specular_alpha = read_half(4, sample, 3);
@@ -2452,7 +2467,7 @@ mod dlss_rr {
                     (0..EXTENT).map(move |x| {
                         let ndc_x = ((x as f32 + 0.5) / EXTENT as f32) * 2.0 - 1.0;
                         let ndc_y = 1.0 - ((y as f32 + 0.5) / EXTENT as f32) * 2.0;
-                        let distance = (ndc_x * ndc_x + ndc_y * ndc_y + 0.25).sqrt();
+                        let distance = (ndc_x * ndc_x + ndc_y * ndc_y + 0.25).max(0.0).sqrt();
                         [0.0, 0.0, 0.0, distance]
                     })
                 })
@@ -3249,11 +3264,11 @@ mod dlss_rr_guide_tests {
         assert!(PREP_SHADER.contains("target_position - candidate.xyz, candidate_normal"));
         assert!(PREP_SHADER.contains("target_position - candidate.xyz, tap_normal"));
         assert!(
-            PREP_SHADER.contains("let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));")
+            PREP_SHADER.contains("dot(spatial_delta, spatial_delta)")
+                && PREP_SHADER.contains("surface_delta * inv_surface_scale")
         );
-        assert!(PREP_SHADER.contains("let w_surface = exp(-surface_delta * inv_surface_scale);"));
         assert!(!PREP_SHADER.contains("abs(candidate_distance - target_distance)"));
-        assert!(PREP_SHADER.contains("let w_normal = pow(ndot, 16.0);"));
+        assert!(PREP_SHADER.contains("let w_normal = n8 * n8;"));
         assert!(PREP_SHADER.contains("let raw_c = guides.colour;"));
         assert!(PREP_SHADER.contains("let raw_r = guides.reflection;"));
         assert!(PREP_SHADER.contains("let raw_n = guides.normal;"));
@@ -3284,7 +3299,7 @@ mod dlss_rr_surface_plane_tests {
     #[test]
     fn points_on_the_same_sloped_terrain_plane_match_even_with_radial_depth_delta() {
         let normal = Vec3::new(0.35, 0.91, -0.22).normalize();
-        let tangent = normal.cross(Vec3::Y).normalize();
+        let tangent = normal.cross(Vec3::Y).normalize_or_zero();
         // Choose a point whose radial direction has a tangent component:
         // two points on this same slope then differ radially despite sharing
         // exactly the same tangent plane.
@@ -3407,7 +3422,7 @@ mod dlss_rr_motion_and_exposure_regression_tests {
         assert!(PREP_SHADER.contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz"));
         assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
         assert!(PREP_SHADER
-            .contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim"));
+            .contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / max(depth_dim, vec2<f32>(1.0))"));
         assert!(
             PREP_SHADER.contains("depth_aware_grid_guides(i.uv, target_position, ray_distance)"),
             "grid sample selection must stay in the rasterized pixel's screen footprint"
@@ -3429,7 +3444,7 @@ mod dlss_rr_motion_and_exposure_regression_tests {
             glam::Vec2::new(-0.3125, 0.4375),
             glam::Vec2::ZERO,
         ] {
-            let raster_sample = current_unjittered + jitter / extent;
+            let raster_sample = current_unjittered + jitter / extent.max(glam::Vec2::splat(1.0));
             let recovered = raster_sample - jitter / extent;
             assert!((recovered - current_unjittered).length() < 1e-7);
             let motion = (current_unjittered - recovered) * extent;

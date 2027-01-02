@@ -130,7 +130,7 @@ pub fn medium_altitude_density(world_y: f32, floor_y: f32, medium_height: f32) -
     {
         return 0.0;
     }
-    let altitude = ((world_y - floor_y) / medium_height).clamp(0.0, 1.0);
+    let altitude = ((world_y - floor_y) / medium_height.max(1e-4)).clamp(0.0, 1.0);
     smoothstep(0.0, 0.24, altitude)
 }
 
@@ -155,15 +155,29 @@ pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f
     let u0 = (step as f32 / count).clamp(0.0, 1.0);
     let u1 = ((step + 1) as f32 / count).clamp(0.0, 1.0);
     let distance = max_distance.max(0.0);
-    let start = u0.powf(1.45) * distance;
-    let end = u1.powf(1.45) * distance;
-    start + (end - start) * jitter.clamp(0.0, 1.0)
+    let start = u0.clamp(0.0, 1.0).powf(1.45) * distance;
+    let end = u1.clamp(0.0, 1.0).powf(1.45) * distance;
+    let j = if jitter.is_finite() {
+        jitter.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    start + (end - start) * j
 }
 
 pub fn phase_hg(cos_theta: f32, anisotropy: f32) -> f32 {
-    let g = anisotropy.clamp(-0.95, 0.95);
-    let c = cos_theta.clamp(-1.0, 1.0);
-    let denominator = (1.0 + g * g - 2.0 * g * c).max(1.0e-5).powf(1.5);
+    let g = if anisotropy.is_finite() {
+        anisotropy.clamp(-0.95, 0.95)
+    } else {
+        0.0
+    };
+    let c = if cos_theta.is_finite() {
+        cos_theta.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let base = (1.0 + g * g - 2.0 * g * c).max(1.0e-5);
+    let denominator = base * base.sqrt();
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denominator)
 }
 
@@ -808,7 +822,12 @@ mod gpu {
             };
             let moon_angular_radius = 0.0045;
             let sun_radiance = if sun_on {
-                frame.sun.colour * frame.sun.intensity
+                let r = frame.sun.colour * frame.sun.intensity;
+                if r.is_finite() {
+                    r.max(Vec3::ZERO)
+                } else {
+                    Vec3::ZERO
+                }
             } else {
                 Vec3::ZERO
             };
@@ -821,18 +840,77 @@ mod gpu {
                 Vec3::ZERO
             };
             let params = MarchParams {
-                inv_view_projection: frame.inv_view_projection.to_cols_array_2d(),
-                eye: frame.eye.extend(1.0).to_array(),
-                sun_dir: sun_transform.direction.extend(0.0).to_array(),
-                moon_dir: moon_transform.direction.extend(0.0).to_array(),
+                inv_view_projection: if frame.inv_view_projection.is_finite() {
+                    frame.inv_view_projection
+                } else {
+                    glam::Mat4::IDENTITY
+                }
+                .to_cols_array_2d(),
+                eye: if frame.eye.is_finite() {
+                    frame.eye
+                } else {
+                    Vec3::ZERO
+                }
+                .extend(1.0)
+                .to_array(),
+                sun_dir: if sun_transform.direction.is_finite() {
+                    sun_transform.direction
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
+                moon_dir: if moon_transform.direction.is_finite() {
+                    moon_transform.direction
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
                 sun_colour: sun_radiance.extend(0.0).to_array(),
                 moon_colour: Vec3::new(0.30, 0.48, 1.0).extend(0.0).to_array(),
-                sun_right: sun_transform.right.extend(0.0).to_array(),
-                sun_up: sun_transform.up.extend(0.0).to_array(),
-                sun_center: sun_transform.center.extend(1.0).to_array(),
-                moon_right: moon_transform.right.extend(0.0).to_array(),
-                moon_up: moon_transform.up.extend(0.0).to_array(),
-                moon_center: moon_transform.center.extend(1.0).to_array(),
+                sun_right: if sun_transform.right.is_finite() {
+                    sun_transform.right
+                } else {
+                    Vec3::X
+                }
+                .extend(0.0)
+                .to_array(),
+                sun_up: if sun_transform.up.is_finite() {
+                    sun_transform.up
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
+                sun_center: if sun_transform.center.is_finite() {
+                    sun_transform.center
+                } else {
+                    Vec3::ZERO
+                }
+                .extend(1.0)
+                .to_array(),
+                moon_right: if moon_transform.right.is_finite() {
+                    moon_transform.right
+                } else {
+                    Vec3::X
+                }
+                .extend(0.0)
+                .to_array(),
+                moon_up: if moon_transform.up.is_finite() {
+                    moon_transform.up
+                } else {
+                    Vec3::Y
+                }
+                .extend(0.0)
+                .to_array(),
+                moon_center: if moon_transform.center.is_finite() {
+                    moon_transform.center
+                } else {
+                    Vec3::ZERO
+                }
+                .extend(1.0)
+                .to_array(),
                 config: [
                     MAP_COVERAGE,
                     MAP_MAX_DISTANCE,
@@ -840,11 +918,23 @@ mod gpu {
                     settings.godrays_intensity,
                 ],
                 medium: [
-                    settings.godrays_medium_density,
-                    settings.godrays_medium_height,
+                    if settings.godrays_medium_density.is_finite() {
+                        settings.godrays_medium_density.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if settings.godrays_medium_height.is_finite() {
+                        settings.godrays_medium_height.max(1.0)
+                    } else {
+                        100.0
+                    },
                     // Keep the lower medium boundary below the camera instead of
                     // assuming every PW zone uses the same world-space elevation.
-                    frame.eye.y - settings.godrays_medium_height * 0.35,
+                    if frame.eye.y.is_finite() && settings.godrays_medium_height.is_finite() {
+                        frame.eye.y - settings.godrays_medium_height.max(1.0) * 0.35
+                    } else {
+                        0.0
+                    },
                     0.82,
                 ],
                 scattering: [
@@ -1018,9 +1108,9 @@ mod gpu {
                         ],
                     }));
             }
-            let temporal_bg = self.temporal_bindings[read]
-                .as_ref()
-                .expect("god-ray temporal binding initialized");
+            let Some(temporal_bg) = self.temporal_bindings[read].as_ref() else {
+                return;
+            };
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_START);
             }
@@ -1031,7 +1121,9 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.march_pipeline);
                 pass.set_bind_group(0, &march_bg, &[]);
-                pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
+                if hw > 0 && hh > 0 {
+                    pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
+                }
             }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1040,13 +1132,17 @@ mod gpu {
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
                 pass.set_bind_group(0, temporal_bg, &[]);
-                pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
+                if hw > 0 && hh > 0 {
+                    pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
+                }
             }
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_END);
             }
             self.history_index = write;
-            self.previous_view_projection = Some(unjittered_view_projection);
+            if unjittered_view_projection.is_finite() {
+                self.previous_view_projection = Some(unjittered_view_projection);
+            }
             self.previous_sources = Some(sources);
             self.previous_light_directions = Some(light_directions);
             self.previous_map_centers = Some(map_centers);
@@ -1186,9 +1282,9 @@ mod gpu {
                         ],
                     }));
             }
-            let bg = self.composite_bindings[history_index]
-                .as_ref()
-                .expect("god-ray composite binding initialized");
+            let Some(bg) = self.composite_bindings[history_index].as_ref() else {
+                return;
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher additive god-ray composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1227,7 +1323,7 @@ struct MarchParams {
 @group(0) @binding(6) var out_rays:texture_storage_2d<rgba16float,write>;
 
 fn map_uv(world:vec3<f32>,center:vec3<f32>,right:vec3<f32>,up:vec3<f32>)->vec2<f32>{
- let rel=world-center;return vec2<f32>(dot(rel,right),dot(rel,up))/p.config.x+vec2<f32>(0.5);
+ let rel=world-center;return vec2<f32>(dot(rel,right),dot(rel,up))/max(p.config.x,1e-4)+vec2<f32>(0.5);
 }
 fn footprint_fade(uv:vec2<f32>,dim:vec2<i32>)->f32{
  // Fade only inside the traced footprint. Outside it, visibility remains zero;
@@ -1242,20 +1338,21 @@ fn ign_dither(pixel:vec2<f32>,frame:u32)->f32{
  return fract(52.9829189*fract(dot(xy,vec2<f32>(0.06711056,0.00583715))));
 }
 fn static_tap_visibility(d:vec4<f32>,sample_depth:f32)->f32{
- if(d.y>=p.config.y){return clamp(d.x,0.0,1.0);}
+ if(d.y>=p.config.y){return saturate(d.x);}
  // Smooth 1.5-unit depth ramp avoids hard binary clipping at grazing intersections.
- return clamp(d.x,0.0,1.0)*smoothstep(d.y-0.5,d.y+1.0,sample_depth);
+ return saturate(d.x)*smoothstep(d.y-0.5,d.y+1.0,sample_depth);
 }
 fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
  if(stored_depth>=1.0){return 1.0;}
  let blocker_depth=stored_depth*p.config.y;
  return smoothstep(blocker_depth-0.5,blocker_depth+1.0,sample_depth);
 }
-fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec2<f32>{
+fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32,need_penumbra:bool)->vec2<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
- let dim=vec2<i32>(textureDimensions(map_tex));
+ let dim=max(vec2<i32>(textureDimensions(map_tex)),vec2<i32>(1));
  let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);
+ let base=vec2<i32>(floor(pos));let f=clamp(fract(pos),vec2<f32>(0.0),vec2<f32>(1.0));
+ let pen_scale=select(0.0,angular_radius*f32(dim.x)/max(p.config.x,1e-4),need_penumbra);
  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
  for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
   let raw_coord=base+vec2<i32>(x,y);
@@ -1264,9 +1361,9 @@ fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius
   if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
    let d=textureLoad(map_tex,raw_coord,0);
    average+=static_tap_visibility(d,depth)*w;
-   let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
-   let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
-   penumbra+=penumbra_texels*w;
+   if(need_penumbra&&d.y<p.config.y){
+    penumbra+=max(d.y-depth,0.0)*pen_scale*w;
+   }
   }
  }}
  let inv_w=select(0.0,1.0/max(weight_sum,1e-5),weight_sum>0.0);
@@ -1274,25 +1371,26 @@ fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
- let dim=vec2<i32>(textureDimensions(map_tex));
- let texel=vec2<f32>(1.0)/vec2<f32>(dim);
- let center=static_bilinear(map_tex,uv,depth,angular_radius);
+ let dim=max(vec2<i32>(textureDimensions(map_tex)),vec2<i32>(1));
+ let texel=vec2<f32>(1.0)/max(vec2<f32>(dim),vec2<f32>(1.0));
+ let center=static_bilinear(map_tex,uv,depth,angular_radius,true);
  let radius=clamp(center.y,0.55,2.25);
  let d0=vec2<f32>(0.70710678,0.70710678)*texel*radius;
  let d1=vec2<f32>(-0.70710678,0.70710678)*texel*radius;
- let s0=static_bilinear(map_tex,uv+d0,depth,angular_radius);
- let s1=static_bilinear(map_tex,uv-d0,depth,angular_radius);
- let s2=static_bilinear(map_tex,uv+d1,depth,angular_radius);
- let s3=static_bilinear(map_tex,uv-d1,depth,angular_radius);
+ let s0=static_bilinear(map_tex,uv+d0,depth,angular_radius,false);
+ let s1=static_bilinear(map_tex,uv-d0,depth,angular_radius,false);
+ let s2=static_bilinear(map_tex,uv+d1,depth,angular_radius,false);
+ let s3=static_bilinear(map_tex,uv-d1,depth,angular_radius,false);
  let filtered_visibility=center.x*0.36+(s0.x+s1.x+s2.x+s3.x)*0.16;
  let penumbra_factor=smoothstep(0.5,3.0,center.y);
  let fade=footprint_fade(uv,dim);
  return vec3<f32>(filtered_visibility*fade,0.0,penumbra_factor*fade);
 }
-fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec2<f32>{
+fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32,need_penumbra:bool)->vec2<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
- let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);
+ let dim=max(vec2<i32>(textureDimensions(tex)),vec2<i32>(1));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
+ let base=vec2<i32>(floor(pos));let f=clamp(fract(pos),vec2<f32>(0.0),vec2<f32>(1.0));
+ let pen_scale=select(0.0,angular_radius*f32(dim.x)/max(p.config.x,1e-4),need_penumbra);
  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
  for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
   let raw_coord=base+vec2<i32>(x,y);
@@ -1301,9 +1399,9 @@ fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f
   if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
    let stored_depth=textureLoad(tex,raw_coord,0);
    average+=dynamic_tap_visibility(stored_depth,depth)*w;
-   let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0);
-   let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
-   penumbra+=penumbra_texels*w;
+   if(need_penumbra&&stored_depth<1.0){
+    penumbra+=max(stored_depth*p.config.y-depth,0.0)*pen_scale*w;
+   }
   }
  }}
  let inv_w=select(0.0,1.0/max(weight_sum,1e-5),weight_sum>0.0);
@@ -1311,39 +1409,40 @@ fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
- let dim=vec2<i32>(textureDimensions(tex));
- let texel=vec2<f32>(1.0)/vec2<f32>(dim);
- let center=dynamic_bilinear(tex,uv,depth,angular_radius);
+ let dim=max(vec2<i32>(textureDimensions(tex)),vec2<i32>(1));
+ let texel=vec2<f32>(1.0)/max(vec2<f32>(dim),vec2<f32>(1.0));
+ let center=dynamic_bilinear(tex,uv,depth,angular_radius,true);
  let radius=clamp(center.y,0.55,2.25);
  let d0=vec2<f32>(0.70710678,0.70710678)*texel*radius;
  let d1=vec2<f32>(-0.70710678,0.70710678)*texel*radius;
- let s0=dynamic_bilinear(tex,uv+d0,depth,angular_radius);
- let s1=dynamic_bilinear(tex,uv-d0,depth,angular_radius);
- let s2=dynamic_bilinear(tex,uv+d1,depth,angular_radius);
- let s3=dynamic_bilinear(tex,uv-d1,depth,angular_radius);
+ let s0=dynamic_bilinear(tex,uv+d0,depth,angular_radius,false);
+ let s1=dynamic_bilinear(tex,uv-d0,depth,angular_radius,false);
+ let s2=dynamic_bilinear(tex,uv+d1,depth,angular_radius,false);
+ let s3=dynamic_bilinear(tex,uv-d1,depth,angular_radius,false);
  let filtered_visibility=center.x*0.36+(s0.x+s1.x+s2.x+s3.x)*0.16;
  let penumbra_factor=smoothstep(0.5,3.0,center.y);
  let fade=footprint_fade(uv,dim);
  return vec3<f32>(filtered_visibility*fade,0.0,penumbra_factor*fade);
 }
-fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
+fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let b=max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5);let den=b*sqrt(b);return (1.0-gg*gg)/(12.5663706*den);}
 @compute @workgroup_size(8,8,1)
 fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
  let pixel=min(
-  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*vec2<f32>(p.extents.xy)/vec2<f32>(f32(hw),f32(hh))),
-  p.extents.xy-vec2<u32>(1u));
- let uv=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(p.extents.xy);
+  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*vec2<f32>(p.extents.xy)/max(vec2<f32>(f32(hw),f32(hh)),vec2<f32>(1.0))),
+  max(p.extents.xy,vec2<u32>(1u))-vec2<u32>(1u));
+ let uv=(vec2<f32>(pixel)+vec2<f32>(0.5))/max(vec2<f32>(p.extents.xy),vec2<f32>(1.0));
  let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
  let far_h=p.inv_view_projection*vec4<f32>(ndc,0.0001,1.0);
- let far_world=far_h.xyz/max(abs(far_h.w),1e-5)*sign(far_h.w);
- let ray=normalize(far_world-p.eye.xyz);
+ let far_world=far_h.xyz/(max(abs(far_h.w),1e-5)*select(-1.0,1.0,far_h.w>=0.0));
+ let ray_raw=far_world-p.eye.xyz;
+ let ray=ray_raw*inverseSqrt(max(dot(ray_raw,ray_raw),1e-8));
  let depth=textureLoad(scene_depth,vec2<i32>(pixel),0);
  var surface_world=vec3<f32>(0.0);
  var max_dist=min(p.config.z,4096.0);
  if(depth>0.0){
   let h=p.inv_view_projection*vec4<f32>(ndc,depth,1.0);
-  let world=h.xyz/max(abs(h.w),1e-5)*sign(h.w);
+  let world=h.xyz/max(abs(h.w),1e-5)*select(-1.0,1.0,h.w>=0.0);
   surface_world=world;
   let surface_distance=distance(world,p.eye.xyz);
   // Reserve a receiver gap large enough to cover depth reconstruction and
@@ -1379,7 +1478,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  var moon_depth_origin=0.0;var moon_depth_step=0.0;
  if(p.quality.w!=0u){
   moon_uv_origin=map_uv(p.eye.xyz,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
-  moon_uv_step=vec2<f32>(dot(ray,p.moon_right.xyz),dot(ray,p.moon_up.xyz))/p.config.x;
+  moon_uv_step=vec2<f32>(dot(ray,p.moon_right.xyz),dot(ray,p.moon_up.xyz))/max(p.config.x,1e-4);
   moon_depth_origin=dot(p.eye.xyz-p.moon_center.xyz,p.moon_dir.xyz);
   moon_depth_step=dot(ray,p.moon_dir.xyz);
  }
@@ -1388,74 +1487,72 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  // exponential segment boundaries still concentrate samples near the camera.
  let dither=ign_dither(vec2<f32>(id.xy)+vec2<f32>(0.5),p.quality.x);
  var segment_start=0.0;
+ let inv_steps=1.0/max(f32(steps),1.0);
+ let inv_medium_y=1.0/max(p.medium.y,1.0);
+ let soft_start=max_dist*0.15;
+ let soft_end=max_dist*0.90;
+ let scatter_y_clamp=saturate(p.scattering.y);
+ let sun_active=sun_horizon>0.0&&p.quality.z!=0u;
+ let moon_active=moon_horizon>0.0&&p.quality.w!=0u;
+ let sun_base_col=max(p.sun_colour.rgb,vec3<f32>(0.0))*(max(sun_horizon,0.0)*0.48);
+ let moon_base_col=max(p.moon_colour.rgb,vec3<f32>(0.0))*(max(moon_horizon,0.0)*max(lunar_illumination,0.0)*0.48);
  for(var i=0u;i<steps;i=i+1u){
-  let u1=f32(i+1u)/f32(steps);
+  let u1=f32(i+1u)*inv_steps;
   let t0=segment_start;
   let t1=pow(u1,1.45)*max_dist;
   segment_start=t1;
-  // Sub-segment interleaved gradient noise breaks up long-ray slicing bands
-  // and resolves smoothly via bilinear temporal reprojection.
   let t=mix(t0,t1,dither);
   let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
-  let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
   let world=p.eye.xyz+ray*t;
-  let altitude=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
-  // Keep the datum below the visible world, but bring the medium up to
-  // useful density near normal camera height. Receiver clearance is handled
-  // separately below; a second height-above-surface gate would erase nearly
-  // every sample on terrain-facing rays from a ground-level camera.
+  let altitude=saturate((world.y-p.medium.z)*inv_medium_y);
   let altitude_density=smoothstep(0.0,0.24,altitude);
-  // Fade the final volume samples before opaque ground/building receivers.
-  // This prevents quality-scaled pixel reconstruction from depositing noisy radiance on
-  // the surface even when the reconstructed depth is slightly imperfect.
   let receiver_clearance=max(max_dist-t,0.0);
   let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);
   let density=p.medium.x*altitude_density*receiver_density;
-  let attenuation=exp(-density*ds);
+  if(density<=0.0){continue;}
+  let attenuation=exp2(clamp(density*ds,0.0,40.0)*-1.442695);
   var source=vec3<f32>(0.0);
-  // Visibility lookups have no contribution when the local medium has zero
-  // extinction or the source is below the horizon. Skip the five-tap filtered
-  // map path in those pixels; the integrated radiance is exactly unchanged.
-  if (density > 0.0 && sun_horizon > 0.0 && p.quality.z != 0u) {
-   let suv=sun_uv_origin+sun_uv_step*t;
-   let d=sun_depth_origin+sun_depth_step*t;
-   var static_data=vec3<f32>(0.0,0.0,0.0);
-   if(p.flags.y!=0u){static_data=static_visibility(sun_map,suv,d,p.scattering.z);}
-   var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   // A fully blocked static path makes the combined visibility exactly zero;
-   // avoid the additional five-tap dynamic map filter in that case.
-   if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
-   let vis=static_data.x*dynamic_data.x;
-   let penumbra=max(static_data.z,dynamic_data.z);
-   let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let primary_weight=mix(0.76,0.62,softening);
-   let mid_weight=mix(0.22,0.34,softening);
-   let broad_weight=mix(0.02,0.04,softening);
-   let sun_scattering=vis*(
-       sun_phase_primary*primary_weight
-       +sun_phase_mid*mid_weight
-       +sun_phase_broad*broad_weight);
-   source+=p.sun_colour.rgb*sun_horizon*sun_scattering*0.48;
-  }
-  if (density > 0.0 && moon_horizon > 0.0 && p.quality.w != 0u) {
-   let muv=moon_uv_origin+moon_uv_step*t;
-   let d=moon_depth_origin+moon_depth_step*t;
-   var static_data=vec3<f32>(0.0,0.0,0.0);
-   if(p.flags.z!=0u){static_data=static_visibility(moon_map,muv,d,p.scattering.w);}
-   var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
-   let vis=static_data.x*dynamic_data.x;
-   let penumbra=max(static_data.z,dynamic_data.z);
-   let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let moon_primary_weight=mix(0.78,0.64,moon_softening);
-   let moon_mid_weight=mix(0.20,0.32,moon_softening);
-   let moon_broad_weight=mix(0.02,0.04,moon_softening);
-   let moon_scattering=lunar_illumination*vis*(
-       moon_phase_primary*moon_primary_weight
-       +moon_phase_mid*moon_mid_weight
-       +moon_phase_broad*moon_broad_weight);
-   source+=p.moon_colour.rgb*moon_horizon*moon_scattering*0.48;
+  if(sun_active||moon_active){
+   let distance_softening=smoothstep(soft_start,soft_end,t)*scatter_y_clamp;
+   if(sun_active){
+    let suv=sun_uv_origin+sun_uv_step*t;
+    let d=sun_depth_origin+sun_depth_step*t;
+    var static_data=vec3<f32>(0.0,0.0,0.0);
+    if(p.flags.y!=0u){static_data=static_visibility(sun_map,suv,d,p.scattering.z);}
+    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
+    if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
+    let vis=static_data.x*dynamic_data.x;
+    let penumbra=max(static_data.z,dynamic_data.z);
+    let softening=saturate(max(distance_softening,penumbra));
+    let primary_weight=mix(0.76,0.62,softening);
+    let mid_weight=mix(0.22,0.34,softening);
+    let broad_weight=mix(0.02,0.04,softening);
+    let sun_scattering=vis*(
+        sun_phase_primary*primary_weight
+        +sun_phase_mid*mid_weight
+        +sun_phase_broad*broad_weight);
+    source+=sun_base_col*sun_scattering;
+   }
+   if(moon_active){
+    let muv=moon_uv_origin+moon_uv_step*t;
+    let d=moon_depth_origin+moon_depth_step*t;
+    var static_data=vec3<f32>(0.0,0.0,0.0);
+    if(p.flags.z!=0u){static_data=static_visibility(moon_map,muv,d,p.scattering.w);}
+    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
+    if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
+    let vis=static_data.x*dynamic_data.x;
+    let penumbra=max(static_data.z,dynamic_data.z);
+    let moon_softening=saturate(max(distance_softening,penumbra));
+    let moon_primary_weight=mix(0.78,0.64,moon_softening);
+    let moon_mid_weight=mix(0.20,0.32,moon_softening);
+    let moon_broad_weight=mix(0.02,0.04,moon_softening);
+    let moon_scattering=vis*(
+        moon_phase_primary*moon_primary_weight
+        +moon_phase_mid*moon_mid_weight
+        +moon_phase_broad*moon_broad_weight);
+    source+=moon_base_col*moon_scattering;
+   }
   }
   radiance+=trans*(1.0-attenuation)*source;
   trans*=attenuation;if(trans<0.01){break;}
@@ -1478,55 +1575,60 @@ struct TemporalParams{previous_vp_times_current_inverse:mat4x4<f32>,extents:vec4
 @compute @workgroup_size(8,8,1)
 fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
+ let full_dim_f=max(vec2<f32>(p.extents.xy),vec2<f32>(1.0));
+ let inv_full_dim_f=1.0/full_dim_f;
+ let half_dim_f=vec2<f32>(f32(hw),f32(hh));
+ let half_max=max(vec2<i32>(i32(hw)-1,i32(hh)-1),vec2<i32>(0));
  let pixel=min(
-  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*vec2<f32>(p.extents.xy)/vec2<f32>(f32(hw),f32(hh))),
-  p.extents.xy-vec2<u32>(1u));
+  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*full_dim_f/half_dim_f),
+  max(p.extents.xy,vec2<u32>(1u))-vec2<u32>(1u));
  let center=vec2<f32>(pixel)+vec2<f32>(0.5);
  let z=textureLoad(scene_depth,vec2<i32>(pixel),0);
- let current=textureLoad(raw,vec2<i32>(id.xy),0);var result=current;
+ let current=max(textureLoad(raw,vec2<i32>(id.xy),0),vec4<f32>(0.0));var result=current;
  if(p.flags.x!=0u){
   var old_pixel=center;var expected=z;var valid=true;
   let has_object_motion=z>0.0&&p.flags.w!=0u&&textureLoad(motion_coverage,vec2<i32>(pixel),0).x>=0.5;
   if(has_object_motion){
    old_pixel=center-textureLoad(motion,vec2<i32>(pixel),0).xy;
   }else{
-   let uv=center/vec2<f32>(p.extents.xy);let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
-   // Reproject sky directions with a finite far depth; sky history is then
-   // accepted only when the previous march-resolution depth is also sky.
+   let uv=center*inv_full_dim_f;let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
    let reproject_depth=select(0.0001,z,z>0.0);
    let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,reproject_depth,1.0);
-   // A negative previous clip-W is behind the previous camera. Reject it,
-   // and reject points outside the previous reversed-Z clip-depth interval.
-   if(clip.w>1e-5){
-    let n=clip.xyz/clip.w;
+   if(clip.w>1e-4){
+    let n=clip.xyz/max(clip.w,1e-4);
     if(n.z>=0.0&&n.z<=1.0){
-     old_pixel=vec2<f32>((n.x*0.5+0.5)*f32(p.extents.x),(0.5-n.y*0.5)*f32(p.extents.y));
+     old_pixel=vec2<f32>((n.x*0.5+0.5)*full_dim_f.x,(0.5-n.y*0.5)*full_dim_f.y);
      expected=n.z;
     }else{valid=false;}
    }else{valid=false;}
   }
   let delta=old_pixel-center;
-  let in_bounds=all(old_pixel>=vec2<f32>(0.0))&&old_pixel.x<f32(p.extents.x)&&old_pixel.y<f32(p.extents.y);
+  let in_bounds=all(old_pixel>=vec2<f32>(0.0))&&old_pixel.x<full_dim_f.x&&old_pixel.y<full_dim_f.y;
   if(valid&&in_bounds&&dot(delta,delta)<=2304.0){
-   let old_pos=old_pixel/vec2<f32>(p.extents.xy)*vec2<f32>(p.extents.zw)-vec2<f32>(0.5);
+   let old_pos=old_pixel*inv_full_dim_f*half_dim_f-vec2<f32>(0.5);
    let old_base=vec2<i32>(floor(old_pos));let old_frac=fract(old_pos);
+   let inv_expected=1.0/max(expected,1e-4);
    var hist_sum=vec4<f32>(0.0);var hist_w=0.0;
-   for(var hy=0;hy<=1;hy=hy+1){for(var hx=0;hx<=1;hx=hx+1){
-    let tap=clamp(old_base+vec2<i32>(hx,hy),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
-    let tap_z=textureLoad(history_depth,tap,0).x;
-    let tap_match=select(tap_z<=0.0,tap_z>0.0&&expected>0.0&&abs(tap_z-expected)/max(expected,1e-5)<=0.008,z>0.0);
-    if(tap_match){
-     let bw=select(1.0-old_frac.x,old_frac.x,hx==1)*select(1.0-old_frac.y,old_frac.y,hy==1);
-     hist_sum+=textureLoad(history,tap,0)*bw;hist_w+=bw;
+   for(var hy=0;hy<=1;hy=hy+1){
+    let wy=select(1.0-old_frac.y,old_frac.y,hy==1);
+    for(var hx=0;hx<=1;hx=hx+1){
+     let bw=select(1.0-old_frac.x,old_frac.x,hx==1)*wy;
+     if(bw<=0.0){continue;}
+     let tap=clamp(old_base+vec2<i32>(hx,hy),vec2<i32>(0),half_max);
+     let tap_z=textureLoad(history_depth,tap,0).x;
+     let tap_match=select(tap_z<=0.0,tap_z>0.0&&expected>0.0&&abs(tap_z-expected)*inv_expected<=0.008,z>0.0);
+     if(tap_match){
+      hist_sum+=textureLoad(history,tap,0)*bw;hist_w+=bw;
+     }
     }
-   }}
+   }
    if(hist_w>1e-4){
     var lo=vec4<f32>(1e20);var hi=vec4<f32>(-1e20);
     for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-     let tap=clamp(vec2<i32>(id.xy)+vec2<i32>(x,y),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
+     let tap=clamp(vec2<i32>(id.xy)+vec2<i32>(x,y),vec2<i32>(0),half_max);
      let v=textureLoad(raw,tap,0);lo=min(lo,v);hi=max(hi,v);
     }}
-    let old_unclamped=hist_sum/hist_w;
+    let old_unclamped=hist_sum/max(hist_w,1e-4);
     let relative_change=length(current.rgb-old_unclamped.rgb)
         / max(max(length(current.rgb),length(old_unclamped.rgb)),0.02);
     let reactive=smoothstep(0.06,0.30,relative_change);
@@ -1553,24 +1655,30 @@ struct VOut{@builtin(position) pos:vec4<f32>};
  var o:VOut;o.pos=vec4<f32>(p,0.0,1.0);return o;
 }
 @fragment fn fs(input:VOut)->@location(0) vec4<f32>{
- let full=vec2<i32>(textureDimensions(scene_depth));let half=vec2<i32>(textureDimensions(rays));
+ let full=max(vec2<i32>(textureDimensions(scene_depth)),vec2<i32>(1));let half=max(vec2<i32>(textureDimensions(rays)),vec2<i32>(1));
  let dst_dim=max(vec2<i32>(vec2<u32>(comp_extent.xy)),vec2<i32>(1));
- let pixel=clamp(vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy))*vec2<f32>(full)/vec2<f32>(dst_dim)),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
+ let pixel=clamp(vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy))*vec2<f32>(full)/max(vec2<f32>(dst_dim),vec2<f32>(1.0))),vec2<i32>(0),max(full-vec2<i32>(1),vec2<i32>(0)));let z=textureLoad(scene_depth,pixel,0);
  // Full-resolution rays are already reconstructed; do not blur them.
  if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}
- let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(full)*vec2<f32>(half)-vec2<f32>(0.5);
+ let full_f=vec2<f32>(full);
+ let half_f=vec2<f32>(half);
+ let half_max=max(half-vec2<i32>(1),vec2<i32>(0));
+ let is_sky=z<=0.0;
+ let inv_z=1.0/max(z,1e-5);
+ let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))*(half_f/max(full_f,vec2<f32>(1.0)))-vec2<f32>(0.5);
  let base=vec2<i32>(round(pos));var sum=vec3<f32>(0.0);var weight=0.0;
  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-  let tap=clamp(base+vec2<i32>(x,y),vec2<i32>(0),half-vec2<i32>(1));let tap_z=textureLoad(rays_depth,tap,0).x;
-  if((z<=0.0)!=(tap_z<=0.0)){continue;}
-  let relative_depth=abs(z-tap_z)/max(z,1e-5);
-  if(z>0.0&&relative_depth>0.008){continue;}
+  let tap=clamp(base+vec2<i32>(x,y),vec2<i32>(0),half_max);let tap_z=textureLoad(rays_depth,tap,0).x;
+  if(is_sky!=(tap_z<=0.0)){continue;}
+  let relative_depth=abs(z-tap_z)*inv_z;
+  if(!is_sky&&relative_depth>0.008){continue;}
   let offset=vec2<f32>(tap)-pos;
-  let spatial=exp(-0.5*dot(offset,offset));
-  let depth_w=select(1.0,exp(-relative_depth*48.0),z>0.0);
-  let w=spatial*depth_w;sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
+  let exp_arg=-0.5*dot(offset,offset)-select(0.0,relative_depth*48.0,!is_sky);
+  if(exp_arg<-11.5){continue;}
+  let w=exp2(clamp(exp_arg,-40.0,0.0)*1.442695);
+  sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
  }}
- let rgb=select(vec3<f32>(0.0),sum/max(weight,1e-5),weight>1e-5);
+ let rgb=select(vec3<f32>(0.0),max(sum,vec3<f32>(0.0))/max(weight,1e-5),weight>1e-5);
  return vec4<f32>(rgb,0.0);
 }
 "#;
@@ -1673,7 +1781,8 @@ mod tests {
             .next()
             .unwrap_or(rust_source);
         assert!(production_source.contains("u32::from(sun_visibility_map_valid),"));
-        assert!(production_source.contains("frame.eye.y - settings.godrays_medium_height * 0.35"));
+        assert!(production_source
+            .contains("frame.eye.y - settings.godrays_medium_height.max(1.0) * 0.35"));
         assert!(production_source.contains("sun_fallback"));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
@@ -1689,10 +1798,9 @@ mod tests {
             gpu::MARCH_SHADER.contains("let density=p.medium.x*altitude_density*receiver_density;")
         );
         assert!(gpu::MARCH_SHADER
-            .contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
-        assert!(gpu::MARCH_SHADER.contains(
-            "let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0)"
-        ));
+            .contains("let pen_scale=select(0.0,angular_radius*f32(dim.x)/max(p.config.x,1e-4),need_penumbra);"));
+        assert!(gpu::MARCH_SHADER
+            .contains("penumbra+=max(stored_depth*p.config.y-depth,0.0)*pen_scale*w;"));
         assert!(gpu::MARCH_SHADER.contains("let penumbra_factor=smoothstep(0.5,3.0,center.y);"));
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
@@ -1764,9 +1872,9 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
         assert!(gpu::MARCH_SHADER
-            .contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
+            .contains("let distance_softening=smoothstep(soft_start,soft_end,t)*scatter_y_clamp;"));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.76,0.62,softening)"));
-        assert!(gpu::MARCH_SHADER.contains("let moon_scattering=lunar_illumination*vis*("));
+        assert!(gpu::MARCH_SHADER.contains("let moon_scattering=vis*("));
         assert_eq!(
             gpu::MARCH_SHADER
                 .matches("var static_data=vec3<f32>(0.0,0.0,0.0);")
@@ -1782,22 +1890,22 @@ mod tests {
         );
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0)"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0)"));
-        assert!(gpu::MARCH_SHADER.contains("sun_scattering*0.48"));
+        assert!(gpu::MARCH_SHADER.contains("source+=sun_base_col*sun_scattering;"));
         assert_eq!(gpu::MARCH_SHADER.matches("*0.32").count(), 0);
-        assert!(gpu::MARCH_SHADER.contains("let moon_scattering=lunar_illumination*vis*("));
+        assert!(gpu::MARCH_SHADER.contains("let moon_scattering=vis*("));
 
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("abs(tap_z-expected)/max(expected,1e-5)<=0.008"));
-        assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("abs(tap_z-expected)*inv_expected<=0.008"));
+        assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)*inv_z"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
         assert!(gpu::COMPOSITE_SHADER
             .contains("if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}"));
-        assert!(gpu::COMPOSITE_SHADER.contains("exp(-0.5*dot(offset,offset))"));
+        assert!(gpu::COMPOSITE_SHADER.contains("-0.5*dot(offset,offset)"));
         assert!(gpu::COMPOSITE_SHADER.contains("let base=vec2<i32>(round(pos));"));
 
         assert!(gpu::TEMPORAL_SHADER
             .contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-4)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(n.z>=0.0&&n.z<=1.0)"));
         assert!(
             gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)")
@@ -1806,8 +1914,8 @@ mod tests {
 
     #[test]
     fn march_skips_zero_contribution_visibility_queries() {
-        assert!(gpu::MARCH_SHADER.contains("density > 0.0 && sun_horizon > 0.0"));
-        assert!(gpu::MARCH_SHADER.contains("density > 0.0 && moon_horizon > 0.0"));
+        assert!(gpu::MARCH_SHADER.contains("let sun_active=sun_horizon>0.0&&p.quality.z!=0u;"));
+        assert!(gpu::MARCH_SHADER.contains("let moon_active=moon_horizon>0.0&&p.quality.w!=0u;"));
         assert!(gpu::MARCH_SHADER.contains("static_data.x>0.0"));
         assert!(gpu::MARCH_SHADER.contains("static_data.x*dynamic_data.x"));
     }
@@ -2043,7 +2151,7 @@ mod tests {
             "normal ground-level view rays need useful medium density, got {at_ground_height}"
         );
         let default_optical_depth = 0.00042 * at_ground_height * 2048.0;
-        let default_segment_opacity = 1.0 - (-default_optical_depth).exp();
+        let default_segment_opacity = 1.0 - (-default_optical_depth.clamp(0.0, 40.0)).exp();
         assert!(
             default_segment_opacity > 0.20,
             "a 2048-unit ground-level ray must accumulate visible default scattering, got {default_segment_opacity}"

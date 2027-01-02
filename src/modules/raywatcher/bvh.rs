@@ -225,9 +225,9 @@ impl RaySlabs {
 
     fn new(dir: Vec3) -> Self {
         let parallel = [
-            dir.x.abs() < Self::PARALLEL_EPSILON,
-            dir.y.abs() < Self::PARALLEL_EPSILON,
-            dir.z.abs() < Self::PARALLEL_EPSILON,
+            !dir.x.is_finite() || dir.x.abs() < Self::PARALLEL_EPSILON,
+            !dir.y.is_finite() || dir.y.abs() < Self::PARALLEL_EPSILON,
+            !dir.z.is_finite() || dir.z.abs() < Self::PARALLEL_EPSILON,
         ];
         Self {
             inv_dir: Vec3::new(
@@ -483,7 +483,7 @@ impl SceneGeometry {
                     }));
                 }
                 for handle in handles {
-                    let joined = handle.join().expect("BVH bounds worker panicked");
+                    let joined = handle.join().unwrap_or(None);
                     let Some(worker_bounds) = joined else {
                         return None;
                     };
@@ -515,6 +515,9 @@ impl SceneGeometry {
         // on one thread. Split each half once more before launching workers so
         // four independent, spatially coherent subtrees can be built at once.
         // The resulting node layout is still the same binary BVH used by WGSL.
+        if n <= 4096 {
+            geometry.nodes.reserve((n / 2).max(1));
+        }
         if n > 4096 {
             let root_bounds = geometry.bounds;
             // The SAH partitioner returns exact child bounds while it
@@ -538,10 +541,7 @@ impl SceneGeometry {
                 });
                 let right_result =
                     partition_sah(tb, ct, right_half, root_split.right_bounds, cancel);
-                (
-                    left_handle.join().expect("BVH left SAH partition panicked"),
-                    right_result,
-                )
+                (left_handle.join().unwrap_or(None), right_result)
             });
             let left_split = left_split?;
             let right_split = right_split?;
