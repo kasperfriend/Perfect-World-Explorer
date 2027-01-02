@@ -294,31 +294,97 @@ mod gpu {
         extent: (u32, u32),
         _tex: wgpu::Texture,
         view: wgpu::TextureView,
+        _depth_tex: wgpu::Texture,
+        depth_view: wgpu::TextureView,
     }
 
     impl OpticalTarget {
         fn new(device: &wgpu::Device, extent: (u32, u32)) -> Self {
+            let size = wgpu::Extent3d {
+                width: extent.0.max(1),
+                height: extent.1.max(1),
+                depth_or_array_layers: 1,
+            };
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("raywatcher volumetric water optical"),
-                size: wgpu::Extent3d {
-                    width: extent.0.max(1),
-                    height: extent.1.max(1),
-                    depth_or_array_layers: 1,
-                },
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             let view = tex.create_view(&Default::default());
+            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("raywatcher volumetric water mesh depth"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::DepthOnly,
+                ..Default::default()
+            });
             Self {
                 extent,
                 _tex: tex,
                 view,
+                _depth_tex: depth_tex,
+                depth_view,
             }
         }
+    }
+
+    const OCEAN_GRID_N: u32 = 160;
+
+    fn build_ocean_grid_mesh(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+        use wgpu::util::DeviceExt;
+        let n = OCEAN_GRID_N as usize;
+        let mut verts: Vec<[f32; 2]> = Vec::with_capacity((n + 1) * (n + 1));
+        for z in 0..=n {
+            let vz = (z as f32 / n as f32) * 2.0 - 1.0;
+            for x in 0..=n {
+                let vx = (x as f32 / n as f32) * 2.0 - 1.0;
+                // Concentric non-linear density: dense sub-meter quads near camera, sweeping to horizon.
+                let rx = vx.signum() * vx.abs().powf(2.15) * 460.0;
+                let rz = vz.signum() * vz.abs().powf(2.15) * 460.0;
+                verts.push([rx, rz]);
+            }
+        }
+        let mut indices: Vec<u32> = Vec::with_capacity(n * n * 6);
+        let stride = (n + 1) as u32;
+        for z in 0..n as u32 {
+            for x in 0..n as u32 {
+                let i0 = z * stride + x;
+                let i1 = i0 + 1;
+                let i2 = i0 + stride;
+                let i3 = i2 + 1;
+                indices.push(i0);
+                indices.push(i2);
+                indices.push(i1);
+                indices.push(i1);
+                indices.push(i2);
+                indices.push(i3);
+            }
+        }
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("raywatcher ocean mesh vertices"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("raywatcher ocean mesh indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        (vbuf, ibuf, indices.len() as u32)
     }
 
     pub(crate) struct VolumetricWaterGpu {
@@ -361,6 +427,12 @@ mod gpu {
         _fft_norm_tex: wgpu::Texture,
         fft_norm_view: wgpu::TextureView,
         fft_sampler: wgpu::Sampler,
+
+        ocean_mesh_layout: wgpu::BindGroupLayout,
+        ocean_mesh_pipeline: wgpu::RenderPipeline,
+        ocean_vbuf: wgpu::Buffer,
+        ocean_ibuf: wgpu::Buffer,
+        ocean_index_count: u32,
 
         sampler: wgpu::Sampler,
         target: OpticalTarget,
@@ -936,6 +1008,176 @@ mod gpu {
                     })
                 });
 
+            let ocean_mesh_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("raywatcher ocean mesh layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 5,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 6,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 7,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 8,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2Array,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 9,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2Array,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 10,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+            let ocean_mesh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("raywatcher ocean mesh shader"),
+                source: wgpu::ShaderSource::Wgsl(OCEAN_MESH_SHADER.into()),
+            });
+            let ocean_mesh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("raywatcher ocean mesh pipeline layout"),
+                bind_group_layouts: &[Some(&ocean_mesh_layout)],
+                immediate_size: 0,
+            });
+            let ocean_mesh_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("raywatcher ocean mesh pipeline"),
+                    layout: Some(&ocean_mesh_pl),
+                    vertex: wgpu::VertexState {
+                        module: &ocean_mesh_module,
+                        entry_point: Some("vs_ocean"),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<[f32; 2]>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                        })],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &ocean_mesh_module,
+                        entry_point: Some("fs_ocean"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: pipeline_cache.as_ref(),
+                });
+            let (ocean_vbuf, ocean_ibuf, ocean_index_count) = build_ocean_grid_mesh(device);
+
             super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
 
             let target_extent = resolution_extent(render_extent, quality);
@@ -975,6 +1217,11 @@ mod gpu {
                 _fft_norm_tex: fft_norm_tex,
                 fft_norm_view,
                 fft_sampler,
+                ocean_mesh_layout,
+                ocean_mesh_pipeline,
+                ocean_vbuf,
+                ocean_ibuf,
+                ocean_index_count,
                 sampler,
                 target: OpticalTarget::new(device, target_extent),
                 quality,
@@ -1501,15 +1748,116 @@ mod gpu {
                     pass.dispatch_workgroups(SIM_SIZE / 8, SIM_SIZE / 8, 1);
                 }
 
-                pass.set_pipeline(&self.shade_pipeline);
-                pass.set_bind_group(0, &shade_bg, &[]);
-                if target_extent.0 > 0 && target_extent.1 > 0 {
-                    pass.dispatch_workgroups(
-                        target_extent.0.div_ceil(8),
-                        target_extent.1.div_ceil(8),
-                        1,
-                    );
+                let eye_underwater = water.iter().take(count).any(|w| {
+                    frame.eye.x >= w.bounds[0] - 1.5
+                        && frame.eye.x <= w.bounds[1] + 1.5
+                        && frame.eye.z >= w.bounds[2] - 1.5
+                        && frame.eye.z <= w.bounds[3] + 1.5
+                        && frame.eye.y <= w.height + settings.volumetric_water_wave_height.max(0.5) * 1.4
+                });
+                if eye_underwater {
+                    pass.set_pipeline(&self.shade_pipeline);
+                    pass.set_bind_group(0, &shade_bg, &[]);
+                    if target_extent.0 > 0 && target_extent.1 > 0 {
+                        pass.dispatch_workgroups(
+                            target_extent.0.div_ceil(8),
+                            target_extent.1.div_ceil(8),
+                            1,
+                        );
+                    }
                 }
+            }
+
+            let eye_underwater = water.iter().take(count).any(|w| {
+                frame.eye.x >= w.bounds[0] - 1.5
+                    && frame.eye.x <= w.bounds[1] + 1.5
+                    && frame.eye.z >= w.bounds[2] - 1.5
+                    && frame.eye.z <= w.bounds[3] + 1.5
+                    && frame.eye.y <= w.height + settings.volumetric_water_wave_height.max(0.5) * 1.4
+            });
+            if !eye_underwater && count > 0 && target_extent.0 > 0 && target_extent.1 > 0 {
+                let ocean_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("raywatcher ocean mesh bg"),
+                    layout: &self.ocean_mesh_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.shade_uniforms.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&self.sim_views[write_idx]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(depth_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(bg_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(sky_env_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(
+                                cloud_view.unwrap_or(&self.sim_views[write_idx]),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(
+                                cloud_weather_view.unwrap_or(&self.sim_views[write_idx]),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(&self.fft_disp_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(&self.fft_norm_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::Sampler(&self.fft_sampler),
+                        },
+                    ],
+                });
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("raywatcher 3d ocean mesh pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.target.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.target.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&self.ocean_mesh_pipeline);
+                rpass.set_bind_group(0, &ocean_bg, &[]);
+                rpass.set_vertex_buffer(0, self.ocean_vbuf.slice(..));
+                rpass.set_index_buffer(self.ocean_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.ocean_index_count, 0, 0..count as u32);
             }
 
             self.sim_index = write_idx;
@@ -3228,13 +3576,222 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     return textureSampleLevel(water_tex, linear_samp, input.uv, 0.0);
 }
 "#;
+
+    pub(crate) const OCEAN_MESH_SHADER: &str = r#"
+struct WaterUniforms {
+    inv_view_projection: mat4x4<f32>,
+    view_projection: mat4x4<f32>,
+    eye: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    ambient_color: vec4<f32>,
+    fog_color: vec4<f32>,
+    params: vec4<f32>,
+    optics: vec4<f32>,
+    color: vec4<f32>,
+    cloud_shadow: vec4<f32>,
+    extents: vec4<u32>,
+    flags: vec4<u32>,
+    water_planes: array<vec4<f32>, 16>,
+    water_heights: array<vec4<f32>, 4>,
+};
+
+@group(0) @binding(0) var<uniform> u: WaterUniforms;
+@group(0) @binding(1) var sim_tex: texture_2d<f32>;
+@group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var raster_bg: texture_2d<f32>;
+@group(0) @binding(4) var linear_samp: sampler;
+@group(0) @binding(5) var sky_env_tex: texture_2d<f32>;
+@group(0) @binding(6) var cloud_tex: texture_2d<f32>;
+@group(0) @binding(7) var cloud_weather_tex: texture_2d<f32>;
+@group(0) @binding(8) var fft_disp_tex: texture_2d_array<f32>;
+@group(0) @binding(9) var fft_norm_tex: texture_2d_array<f32>;
+@group(0) @binding(10) var fft_samp: sampler;
+
+const PI: f32 = 3.14159265;
+const SIM_WORLD: f32 = 96.0;
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) base_xz: vec2<f32>,
+    @location(2) water_y: f32,
+};
+
+fn sample_fft_disp_3d(xz: vec2<f32>) -> vec3<f32> {
+    let d0 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 88.0), 0, 0.0).xyz * 1.0;
+    let d1 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 57.0), 1, 0.0).xyz * 0.75;
+    let d2 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 16.0), 2, 0.0).xyz * 0.35;
+    return d0 + d1 + d2;
+}
+
+@vertex
+fn vs_ocean(@location(0) local_xz: vec2<f32>, @builtin(instance_index) wi: u32) -> VOut {
+    let b = u.water_planes[wi];
+    let water_y = u.water_heights[wi / 4u][wi % 4u];
+
+    let snap = 2.0;
+    let cx = floor(u.eye.x / snap) * snap;
+    let cz = floor(u.eye.z / snap) * snap;
+    var world_xz = vec2<f32>(cx, cz) + local_xz;
+    world_xz = vec2<f32>(
+        clamp(world_xz.x, b.x - 1.5, b.y + 1.5),
+        clamp(world_xz.y, b.z - 1.5, b.w + 1.5),
+    );
+
+    let wave_h = max(u.optics.x, 0.0);
+    let dist = length(world_xz - u.eye.xz);
+    let dist_fade = exp(-max(dist - 150.0, 0.0) * 0.0055);
+    // True 3D GodotOceanWaves vertex displacement (horizontal chop + vertical crest!).
+    let disp = sample_fft_disp_3d(world_xz) * (wave_h * 1.25 * dist_fade);
+    let world_pos = vec3<f32>(world_xz.x + disp.x * 0.75, water_y + disp.y, world_xz.y + disp.z * 0.75);
+
+    var out: VOut;
+    out.pos = u.view_projection * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.base_xz = world_xz;
+    out.water_y = water_y;
+    return out;
+}
+
+fn fresnel_water(cos_t: f32) -> f32 {
+    let x = 1.0 - saturate(cos_t);
+    let x2 = x * x;
+    return 0.02 + 0.98 * (x2 * x2 * x);
+}
+
+fn ggx_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
+    let h = normalize(v + l);
+    let ndh = max(dot(n, h), 0.0);
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = max(dot(n, v), 0.001);
+    let a = rough * rough;
+    let a2 = a * a;
+    let d = ndh * ndh * (a2 - 1.0) + 1.0;
+    let D = a2 / max(PI * d * d, 1e-6);
+    let k = a * 0.5;
+    let G = (ndl / max(ndl * (1.0 - k) + k, 1e-4)) * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
+    return (D * G) / max(4.0 * ndl * ndv, 1e-4);
+}
+
+fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
+    let d = normalize(dir);
+    let u_s = atan2(d.z, d.x) * (1.0 / (2.0 * PI)) + 0.5;
+    let v_s = acos(clamp(d.y, -1.0, 1.0)) * (1.0 / PI);
+    return max(textureSampleLevel(sky_env_tex, linear_samp, vec2<f32>(u_s, v_s), 0.0).rgb, vec3<f32>(0.0));
+}
+
+@fragment
+fn fs_ocean(input: VOut) -> @location(0) vec4<f32> {
+    let target_dim = max(vec2<f32>(u.extents.zw), vec2<f32>(1.0));
+    let full_dim = max(vec2<i32>(textureDimensions(scene_depth)), vec2<i32>(1));
+    let full_max = max(full_dim - vec2<i32>(1), vec2<i32>(0));
+    let uv = clamp(input.pos.xy / target_dim, vec2<f32>(0.0), vec2<f32>(1.0));
+    let px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_max);
+    let scene_d = textureLoad(scene_depth, px, 0);
+
+    // Reverse-Z occlusion test: real 3D wave crests physically intersect terrain, piers, and walls.
+    if (scene_d > 0.00001 && input.pos.z < scene_d) {
+        discard;
+    }
+
+    var signed_depth = 80.0;
+    if (scene_d > 0.00001) {
+        let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let s_wh = u.inv_view_projection * vec4<f32>(ndc, scene_d, 1.0);
+        let s_wp = s_wh.xyz / max(s_wh.w, 1e-6);
+        signed_depth = input.world_pos.y - s_wp.y;
+    }
+    if (signed_depth <= 0.0) {
+        discard;
+    }
+    let water_depth = max(signed_depth, 0.0);
+    let edge_alpha = smoothstep(0.0, 0.22, water_depth);
+    if (edge_alpha <= 0.002) {
+        discard;
+    }
+
+    let to_cam = u.eye.xyz - input.world_pos;
+    let dist = length(to_cam);
+    let v = to_cam / max(dist, 1e-5);
+    let sun_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
+    let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sun_l2, 1e-8)), sun_l2 > 1e-8);
+    let daylight = max(u.sun_dir.w, 0.08);
+    let sun_col = max(u.sun_color.rgb * max(u.sun_color.w, 0.0), vec3<f32>(0.0));
+    let amb_col = max(u.ambient_color.rgb, vec3<f32>(0.02));
+    let fog_col = max(u.fog_color.rgb, vec3<f32>(0.0));
+    let wave_h = max(u.optics.x, 0.0);
+    let clarity = max(u.optics.y, 0.1);
+    let foam_amt = max(u.optics.w, 0.0);
+    let brightness = max(u.color.x, 0.0);
+    let blue_mix = clamp(u.color.y, 0.0, 2.0);
+
+    let n0 = textureSampleLevel(fft_norm_tex, fft_samp, input.base_xz * (1.0 / 88.0), 0, 0.0);
+    let n1 = textureSampleLevel(fft_norm_tex, fft_samp, input.base_xz * (1.0 / 57.0), 1, 0.0);
+    let n2 = textureSampleLevel(fft_norm_tex, fft_samp, input.base_xz * (1.0 / 16.0), 2, 0.0);
+    let norm_fade = mix(0.18, 1.0, exp(-dist * 0.012));
+    var slope = (n0.xy * 1.0 + n1.xy * 0.9 + n2.xy * 0.35) * norm_fade * clamp(0.65 + wave_h * 0.65, 0.35, 2.1);
+
+    let sim_uv = (input.base_xz - u.params.zw) / max(SIM_WORLD, 1e-3) + vec2<f32>(0.5);
+    var wake_foam = 0.0;
+    if (all(sim_uv > vec2<f32>(0.03)) && all(sim_uv < vec2<f32>(0.97))) {
+        let tx = 1.0 / 256.0;
+        let sim_c = textureSampleLevel(sim_tex, linear_samp, sim_uv, 0.0);
+        let s_l = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx, 0.0), 0.0);
+        let s_r = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx, 0.0), 0.0);
+        let s_u = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0, -tx), 0.0);
+        let s_d = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0,  tx), 0.0);
+        let sim_edge = min(min(sim_uv.x, 1.0 - sim_uv.x), min(sim_uv.y, 1.0 - sim_uv.y));
+        let sim_fade = smoothstep(0.03, 0.14, sim_edge) * smoothstep(0.08, 0.75, water_depth);
+        slope += vec2<f32>((s_r.r - s_l.r) * 1.1, (s_d.r - s_u.r) * 1.1) * sim_fade;
+        wake_foam = (sim_c.b * 0.4 + (s_l.b + s_r.b + s_u.b + s_d.b) * 0.15) * sim_fade;
+    }
+
+    let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+    let ndotv = max(dot(n, v), 0.001);
+    let fresnel = fresnel_water(ndotv);
+
+    let inv_clarity = 1.0 / clarity;
+    let sigma = mix(vec3<f32>(0.42, 0.11, 0.08), vec3<f32>(0.46, 0.10, 0.05), saturate(blue_mix * 0.5)) * inv_clarity;
+    let trans = exp(-sigma * clamp(water_depth / max(ndotv, 0.35), 0.0, 42.0));
+    var bed_col = mix(vec3<f32>(0.02, 0.18, 0.20), vec3<f32>(0.02, 0.22, 0.28), saturate(blue_mix * 0.5)) * daylight * brightness;
+    if (u.flags.z != 0u) {
+        let refract_uv = clamp(uv + n.xz * clamp(water_depth * 0.005, 0.0, 0.014), vec2<f32>(0.001), vec2<f32>(0.999));
+        bed_col = max(textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).rgb, vec3<f32>(0.0));
+    }
+    let deep_tint = mix(vec3<f32>(0.012, 0.085, 0.125), vec3<f32>(0.008, 0.095, 0.175), saturate(blue_mix * 0.5)) * (0.28 + daylight * 0.85) * brightness;
+    let water_body = mix(deep_tint, bed_col, trans);
+
+    let crest_h = clamp((input.world_pos.y - input.water_y) / max(wave_h * 0.85, 0.25), 0.0, 1.5);
+    let sss_dir = pow(saturate(dot(-v, sun_dir + n * 0.38)), 3.0);
+    let sss_col = mix(vec3<f32>(0.06, 0.52, 0.44), vec3<f32>(0.05, 0.62, 0.58), saturate(blue_mix * 0.5)) * sun_col * (0.22 + sss_dir * 0.72) * (0.35 + crest_h * 0.85) * daylight;
+
+    let refl_dir = reflect(-v, n);
+    let sky_refl = sample_sky_env(vec3<f32>(refl_dir.x, max(refl_dir.y, 0.02), refl_dir.z)) * (0.75 + daylight * 0.35);
+    let spec = ggx_spec(n, v, sun_dir, clamp(0.055 + (1.0 - norm_fade) * 0.12, 0.04, 0.25)) * sun_col * smoothstep(0.0, 0.12, sun_dir.y) * 1.4;
+
+    var col = mix(water_body, sky_refl, fresnel) + sss_col + spec;
+
+    let fft_foam = clamp((n0.a * 0.75 + n1.a * 0.55 + n2.a * 0.35) * 1.15, 0.0, 1.0);
+    let crest_foam = smoothstep(0.58, 1.15, crest_h) * smoothstep(0.35, 0.75, length(slope)) * 0.65;
+    let total_foam = clamp((max(fft_foam, crest_foam) + wake_foam * 0.65) * foam_amt, 0.0, 0.92);
+    let foam_col = (amb_col * 0.65 + sun_col * 0.72) * clamp(daylight + 0.15, 0.2, 1.25);
+    col = mix(col, foam_col, total_foam);
+
+    let fog_f = clamp(1.0 - exp(-max(dist - 120.0, 0.0) * 0.00055), 0.0, 0.85);
+    col = mix(col, fog_col, fog_f);
+
+    let alpha = saturate(edge_alpha);
+    return vec4<f32>(max(col, vec3<f32>(0.0)) * alpha, alpha);
+}
+"#;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu::VolumetricWaterGpu;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn shader_sources() -> [(&'static str, &'static str); 9] {
+pub(crate) fn shader_sources() -> [(&'static str, &'static str); 10] {
     [
         ("raywatcher fft butterfly", gpu::FFT_BUTTERFLY_SHADER),
         ("raywatcher fft spectrum", gpu::FFT_SPECTRUM_SHADER),
@@ -3244,6 +3801,10 @@ pub(crate) fn shader_sources() -> [(&'static str, &'static str); 9] {
         ("raywatcher fft unpack", gpu::FFT_UNPACK_SHADER),
         ("raywatcher water wave simulation", gpu::SIM_SHADER),
         ("raywatcher volumetric water shade", gpu::SHADE_SHADER),
+        (
+            "raywatcher volumetric water ocean mesh",
+            gpu::OCEAN_MESH_SHADER,
+        ),
         (
             "raywatcher volumetric water composite",
             gpu::COMPOSITE_SHADER,

@@ -1882,7 +1882,8 @@ fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     let jitter = hash13_bevy(ray_dir + vec3<f32>(fract(time)));
     var t = t_start + step_len * jitter;
 
-    let sun_dir = normalize(u.sun_dir.xyz);
+    let sd_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
+    let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sd_l2, 1e-8)), sd_l2 > 1e-8);
     let daylight = max(u.sun_dir.w, 0.08);
     let sun_col = clamp(u.sun_color.rgb * max(u.sun_color.w, 0.0), vec3<f32>(0.0), vec3<f32>(2.4)) * 1.25;
     let amb_top = mix(u.ambient_color.rgb, vec3<f32>(0.78, 0.88, 1.05) * daylight, 0.65);
@@ -2098,7 +2099,8 @@ fn wgpu_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     let jitter = hash13_bevy(ray_dir + vec3<f32>(fract(u.anim.x * 1.3)));
     var t = enter + step_len * jitter;
 
-    let sun_dir = normalize(u.sun_dir.xyz);
+    let sd_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
+    let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sd_l2, 1e-8)), sd_l2 > 1e-8);
     let daylight = max(u.sun_dir.w, 0.05);
     let sun_col = max(u.sun_color.rgb * max(u.sun_color.w, 0.0), vec3<f32>(0.0)) * 1.5;
     let amb_top = mix(u.ambient_color.rgb, vec3<f32>(0.82, 0.94, 1.15) * daylight, 0.65);
@@ -2149,7 +2151,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let world_h = u.inv_view_projection * ndc;
     let world_p = world_h.xyz / max(world_h.w, 1e-6);
     let ray_dir = normalize(world_p - u.eye.xyz);
-    var max_dist = max(u.anim.w, 4000.0);
+    var max_dist = max(u.anim.w, 14000.0);
     let d_dims = vec2<f32>(textureDimensions(depth_tex));
     let d_px = clamp(vec2<i32>(uv * d_dims), vec2<i32>(0), vec2<i32>(d_dims) - vec2<i32>(1));
     let scene_d = textureLoad(depth_tex, d_px, 0);
@@ -2331,7 +2333,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let alpha_jump = abs(hist.a - curr.a);
     let disocc_reject = smoothstep(0.28, 0.65, alpha_jump) * 0.45;
     let hist_weight = clamp(mix(0.86, 0.22, saturate(motion * 26.0)) - disocc_reject, 0.12, 0.88);
-    textureStore(out_history, vec2<i32>(gid.xy), mix(curr, clamped_hist, hist_weight));
+    let final_h = mix(curr, clamped_hist, hist_weight);
+    textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(clamp(final_h.rgb, vec3<f32>(0.0), vec3<f32>(64.0)), saturate(final_h.a)));
 }
 "#;
 
@@ -2448,7 +2451,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 let w_cov = textureSampleLevel(weather_tex, linear_samp, fract((cloud_xz + drift) * 0.00014 + vec2<f32>(1.0)), 0.0).r;
                 let global_cov = saturate(u.layer.z);
                 let occ = smoothstep(0.36, 0.86, w_cov * smoothstep(0.0, 0.92, global_cov) * 1.35) * smoothstep(0.0, 0.08, global_cov);
-                let shadow_a = occ * dist_fade * smoothstep(0.06, 0.22, sdir.y) * 0.26;
+                let shadow_a = clamp(occ * dist_fade * smoothstep(0.06, 0.22, sdir.y) * 0.26, 0.0, 0.28);
                 let shadow_tint = clamp(u.ambient_color.rgb * 0.24 + vec3<f32>(0.01, 0.02, 0.05), vec3<f32>(0.0), vec3<f32>(0.18));
                 out_col = vec4<f32>(shadow_tint * shadow_a, shadow_a);
             }
@@ -2481,7 +2484,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let radial = (1.0 - smoothstep(0.0, 0.92, dist));
             let edge_boost = select(0.06, 0.58, z <= 0.00001);
             let shaft_strength = (shaft_sum * (1.0 / 12.0)) * radial * radial * sun_vis * edge_boost * 0.24;
-            let shaft_tint = mix(u.fog_color.rgb, clamp(u.sun_color.rgb * u.sun_color.w, vec3<f32>(0.35), vec3<f32>(1.8)), 0.72);
+            let shaft_tint = mix(max(u.fog_color.rgb, vec3<f32>(0.0)), clamp(u.sun_color.rgb * max(u.sun_color.w, 0.0), vec3<f32>(0.35), vec3<f32>(1.8)), 0.72);
             out_col = vec4<f32>(out_col.rgb + shaft_tint * shaft_strength, out_col.a);
         }
         }
