@@ -10,8 +10,8 @@
 //! which belongs to the pet system rather than to the template, so the tab shows
 //! the rig and does not present an egg as the NPC's own icon.
 use super::elements::visit_v27_records;
+use ahash::AHashMap as HashMap;
 use encoding_rs::GBK;
-use std::collections::HashMap;
 
 /// The scene action the client asks a placed NPC for. `站立` is the standing
 /// loop 1,674 of the 1,871 shipped NPC rigs carry; the client falls back to the

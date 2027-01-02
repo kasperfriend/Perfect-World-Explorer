@@ -11,8 +11,8 @@ use crate::{
     gfx_file,
     gfx_player::{self, Player, View},
 };
+use ahash::AHashMap as HashMap;
 use glam::Mat4;
-use std::collections::HashMap;
 
 fn read_root(assets: &mut LibrarianAssets, path: &str) -> Result<gfx_file::Root, String> {
     let bytes = assets.read_model_resource(path)?;

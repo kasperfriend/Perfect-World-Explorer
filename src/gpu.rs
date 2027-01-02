@@ -1205,8 +1205,8 @@ impl FramePacingBudget {
                     base_fps
                 );
             }
-            self.interval_samples.sort_by(f64::total_cmp);
-            self.total_samples.sort_by(f64::total_cmp);
+            self.interval_samples.sort_unstable_by(f64::total_cmp);
+            self.total_samples.sort_unstable_by(f64::total_cmp);
             let interval_p95 = frame_percentile(&self.interval_samples, 0.95);
             let interval_p99 = frame_percentile(&self.interval_samples, 0.99);
             let total_p95 = frame_percentile(&self.total_samples, 0.95);
@@ -1718,16 +1718,17 @@ impl GpuFrameProfiler {
         }
         let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
         if !self.queue_span_samples_ms.is_empty() && timing_enabled {
-            self.queue_span_samples_ms.sort_by(f64::total_cmp);
-            self.scene_samples_ms.sort_by(f64::total_cmp);
-            self.raywatcher_samples_ms.sort_by(f64::total_cmp);
-            self.upscaler_samples_ms.sort_by(f64::total_cmp);
-            self.fg_prepare_samples_ms.sort_by(f64::total_cmp);
-            self.ui_minimap_samples_ms.sort_by(f64::total_cmp);
-            self.fg_finish_samples_ms.sort_by(f64::total_cmp);
-            self.canopy_shaft_samples_ms.sort_by(f64::total_cmp);
-            self.canopy_fog_samples_ms.sort_by(f64::total_cmp);
-            self.godrays_samples_ms.sort_by(f64::total_cmp);
+            self.queue_span_samples_ms.sort_unstable_by(f64::total_cmp);
+            self.scene_samples_ms.sort_unstable_by(f64::total_cmp);
+            self.raywatcher_samples_ms.sort_unstable_by(f64::total_cmp);
+            self.upscaler_samples_ms.sort_unstable_by(f64::total_cmp);
+            self.fg_prepare_samples_ms.sort_unstable_by(f64::total_cmp);
+            self.ui_minimap_samples_ms.sort_unstable_by(f64::total_cmp);
+            self.fg_finish_samples_ms.sort_unstable_by(f64::total_cmp);
+            self.canopy_shaft_samples_ms
+                .sort_unstable_by(f64::total_cmp);
+            self.canopy_fog_samples_ms.sort_unstable_by(f64::total_cmp);
+            self.godrays_samples_ms.sort_unstable_by(f64::total_cmp);
             let average =
                 |samples: &[f64]| samples.iter().sum::<f64>() / samples.len().max(1) as f64;
             let mut canopy_timing = String::new();
@@ -2218,7 +2219,7 @@ fn local_page_source_key(
         .filter(|(_, (index, _))| *index == page_index)
         .map(|(name, (_, slot))| (name.as_str(), *slot))
         .collect();
-    page_textures.sort_by(|a, b| a.0.cmp(b.0));
+    page_textures.sort_unstable_by(|a, b| a.0.cmp(b.0));
     key.usize(page_textures.len());
     for (name, slot) in page_textures {
         key.slot(name, slot);
@@ -2981,19 +2982,23 @@ fn build(
                 }
             }
         }
-        let mut requested: Vec<_> = requested.into_iter().collect();
+        let mut requested: Vec<_> = requested
+            .into_iter()
+            .map(|(name, (w, h))| {
+                let area = w.next_power_of_two().max(TEX) * h.next_power_of_two().max(TEX);
+                (area, name, (w, h))
+            })
+            .collect();
         // Break equal-area ties by texture name as well. A randomized HashMap
         // iteration order must never change atlas slot assignment: pre-pack reuse
         // relies on the same inputs producing the same slot layout.
-        requested.sort_by(|(name_a, (wa, ha)), (name_b, (wb, hb))| {
-            let area_a = wa.next_power_of_two().max(TEX) * ha.next_power_of_two().max(TEX);
-            let area_b = wb.next_power_of_two().max(TEX) * hb.next_power_of_two().max(TEX);
-            area_b.cmp(&area_a).then_with(|| name_a.cmp(name_b))
+        requested.sort_unstable_by(|(area_a, name_a, _), (area_b, name_b, _)| {
+            area_b.cmp(area_a).then_with(|| name_a.cmp(name_b))
         });
         let mut texture_slots: HashMap<String, (usize, crate::texture_atlas::Slot)> =
             HashMap::new();
         let mut pages: Vec<(crate::texture_atlas::Atlas, crate::world_objects::Page)> = Vec::new();
-        for (key, (w, h)) in &requested {
+        for (_, key, (w, h)) in &requested {
             let mut chosen = None;
             for (i, (packing, _)) in pages.iter_mut().enumerate() {
                 if let Some(slot) = packing.allocate(*w, *h, 0, false) {

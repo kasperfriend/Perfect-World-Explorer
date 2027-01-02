@@ -4,7 +4,7 @@
 //! Apache-2.0 DataTranslator configuration files. The reader is independently
 //! implemented for the fields Walker consumes.
 
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 
 use super::elements_layout::{skip_talk_proc, FieldValue, ParsedTables, Record};
 

@@ -1,6 +1,7 @@
 //! English labels are presentation data. The GFX path and binding names must
 //! reach the engine untouched. See Modules/Librarian/names/README.md.
-use std::{borrow::Cow, collections::HashMap};
+use ahash::AHashMap as HashMap;
+use std::borrow::Cow;
 
 const TERMS: &str = include_str!("../../../Modules/Librarian/names/effects.tsv");
 const SKILLS: &str = include_str!("../../../Modules/Librarian/names/skills.tsv");
@@ -144,10 +145,14 @@ mod tests {
     use super::*;
     #[test]
     fn skill_localization_domain_terms_and_unknown_custom_names() {
-        let names = Names::new(&HashMap::from([
-            (50, "Drake's Ray".into()),
-            (11290, "^ffffffGlacial Shards (Classic)".into()),
-        ]));
+        let names = Names::new(
+            &[
+                (50, "Drake's Ray".into()),
+                (11290, "^ffffffGlacial Shards (Classic)".into()),
+            ]
+            .into_iter()
+            .collect(),
+        );
         for (path, en) in [
             (
                 "gfx/场景/新种族地图/树林日光多道暖色.gfx",

@@ -5,7 +5,7 @@
 //! The parser below is a small, Walker-specific implementation; see
 //! licenses/pw-universal-server-MIT.txt for the required notice.
 
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 
 #[derive(Clone, Copy)]
 enum FieldKind {

@@ -9,8 +9,8 @@
 //! avoids decoding 67 MB of uncompressed RGBA8 sheets upfront.
 
 use super::archive::{normalize_archive_path, LibrarianAssets};
+use ahash::AHashMap as HashMap;
 use encoding_rs::GBK;
-use std::collections::HashMap;
 
 const DDS_MAGIC: &[u8; 4] = b"DDS ";
 const DDS_HEADER_BYTES: usize = 128;
