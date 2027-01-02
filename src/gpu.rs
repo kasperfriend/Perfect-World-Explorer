@@ -11924,6 +11924,7 @@ pub fn run(
     let mut menu_page = MenuPage::Main;
     let mut streaming = false;
     let mut keys = HashSet::new();
+    let empty_keys: HashSet<KeyCode> = HashSet::new();
     let mut captured = false;
     let mut egui_primary_down = false;
     let mut egui_force_primary_release = false;
@@ -12887,7 +12888,6 @@ pub fn run(
                         menu_page.is_open(),
                         world_loading_active,
                     );
-                    let empty_keys: HashSet<KeyCode> = HashSet::new();
                     let active_keys: &HashSet<KeyCode> =
                         if input_allowed { &keys } else { &empty_keys };
                     fsr_framegen_stage_diag(framegen.as_ref(), "before add-on update");

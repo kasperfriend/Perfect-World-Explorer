@@ -148,11 +148,7 @@ impl TextureCache {
     /// Marks a reference as used by the current batch (pins its content).
     pub fn touch(&mut self, name: &str) {
         if let Some(&hash) = self.by_name.get(name) {
-            if let Some(entry) = self.by_hash.get_mut(&hash) {
-                self.lru.remove(&(entry.last_used, hash));
-                entry.last_used = self.clock;
-                self.lru.insert((entry.last_used, hash));
-            }
+            self.touch_internal(hash);
         }
     }
     /// Inserts a decoded texture under a reference name. If identical
@@ -170,7 +166,10 @@ impl TextureCache {
         let bytes = tex.rgba.len() + tex.width * tex.height / 1024;
         let hash = content_hash(&tex);
         if self.by_hash.contains_key(&hash) {
-            self.aliases.entry(hash).or_default().push(name.clone());
+            let names = self.aliases.entry(hash).or_default();
+            if !names.iter().any(|existing| existing == &name) {
+                names.push(name.clone());
+            }
             self.by_name.insert(name, hash);
             self.stats.alias_hits += 1;
             self.stats.alias_bytes_saved += bytes as u64;
@@ -198,6 +197,9 @@ impl TextureCache {
     }
     fn touch_internal(&mut self, hash: u64) {
         if let Some(entry) = self.by_hash.get_mut(&hash) {
+            if entry.last_used == self.clock {
+                return;
+            }
             self.lru.remove(&(entry.last_used, hash));
             entry.last_used = self.clock;
             self.lru.insert((entry.last_used, hash));
@@ -205,10 +207,13 @@ impl TextureCache {
     }
     fn evict_unpinned(&mut self) {
         while self.stats.resident_bytes > self.budget as u64 {
+            // `lru` is ordered ascending by `last_used`, so if the oldest entry
+            // is pinned (last_used >= clock), no entry can be evicted.
             let victim = self
                 .lru
                 .iter()
-                .find(|(last_used, _)| *last_used < self.clock)
+                .next()
+                .filter(|(last_used, _)| *last_used < self.clock)
                 .copied();
             let Some((last_used, hash)) = victim else {
                 // Counted once per batch, not once per over-budget store.
@@ -269,9 +274,10 @@ fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
     let mut cache = shards[cache_shard(key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hash = cache.by_name.get(key).copied()?;
     cache.begin_batch();
-    cache.touch(key);
-    cache.get_shared(key)
+    cache.touch_internal(hash);
+    cache.by_hash.get(&hash).map(|entry| Arc::clone(&entry.tex))
 }
 
 fn global_texture_insert(key: String, texture: Arc<Texture>) {
@@ -489,7 +495,7 @@ pub struct Objects {
     litmodel_map_id: String,
     litentries: HashMap<String, pck::Entry>,
     litentry_names: Vec<String>,
-    litbasenames: std::collections::HashMap<String, Vec<String>>,
+    litbasenames: HashMap<String, Vec<String>>,
     texentries: HashMap<String, pck::Entry>,
     /// Missing or unparsable BMDs are skipped once and negative-cached, so a
     /// single bad placement cannot abort the whole world or retry every frame.

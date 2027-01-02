@@ -3,8 +3,8 @@
 #[path = "grass_random.rs"]
 pub mod random;
 use crate::{pck, scene, water};
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::{
-    collections::{HashMap, HashSet},
     fs::{self, File},
     path::{Path, PathBuf},
 };

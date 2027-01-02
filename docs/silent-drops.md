@@ -79,11 +79,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/shader_cache.rs` | 116 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
 | `src/modules/walker/mod.rs` | 1565 | `else-continue` | **named** | `} else {` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
-| `src/objects.rs` | 327 | `ok-question` | **probe** | `let canonical = path.canonicalize().ok()?;` |
-| `src/objects.rs` | 353 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
-| `src/objects.rs` | 356 | `ok-question` | **probe** | `.ok()?` |
-| `src/objects.rs` | 358 | `ok-question` | **probe** | `.ok()?;` |
-| `src/objects.rs` | 585 | `let-underscore` | **probe** | `let _ = std::fs::remove_file(&tmp_path);` |
+| `src/objects.rs` | 333 | `ok-question` | **probe** | `let canonical = path.canonicalize().ok()?;` |
+| `src/objects.rs` | 359 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
+| `src/objects.rs` | 362 | `ok-question` | **probe** | `.ok()?` |
+| `src/objects.rs` | 364 | `ok-question` | **probe** | `.ok()?;` |
+| `src/objects.rs` | 591 | `let-underscore` | **probe** | `let _ = std::fs::remove_file(&tmp_path);` |
 | `src/sky_gpu.rs` | 1559 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |

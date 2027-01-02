@@ -386,14 +386,14 @@ struct CachedPageBounds {
 }
 
 struct PageGeometryCache {
-    entries: std::collections::HashMap<usize, CachedPageGeometry>,
+    entries: ahash::AHashMap<usize, CachedPageGeometry>,
     cached_triangles: usize,
     geometry_lru_head: Option<usize>,
     geometry_lru_tail: Option<usize>,
     max_triangles: usize,
     // Oversized pages bypass converted geometry, but their whole-page bounds
     // are still worth caching. This metadata cache is capped independently.
-    bounds_only: std::collections::HashMap<usize, CachedPageBounds>,
+    bounds_only: ahash::AHashMap<usize, CachedPageBounds>,
     bounds_lru_head: Option<usize>,
     bounds_lru_tail: Option<usize>,
     max_bounds_pages: usize,
@@ -402,12 +402,12 @@ struct PageGeometryCache {
 impl Default for PageGeometryCache {
     fn default() -> Self {
         Self {
-            entries: std::collections::HashMap::new(),
+            entries: ahash::AHashMap::new(),
             cached_triangles: 0,
             geometry_lru_head: None,
             geometry_lru_tail: None,
             max_triangles: MAX_CACHED_PAGE_GEOMETRY_TRIANGLES,
-            bounds_only: std::collections::HashMap::new(),
+            bounds_only: ahash::AHashMap::new(),
             bounds_lru_head: None,
             bounds_lru_tail: None,
             max_bounds_pages: 2048,
@@ -1894,8 +1894,7 @@ fn push_real_meshes_cancellable(
     }
     // Boost #19: Packed u32 material key + pre-sized HashMap + length_squared normal check
     // (eliminates up to 1.8M sqrt calls per 900k-tri scene build).
-    let mut palette: std::collections::HashMap<u32, u32> =
-        std::collections::HashMap::with_capacity(2048);
+    let mut palette: ahash::AHashMap<u32, u32> = ahash::AHashMap::with_capacity(2048);
     // Opt #28: 1-entry MRU material cache bypasses HashMap lookup on 95%+ consecutive same-mesh tris.
     let mut last_key = u32::MAX;
     let mut last_mat_id = 0u32;
@@ -2177,16 +2176,15 @@ fn push_instances_chunked_cancellable(
         return Some(0);
     }
     let chunk = config.chunk_size.max(32.0);
+    let min_half = config.min_instance_size * 0.5;
     let far_sq = far * far;
-    let mut chunks: std::collections::HashMap<(i32, i32), Vec<(f32, usize)>> =
-        std::collections::HashMap::new();
+    let mut chunks: ahash::AHashMap<(i32, i32), Vec<(f32, usize)>> = ahash::AHashMap::new();
     for (index, inst) in instances.iter().enumerate() {
         if index & 0x3ff == 0 && harvest_cancelled(cancel) {
             return None;
         }
-        if inst.half.max_element() < config.min_instance_size * 0.5
-            || inst.half.max_element() <= 0.0
-        {
+        let max_half = inst.half.max_element();
+        if max_half < min_half || max_half <= 0.0 {
             continue;
         }
         let dist_sq = inst.centre.distance_squared(eye);
@@ -2228,8 +2226,7 @@ fn push_instances_chunked_cancellable(
     }
     candidates.sort_unstable_by(by_distance);
 
-    let mut palette: std::collections::HashMap<(u8, u8, u8), u32> =
-        std::collections::HashMap::new();
+    let mut palette: ahash::AHashMap<(u8, u8, u8), u32> = ahash::AHashMap::new();
     triangles.reserve(candidates.len().saturating_mul(12));
     for (list_index, (_, index)) in candidates.into_iter().enumerate() {
         if list_index & 0x3ff == 0 && harvest_cancelled(cancel) {
