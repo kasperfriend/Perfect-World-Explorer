@@ -20,8 +20,8 @@
 //! loading window and by a command-line fixture writer.
 
 use crate::pck;
+use ahash::AHashMap as HashMap;
 use std::{
-    collections::HashMap,
     fs::File,
     path::{Path, PathBuf},
 };

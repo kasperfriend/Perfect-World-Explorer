@@ -5,7 +5,8 @@
 //! loaders and disabling it drops all of it.
 
 use crate::{ecmodel, pck};
-use std::{collections::HashMap, fs::File, path::Path};
+use ahash::AHashMap as HashMap;
+use std::{fs::File, path::Path};
 
 pub struct Archive {
     file: File,

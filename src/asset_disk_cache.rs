@@ -10,9 +10,9 @@ use crate::bmd::{
     self, BrushSide, CollisionBrush, Material, Mesh, Model, V300BranchCounters, V300ColorBranch,
     Vertex,
 };
+use ahash::AHashMap as HashMap;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},

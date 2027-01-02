@@ -41,8 +41,9 @@
 //! switches between crossfade over 3.4 degrees instead of meeting at a hard
 //! seam.
 use crate::pck;
+use ahash::AHashMap as HashMap;
 use glam::{Mat4, Vec3};
-use std::{collections::HashMap, fs::File, path::Path};
+use std::{fs::File, path::Path};
 use wgpu::util::DeviceExt;
 
 /// The viewer draws the client's celestial geometry as analytic billboards in

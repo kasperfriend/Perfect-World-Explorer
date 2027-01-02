@@ -11,8 +11,8 @@ use crate::{
     gfx_file,
     gfx_player::{self, Player, View},
 };
+use ahash::AHashMap as HashMap;
 use glam::Mat4;
-use std::collections::HashMap;
 
 fn read_root(assets: &mut LibrarianAssets, path: &str) -> Result<gfx_file::Root, String> {
     let bytes = assets.read_model_resource(path)?;
@@ -589,7 +589,7 @@ mod tests {
             .map(|b| super::super::descriptions::keyed_strings(&b))
             .unwrap_or_default();
         let names = Names::new(&strings);
-        let mut tracks = std::collections::HashSet::new();
+        let mut tracks = ahash::AHashSet::new();
         for e in catalog.entries() {
             let skill = Names::is_skill_path(&e.path);
             assert!(!names.label(&e.path, skill).untranslated, "{}", e.path);

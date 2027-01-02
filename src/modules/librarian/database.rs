@@ -1,8 +1,8 @@
 //! Initial v27 item index. Record interpretation remains deliberately separate
 //! from the archive layer so the database can be tested with synthetic files.
 use super::elements::visit_v27_records;
+use ahash::AHashMap as HashMap;
 use encoding_rs::GBK;
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Category {

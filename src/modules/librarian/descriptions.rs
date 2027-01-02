@@ -1,6 +1,6 @@
 //! Text resources in configs.pck. Lines with explicit numeric IDs are parsed
 //! independently, so malformed or comment lines never shift another item's ID.
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 
 fn decode(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xff, 0xfe]) {

@@ -36,9 +36,9 @@ use crate::{
     model_playback::Playback,
     navigation::MapSpace,
 };
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use glam::{Mat4, Vec3};
 use std::{
-    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc as Rc,
 };
@@ -2981,7 +2981,6 @@ impl Populator {
         // The cache is borrowed from `self` while `self.live` is reconciled, so
         // copy the indices out first: the search result is at most `limit` long.
         let nearest: Vec<(usize, f32)> = cache.nearest.clone();
-        let selected_count = nearest.len();
         // Reconcile by spawn index rather than by scanning the old actor list
         // for every placement: a full 96-actor set used to be a quadratic scan
         // on every frame, before any rig work was done.
@@ -3002,18 +3001,26 @@ impl Populator {
         // Spawning decompresses a rig out of the archive on the render thread,
         // so the budget is wall-clock rather than a count: six tiny rigs are
         // fine in one frame, six heavy ones are a hitch.
+        let missing_count = missing.len();
+        let has_library = self.library.is_some();
         let started = std::time::Instant::now();
-        let mut spawned = 0;
+        let mut attempted = 0;
         for index in missing {
-            if spawned >= MAX_SPAWNS_PER_UPDATE || started.elapsed() >= SPAWN_BUDGET {
+            if !has_library
+                || attempted >= MAX_SPAWNS_PER_UPDATE
+                || started.elapsed() >= SPAWN_BUDGET
+            {
                 break;
             }
-            spawned += 1;
+            attempted += 1;
             if let Some(live) = self.spawn_instance(index, floors) {
                 next.push(live);
             }
         }
-        let reconciled = next.len() == selected_count;
+        // Mark reconciled once every missing spawn has been attempted so a
+        // permanently failing/missing model cannot force a full HashMap rebuild
+        // and occupancy dirtying on every subsequent render frame.
+        let reconciled = missing_count == 0 || (has_library && attempted == missing_count);
         self.live = next;
         self.occupancy_dirty = true;
         if let Some(cache) = self.stream_cache.as_mut() {

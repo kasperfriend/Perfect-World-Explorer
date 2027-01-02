@@ -268,7 +268,7 @@ impl Zones {
             let list = stop + labels + 1;
             let ambience_day = quoted(lines[stop + labels])?;
             let ambience_night = quoted(lines[list + tracks])?;
-            let mut playlist = Vec::new();
+            let mut playlist = Vec::with_capacity(tracks);
             for line in &lines[list..list + tracks] {
                 let path = quoted(line)?;
                 if !path.is_empty() {

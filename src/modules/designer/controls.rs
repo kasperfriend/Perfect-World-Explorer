@@ -5,7 +5,7 @@ use super::{
     catalog::{ArmorSlot, Catalog},
     customize::{CharacterDesign, SliderBounds},
 };
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 
 #[derive(Default)]
 pub(crate) struct ControlState {

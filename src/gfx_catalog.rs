@@ -33,7 +33,7 @@
 #![allow(dead_code)]
 
 use crate::{gfx_decal, gfx_file, gfx_owner, pck};
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 use std::fs::File;
 use std::path::Path;
 

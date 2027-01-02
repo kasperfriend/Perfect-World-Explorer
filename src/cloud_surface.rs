@@ -159,7 +159,7 @@ struct CachedCloud {
 
 #[derive(Default)]
 struct CloudCache {
-    entries: std::collections::HashMap<std::path::PathBuf, CachedCloud>,
+    entries: ahash::AHashMap<std::path::PathBuf, CachedCloud>,
     lru: std::collections::VecDeque<std::path::PathBuf>,
 }
 

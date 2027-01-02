@@ -4,8 +4,8 @@
 //! `module.ini`. The current executable provides the implementation for known
 //! package IDs; an unknown package remains visible but cannot be enabled.
 
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::{
-    collections::{HashMap, HashSet},
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},

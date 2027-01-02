@@ -5,8 +5,8 @@
 //! core world streaming or other optional modules.
 
 use crate::{ecmodel, pck};
+use ahash::AHashMap as HashMap;
 use std::{
-    collections::HashMap,
     fs::{self, File},
     path::{Component, Path, PathBuf},
 };

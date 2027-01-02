@@ -2,8 +2,8 @@
 //! regional and unpacked clients; split PCK continuations are read as one pack.
 
 use crate::{ecmodel, pck};
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::{
-    collections::HashMap,
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -191,9 +191,8 @@ impl Archive {
         let mut extensions = std::collections::BTreeMap::<String, usize>::new();
         let mut player_directories = std::collections::BTreeSet::<String>::new();
         let mut character_folders = std::collections::BTreeSet::<String>::new();
-        let mut indexed_paths = std::collections::HashSet::<String>::new();
+        let mut loose_seen = HashSet::<String>::new();
         for path in self.entries.keys() {
-            indexed_paths.insert(path.clone());
             Self::record_diagnostic_path(
                 path,
                 &mut extensions,
@@ -228,7 +227,9 @@ impl Archive {
                             continue;
                         };
                         let normalized = ecmodel::normalize(&relative.to_string_lossy());
-                        if indexed_paths.insert(normalized.clone()) {
+                        if !self.entries.contains_key(&normalized)
+                            && loose_seen.insert(normalized.clone())
+                        {
                             Self::record_diagnostic_path(
                                 &normalized,
                                 &mut extensions,
@@ -659,11 +660,12 @@ mod tests {
         track_character_name_key, track_class_name_key, track_name_key, track_suffix_key, Archive,
         DiagnosticArchiveInfo,
     };
-    use std::{collections::HashMap, fs};
+    use ahash::AHashMap as HashMap;
+    use std::fs;
 
     #[test]
     fn stck_suffix_index_requires_a_unique_directory_and_filename_pair() {
-        let mut index = std::collections::HashMap::new();
+        let mut index = HashMap::new();
         index_track_suffix(&mut index, "models/players/class-a/tcks_class-a/ex_ok.stck");
         assert_eq!(
             index.get("tcks_class-a/ex_ok.stck"),
@@ -688,7 +690,7 @@ mod tests {
 
     #[test]
     fn stck_class_scoped_basename_includes_track_directory_and_character_folder() {
-        let mut index = std::collections::HashMap::new();
+        let mut index = HashMap::new();
         index_track_class_name(
             &mut index,
             "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck",
@@ -721,7 +723,7 @@ mod tests {
 
     #[test]
     fn stck_class_scoped_basename_rejects_duplicates_inside_the_same_track_directory() {
-        let mut index = std::collections::HashMap::new();
+        let mut index = HashMap::new();
         index_track_class_name(
             &mut index,
             "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck",
@@ -764,7 +766,7 @@ mod tests {
 
     #[test]
     fn stck_basename_fallback_requires_one_archive_match() {
-        let mut index = std::collections::HashMap::new();
+        let mut index = HashMap::new();
         index_track_name(&mut index, "models/players/class-a/tcks_class-a/ex_ok.stck");
         assert_eq!(
             index.get("ex_ok.stck"),

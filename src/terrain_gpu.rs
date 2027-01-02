@@ -2591,8 +2591,9 @@ fn upload_masks(
         )
     };
 
-    let mut areas = Vec::new();
-    let mut layers = Vec::new();
+    let mut areas = Vec::with_capacity(m.areas.len());
+    let total_layers: usize = m.areas.iter().map(|a| a.layers.len()).sum();
+    let mut layers = Vec::with_capacity(total_layers);
     for area in &m.areas {
         areas.push(Area {
             start: layers.len() as u32,

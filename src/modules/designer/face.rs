@@ -15,8 +15,8 @@
 //! relative-bone positions. This module keeps both relationships explicit
 //! instead of relying on a visually similar matrix approximation.
 
+use ahash::AHashMap as HashMap;
 use std::array;
-use std::collections::HashMap;
 
 use std::fmt::Display;
 

@@ -10,9 +10,10 @@ use crate::{
     scene_lights::{DynamicLight, LightPublications, SceneLights, StaticGrid},
     world_models::Assets,
 };
+use ahash::AHashMap as HashMap;
 use sha2::Digest;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     path::Path,
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -2320,15 +2321,17 @@ impl World {
         // Keyed on `normalize`, which lowercases: the pack stores its members in
         // lower case and the roots name them the way the artist typed them, and
         // this map has always resolved the pair.
-        let entries: HashMap<String, crate::pck::Entry> = directory
-            .iter()
-            .map(|e| (crate::ecmodel::normalize(&e.name), e.clone()))
-            .collect();
+        let entries: std::sync::Arc<HashMap<String, crate::pck::Entry>> = std::sync::Arc::new(
+            directory
+                .into_iter()
+                .map(|e| (crate::ecmodel::normalize(&e.name), e))
+                .collect(),
+        );
         // Asset reads: everything inside `gfx.pck`, textures included. The
         // model reader this object was built with keeps its own archive and is
         // still tried second, so a model texture that a root happens to name
         // still resolves.
-        let gfx_entries = entries.clone();
+        let gfx_entries = std::sync::Arc::clone(&entries);
         let mut gfx_pack = pack;
         let mut previous = std::mem::replace(
             &mut self.read,
@@ -2340,7 +2343,7 @@ impl World {
         });
         // Root text is a separate handle so a root load and a texture load can
         // never interleave their file positions.
-        let root_entries = entries.clone();
+        let root_entries = std::sync::Arc::clone(&entries);
         let mut pack = File::open(element.join("gfx.pck")).map_err(|e| format!("gfx.pck: {e}"))?;
         self.owners.set_reader(move |path: &str| {
             let entry = root_entries
@@ -2359,7 +2362,7 @@ impl World {
         // Effect-archive models are binary and live in the same package, under
         // `gfx/models/`. Element 160 names them relative to its own folder, so
         // the key here is the archive's own path, prefix included.
-        let model_entries = entries.clone();
+        let model_entries = entries;
         let mut model_pack =
             File::open(element.join("gfx.pck")).map_err(|e| format!("gfx.pck: {e}"))?;
         self.owners.set_model_reader(move |path: &str| {

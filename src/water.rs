@@ -606,7 +606,7 @@ fn parse_shore_waves_lenient(b: &[u8], offset: usize) -> Vec<ShoreWave> {
         return Vec::new();
     };
     cursor += 4;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(count.min(65536));
     for _ in 0..count.min(65536) {
         match parse_one_shore_wave(b, cursor) {
             Ok((wave, next)) => {
