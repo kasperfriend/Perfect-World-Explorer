@@ -2931,7 +2931,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let water_count = min(u.flags.x, 16u);
     let reflections_enabled = (u.flags.w & 1u) != 0u;
-    let curl_waves_enabled = (u.flags.w & 2u) != 0u;
+    let curl_waves_enabled = false;
     let time = u.params.y;
     let clarity = max(u.optics.y, 0.1);
     let brightness = clamp(u.color.x, 0.1, 2.0);
@@ -3578,6 +3578,8 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
 "#;
 
     pub(crate) const OCEAN_MESH_SHADER: &str = r#"
+// Faithful 1:1 port of 2Retr0/GodotOceanWaves (assets/shaders/spatial/water.gdshader + main.tscn)
+// paired with PWE's reverse-Z depth intersection, Beer-Lambert shallow absorption, and wake sim.
 struct WaterUniforms {
     inv_view_projection: mat4x4<f32>,
     view_projection: mat4x4<f32>,
@@ -3608,70 +3610,114 @@ struct WaterUniforms {
 @group(0) @binding(9) var fft_norm_tex: texture_2d_array<f32>;
 @group(0) @binding(10) var fft_samp: sampler;
 
-const PI: f32 = 3.14159265;
+const PI: f32 = 3.141592653589793;
+const REFLECTANCE: f32 = 0.02;
 const SIM_WORLD: f32 = 96.0;
+const FFT_MAP_SIZE: f32 = 128.0;
+
+// Exact map_scales from GodotOceanWaves main.tscn / mat_water.tres:
+// [uv_scale_x, uv_scale_y, displacement_scale, normal_scale]
+const SCALE_0: vec4<f32> = vec4<f32>(0.0113636, 0.0113636, 1.0, 1.0);   // 88m tile
+const SCALE_1: vec4<f32> = vec4<f32>(0.0175439, 0.0175439, 0.75, 1.0);  // 57m tile
+const SCALE_2: vec4<f32> = vec4<f32>(0.0625,    0.0625,    0.0, 0.25);  // 16m tile (normal/foam only)
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
-    @location(1) base_xz: vec2<f32>,
-    @location(2) water_y: f32,
+    @location(1) uv_xz: vec2<f32>,
+    @location(2) wave_height: f32,
 };
-
-fn sample_fft_disp_3d(xz: vec2<f32>) -> vec3<f32> {
-    let d0 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 88.0), 0, 0.0).xyz * 1.0;
-    let d1 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 57.0), 1, 0.0).xyz * 0.75;
-    let d2 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 16.0), 2, 0.0).xyz * 0.35;
-    return d0 + d1 + d2;
-}
 
 @vertex
 fn vs_ocean(@location(0) local_xz: vec2<f32>, @builtin(instance_index) wi: u32) -> VOut {
     let b = u.water_planes[wi];
     let water_y = u.water_heights[wi / 4u][wi % 4u];
 
+    // Snap grid center to 2m steps so 3D mesh vertices never crawl/swim.
     let snap = 2.0;
     let cx = floor(u.eye.x / snap) * snap;
     let cz = floor(u.eye.z / snap) * snap;
-    var world_xz = vec2<f32>(cx, cz) + local_xz;
-    world_xz = vec2<f32>(
-        clamp(world_xz.x, b.x - 1.5, b.y + 1.5),
-        clamp(world_xz.y, b.z - 1.5, b.w + 1.5),
+    var uv_xz = vec2<f32>(cx, cz) + local_xz;
+    uv_xz = vec2<f32>(
+        clamp(uv_xz.x, b.x - 1.5, b.y + 1.5),
+        clamp(uv_xz.y, b.z - 1.5, b.w + 1.5),
     );
 
-    let wave_h = max(u.optics.x, 0.0);
-    let dist = length(world_xz - u.eye.xz);
-    let dist_fade = exp(-max(dist - 150.0, 0.0) * 0.0055);
-    // True 3D GodotOceanWaves vertex displacement (horizontal chop + vertical crest!).
-    let disp = sample_fft_disp_3d(world_xz) * (wave_h * 1.25 * dist_fade);
-    let world_pos = vec3<f32>(world_xz.x + disp.x * 0.75, water_y + disp.y, world_xz.y + disp.z * 0.75);
+    // Exact GodotOceanWaves vertex distance_factor: displacement falls off after 150m.
+    let distance_factor = min(exp(-(length(uv_xz - u.eye.xz) - 150.0) * 0.007), 1.0);
+    let amp_scale = max(u.optics.x, 0.0);
+
+    // Exact GodotOceanWaves displacement sum (cascade 2 has displacement_scale = 0.0).
+    let d0 = textureSampleLevel(fft_disp_tex, fft_samp, uv_xz * SCALE_0.xy, 0, 0.0).xyz * SCALE_0.z;
+    let d1 = textureSampleLevel(fft_disp_tex, fft_samp, uv_xz * SCALE_1.xy, 1, 0.0).xyz * SCALE_1.z;
+    let displacement = (d0 + d1) * amp_scale;
+
+    let world_pos = vec3<f32>(
+        uv_xz.x + displacement.x * distance_factor,
+        water_y + displacement.y * distance_factor,
+        uv_xz.y + displacement.z * distance_factor,
+    );
 
     var out: VOut;
     out.pos = u.view_projection * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
-    out.base_xz = world_xz;
-    out.water_y = water_y;
+    out.uv_xz = uv_xz;
+    out.wave_height = displacement.y;
     return out;
 }
 
-fn fresnel_water(cos_t: f32) -> f32 {
-    let x = 1.0 - saturate(cos_t);
-    let x2 = x * x;
-    return 0.02 + 0.98 * (x2 * x2 * x);
+// Exact cubic B-spline filter weights from GodotOceanWaves water.gdshader
+fn cubic_weights(a: f32) -> vec4<f32> {
+    let a2 = a * a;
+    let a3 = a2 * a;
+    let w0 = -a3 + a2 * 3.0 - a * 3.0 + 1.0;
+    let w1 = a3 * 3.0 - a2 * 6.0 + 4.0;
+    let w2 = -a3 * 3.0 + a2 * 3.0 + a * 3.0 + 1.0;
+    let w3 = a3;
+    return vec4<f32>(w0, w1, w2, w3) / 6.0;
 }
 
-fn ggx_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
-    let h = normalize(v + l);
-    let ndh = max(dot(n, h), 0.0);
-    let ndl = max(dot(n, l), 0.0);
-    let ndv = max(dot(n, v), 0.001);
-    let a = rough * rough;
-    let a2 = a * a;
-    let d = ndh * ndh * (a2 - 1.0) + 1.0;
-    let D = a2 / max(PI * d * d, 1e-6);
-    let k = a * 0.5;
-    let G = (ndl / max(ndl * (1.0 - k) + k, 1e-4)) * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
-    return (D * G) / max(4.0 * ndl * ndv, 1e-4);
+// Exact bicubic B-spline texture lookup from GodotOceanWaves water.gdshader
+fn texture_bicubic(uv_in: vec2<f32>, layer: i32) -> vec4<f32> {
+    let dims = vec2<f32>(FFT_MAP_SIZE, FFT_MAP_SIZE);
+    let dims_inv = 1.0 / dims;
+    let uvt = uv_in * dims + 0.5;
+    let fuv = fract(uvt);
+    let wx = cubic_weights(fuv.x);
+    let wy = cubic_weights(fuv.y);
+    let g = vec4<f32>(wx.xz + wx.yw, wy.xz + wy.yw);
+    let fl = floor(uvt);
+    let h = (vec4<f32>(wx.yw, wy.yw) / g + vec4<f32>(-1.5, 0.5, -1.5, 0.5) + vec4<f32>(fl.x, fl.x, fl.y, fl.y)) * vec4<f32>(dims_inv.x, dims_inv.x, dims_inv.y, dims_inv.y);
+    let w = g.xz / (g.xz + g.yw);
+    let s00 = textureSampleLevel(fft_norm_tex, fft_samp, vec2<f32>(h.y, h.w), layer, 0.0);
+    let s10 = textureSampleLevel(fft_norm_tex, fft_samp, vec2<f32>(h.x, h.w), layer, 0.0);
+    let s01 = textureSampleLevel(fft_norm_tex, fft_samp, vec2<f32>(h.y, h.z), layer, 0.0);
+    let s11 = textureSampleLevel(fft_norm_tex, fft_samp, vec2<f32>(h.x, h.z), layer, 0.0);
+    return mix(mix(s00, s10, w.x), mix(s01, s11, w.x), w.y);
+}
+
+fn sample_cascade_normal(uv_xz: vec2<f32>, scales: vec4<f32>, layer: i32) -> vec3<f32> {
+    let coords = uv_xz * scales.xy;
+    let ppm = FFT_MAP_SIZE * min(scales.x, scales.y);
+    let bic = texture_bicubic(coords, layer);
+    let bil = textureSampleLevel(fft_norm_tex, fft_samp, coords, layer, 0.0);
+    let n = mix(bic, bil, min(1.0, ppm * 0.1));
+    return vec3<f32>(n.x * scales.w, n.y * scales.w, n.w);
+}
+
+// Exact Smith masking-shadowing from GodotOceanWaves water.gdshader
+fn smith_masking_shadowing(cos_theta: f32, alpha: f32) -> f32 {
+    let ct = clamp(cos_theta, 0.001, 0.9999);
+    let a = ct / max(alpha * sqrt(max(1.0 - ct * ct, 1e-6)), 1e-5);
+    let a_sq = a * a;
+    return select(0.0, (1.0 - 1.259 * a + 0.396 * a_sq) / max(3.535 * a + 2.181 * a_sq, 1e-5), a < 1.6);
+}
+
+// Exact GGX distribution from GodotOceanWaves water.gdshader
+fn ggx_distribution(cos_theta: f32, alpha: f32) -> f32 {
+    let a_sq = alpha * alpha;
+    let d = 1.0 + (a_sq - 1.0) * cos_theta * cos_theta;
+    return a_sq / max(PI * d * d, 1e-6);
 }
 
 fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
@@ -3690,7 +3736,7 @@ fn fs_ocean(input: VOut) -> @location(0) vec4<f32> {
     let px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_max);
     let scene_d = textureLoad(scene_depth, px, 0);
 
-    // Reverse-Z occlusion test: real 3D wave crests physically intersect terrain, piers, and walls.
+    // Reverse-Z occlusion test: real 3D wave geometry intersects terrain, docks, walls, and characters.
     if (scene_d > 0.00001 && input.pos.z < scene_d) {
         discard;
     }
@@ -3715,25 +3761,25 @@ fn fs_ocean(input: VOut) -> @location(0) vec4<f32> {
     let dist = length(to_cam);
     let v = to_cam / max(dist, 1e-5);
     let sun_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
-    let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sun_l2, 1e-8)), sun_l2 > 1e-8);
+    let l = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sun_l2, 1e-8)), sun_l2 > 1e-8);
     let daylight = max(u.sun_dir.w, 0.08);
-    let sun_col = max(u.sun_color.rgb * max(u.sun_color.w, 0.0), vec3<f32>(0.0));
-    let amb_col = max(u.ambient_color.rgb, vec3<f32>(0.02));
-    let fog_col = max(u.fog_color.rgb, vec3<f32>(0.0));
-    let wave_h = max(u.optics.x, 0.0);
+    let light_color = max(u.sun_color.rgb * max(u.sun_color.w, 0.0), vec3<f32>(0.0));
+    let amb_color = max(u.ambient_color.rgb, vec3<f32>(0.02));
+    let fog_color = max(u.fog_color.rgb, vec3<f32>(0.0));
     let clarity = max(u.optics.y, 0.1);
     let foam_amt = max(u.optics.w, 0.0);
     let brightness = max(u.color.x, 0.0);
     let blue_mix = clamp(u.color.y, 0.0, 2.0);
 
-    let n0 = textureSampleLevel(fft_norm_tex, fft_samp, input.base_xz * (1.0 / 88.0), 0, 0.0);
-    let n1 = textureSampleLevel(fft_norm_tex, fft_samp, input.base_xz * (1.0 / 57.0), 1, 0.0);
-    let n2 = textureSampleLevel(fft_norm_tex, fft_samp, input.base_xz * (1.0 / 16.0), 2, 0.0);
-    let norm_fade = mix(0.18, 1.0, exp(-dist * 0.012));
-    var slope = (n0.xy * 1.0 + n1.xy * 0.9 + n2.xy * 0.35) * norm_fade * clamp(0.65 + wave_h * 0.65, 0.35, 2.1);
+    // Exact GodotOceanWaves 3-cascade bicubic/bilinear normal & foam accumulation.
+    var gradient = sample_cascade_normal(input.uv_xz, SCALE_0, 0)
+        + sample_cascade_normal(input.uv_xz, SCALE_1, 1)
+        + sample_cascade_normal(input.uv_xz, SCALE_2, 2);
 
-    let sim_uv = (input.base_xz - u.params.zw) / max(SIM_WORLD, 1e-3) + vec2<f32>(0.5);
-    var wake_foam = 0.0;
+    var foam_factor = smoothstep(0.0, 1.0, gradient.z * 0.75) * exp(-dist * 0.0075) * foam_amt;
+
+    // Interactive wake ripples/foam from PWE's 256x256 damped-wave sim.
+    let sim_uv = (input.uv_xz - u.params.zw) / max(SIM_WORLD, 1e-3) + vec2<f32>(0.5);
     if (all(sim_uv > vec2<f32>(0.03)) && all(sim_uv < vec2<f32>(0.97))) {
         let tx = 1.0 / 256.0;
         let sim_c = textureSampleLevel(sim_tex, linear_samp, sim_uv, 0.0);
@@ -3743,43 +3789,67 @@ fn fs_ocean(input: VOut) -> @location(0) vec4<f32> {
         let s_d = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0,  tx), 0.0);
         let sim_edge = min(min(sim_uv.x, 1.0 - sim_uv.x), min(sim_uv.y, 1.0 - sim_uv.y));
         let sim_fade = smoothstep(0.03, 0.14, sim_edge) * smoothstep(0.08, 0.75, water_depth);
-        slope += vec2<f32>((s_r.r - s_l.r) * 1.1, (s_d.r - s_u.r) * 1.1) * sim_fade;
-        wake_foam = (sim_c.b * 0.4 + (s_l.b + s_r.b + s_u.b + s_d.b) * 0.15) * sim_fade;
+        gradient.x += (s_r.r - s_l.r) * 1.1 * sim_fade;
+        gradient.y += (s_d.r - s_u.r) * 1.1 * sim_fade;
+        let wake_foam = (sim_c.b * 0.4 + (s_l.b + s_r.b + s_u.b + s_d.b) * 0.15) * sim_fade * foam_amt;
+        foam_factor = clamp(foam_factor + wake_foam * 0.65, 0.0, 1.0);
     }
 
-    let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
-    let ndotv = max(dot(n, v), 0.001);
-    let fresnel = fresnel_water(ndotv);
+    // Exact GodotOceanWaves distance normal fade & normal vector.
+    let norm_strength = 1.0;
+    let g_xy = gradient.xy * mix(0.015, norm_strength, exp(-dist * 0.0175));
+    let n = normalize(vec3<f32>(-g_xy.x, 1.0, -g_xy.y));
 
-    let inv_clarity = 1.0 / clarity;
-    let sigma = mix(vec3<f32>(0.42, 0.11, 0.08), vec3<f32>(0.46, 0.10, 0.05), saturate(blue_mix * 0.5)) * inv_clarity;
-    let trans = exp(-sigma * clamp(water_depth / max(ndotv, 0.35), 0.0, 42.0));
-    var bed_col = mix(vec3<f32>(0.02, 0.18, 0.20), vec3<f32>(0.02, 0.22, 0.28), saturate(blue_mix * 0.5)) * daylight * brightness;
+    let dot_nv = max(dot(n, v), 2e-5);
+    let dot_nl = max(dot(n, l), 2e-5);
+
+    // Exact GodotOceanWaves mat_water.tres roughness = 0.65 & Fresnel formulation.
+    let base_roughness = 0.65;
+    let fresnel = mix(
+        pow(max(1.0 - dot_nv, 0.0), 5.0 * exp(-2.69 * base_roughness))
+            / (1.0 + 22.7 * pow(base_roughness, 1.5)),
+        1.0,
+        REFLECTANCE,
+    );
+    let roughness = clamp((1.0 - fresnel) * foam_factor + 0.4, 0.08, 1.0);
+
+    // Exact GodotOceanWaves light() BRDF: Smith masking-shadowing + GGX specular.
+    let halfway = normalize(l + v);
+    let light_mask = smith_masking_shadowing(dot_nv, roughness);
+    let view_mask = smith_masking_shadowing(dot_nl, roughness);
+    let microfacet = ggx_distribution(max(dot(n, halfway), 0.0), roughness);
+    let geo_atten = 1.0 / (1.0 + light_mask + view_mask);
+    let spec_light = fresnel * microfacet * geo_atten / (4.0 * dot_nv + 0.1) * light_color;
+
+    // Exact GodotOceanWaves subsurface scattering (2019 GDC Atlas model).
+    let sss_modifier = vec3<f32>(0.9, 1.15, 0.85);
+    let sss_height = max(0.0, input.wave_height + 2.5)
+        * pow(max(dot(l, -v), 0.0), 4.0)
+        * pow(max(0.5 - 0.5 * dot(l, n), 0.0), 3.0);
+    let sss_near = 0.5 * pow(dot_nv, 2.0);
+    let lambertian = 0.5 * dot_nl;
+
+    let water_base = mix(vec3<f32>(0.02, 0.13, 0.17), vec3<f32>(0.015, 0.145, 0.22), saturate(blue_mix * 0.5)) * brightness;
+    let foam_color = vec3<f32>(0.88, 0.92, 0.96) * clamp(daylight + 0.18, 0.25, 1.25);
+
+    // Beer-Lambert shallow refraction of scene bed behind real 3D wave surface.
+    let sigma = mix(vec3<f32>(0.42, 0.11, 0.08), vec3<f32>(0.46, 0.10, 0.05), saturate(blue_mix * 0.5)) / clarity;
+    let trans = exp(-sigma * clamp(water_depth / max(dot_nv, 0.35), 0.0, 42.0));
+    var bed_col = water_base * daylight;
     if (u.flags.z != 0u) {
         let refract_uv = clamp(uv + n.xz * clamp(water_depth * 0.005, 0.0, 0.014), vec2<f32>(0.001), vec2<f32>(0.999));
         bed_col = max(textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).rgb, vec3<f32>(0.0));
     }
-    let deep_tint = mix(vec3<f32>(0.012, 0.085, 0.125), vec3<f32>(0.008, 0.095, 0.175), saturate(blue_mix * 0.5)) * (0.28 + daylight * 0.85) * brightness;
-    let water_body = mix(deep_tint, bed_col, trans);
 
-    let crest_h = clamp((input.world_pos.y - input.water_y) / max(wave_h * 0.85, 0.25), 0.0, 1.5);
-    let sss_dir = pow(saturate(dot(-v, sun_dir + n * 0.38)), 3.0);
-    let sss_col = mix(vec3<f32>(0.06, 0.52, 0.44), vec3<f32>(0.05, 0.62, 0.58), saturate(blue_mix * 0.5)) * sun_col * (0.22 + sss_dir * 0.72) * (0.35 + crest_h * 0.85) * daylight;
-
+    let diffuse_sss = (sss_height + sss_near) * sss_modifier / (1.0 + light_mask) + lambertian;
+    let lit_water = mix(water_base * (amb_color * 0.55 + diffuse_sss * light_color), foam_color, foam_factor) * (1.0 - fresnel);
     let refl_dir = reflect(-v, n);
     let sky_refl = sample_sky_env(vec3<f32>(refl_dir.x, max(refl_dir.y, 0.02), refl_dir.z)) * (0.75 + daylight * 0.35);
-    let spec = ggx_spec(n, v, sun_dir, clamp(0.055 + (1.0 - norm_fade) * 0.12, 0.04, 0.25)) * sun_col * smoothstep(0.0, 0.12, sun_dir.y) * 1.4;
 
-    var col = mix(water_body, sky_refl, fresnel) + sss_col + spec;
-
-    let fft_foam = clamp((n0.a * 0.75 + n1.a * 0.55 + n2.a * 0.35) * 1.15, 0.0, 1.0);
-    let crest_foam = smoothstep(0.58, 1.15, crest_h) * smoothstep(0.35, 0.75, length(slope)) * 0.65;
-    let total_foam = clamp((max(fft_foam, crest_foam) + wake_foam * 0.65) * foam_amt, 0.0, 0.92);
-    let foam_col = (amb_col * 0.65 + sun_col * 0.72) * clamp(daylight + 0.15, 0.2, 1.25);
-    col = mix(col, foam_col, total_foam);
+    var col = mix(bed_col, lit_water + sky_refl * fresnel, saturate(1.0 - trans * (1.0 - fresnel - foam_factor))) + spec_light;
 
     let fog_f = clamp(1.0 - exp(-max(dist - 120.0, 0.0) * 0.00055), 0.0, 0.85);
-    col = mix(col, fog_col, fog_f);
+    col = mix(col, fog_color, fog_f);
 
     let alpha = saturate(edge_alpha);
     return vec4<f32>(max(col, vec3<f32>(0.0)) * alpha, alpha);

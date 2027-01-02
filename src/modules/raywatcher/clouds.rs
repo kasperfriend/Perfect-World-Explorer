@@ -1921,9 +1921,14 @@ fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     if (tr >= 0.999) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    let fog_f = clamp(0.70 * (1.0 - exp(-0.00009 * first_dist)), 0.0, 0.68);
-    let rgb = clamp(mix(scattered, u.fog_color.rgb * (1.0 - tr), fog_f), vec3<f32>(0.0), vec3<f32>(3.0));
-    return vec4<f32>(rgb, saturate(1.0 - tr));
+    let outside_slab = eye.y < bottom_h || eye.y > top_h;
+    let horizon_fade = select(1.0, smoothstep(0.012, 0.16, abs(ray_dir.y)), outside_slab);
+    let dist_fog = 1.0 - exp(-0.00010 * first_dist);
+    let haze_mix = clamp(max(dist_fog * 0.85, (1.0 - horizon_fade) * 0.78), 0.0, 0.92);
+    let alpha = saturate((1.0 - tr) * horizon_fade);
+    let fog_col = max(u.fog_color.rgb, vec3<f32>(0.0));
+    let rgb = clamp(mix(scattered, fog_col * (1.0 - tr), haze_mix) * horizon_fade, vec3<f32>(0.0), vec3<f32>(4.0));
+    return vec4<f32>(rgb, alpha);
 }
 
 // ============================================================================
@@ -2135,9 +2140,17 @@ fn wgpu_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
         t += step_len;
         if (t > exit_t) { break; }
     }
-    let fog_f = clamp(0.72 * (1.0 - exp(-0.00009 * first_dist)), 0.0, 0.70);
-    let rgb = mix(scattered, u.fog_color.rgb * (1.0 - tr), fog_f);
-    return vec4<f32>(rgb, saturate(1.0 - tr));
+    if (tr >= 0.999) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let outside_slab = eye.y < bottom_y || eye.y > top_y;
+    let horizon_fade = select(1.0, smoothstep(0.012, 0.16, abs(ray_dir.y)), outside_slab);
+    let dist_fog = 1.0 - exp(-0.00010 * first_dist);
+    let haze_mix = clamp(max(dist_fog * 0.85, (1.0 - horizon_fade) * 0.78), 0.0, 0.92);
+    let alpha = saturate((1.0 - tr) * horizon_fade);
+    let fog_col = max(u.fog_color.rgb, vec3<f32>(0.0));
+    let rgb = clamp(mix(scattered, fog_col * (1.0 - tr), haze_mix) * horizon_fade, vec3<f32>(0.0), vec3<f32>(4.0));
+    return vec4<f32>(rgb, alpha);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2391,7 +2404,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     let show_clouds = z <= 0.00001 || u.eye.y > u.layer.x;
     if (show_clouds) {
-        let s0 = clamp(textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0), vec4<f32>(0.0), vec4<f32>(64.0));
+        let s0 = clamp(textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0), vec4<f32>(0.0), vec4<f32>(16.0));
         if (s0.a > 0.002) {
             // Tight edge-preserving bilateral upsample keeps cauliflower contours sharp without pixelation on all presets.
             let cdim = max(vec2<f32>(textureDimensions(cloud_tex)), vec2<f32>(1.0));
