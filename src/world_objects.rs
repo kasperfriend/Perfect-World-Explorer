@@ -3529,7 +3529,8 @@ impl GpuPage {
     /// Freeze the original submission sequence once loading is complete.
     /// Texture sharing changes storage, never coplanar/depth-tie winners.
     pub fn draw_order(pages: &[Self]) -> Vec<(usize, usize)> {
-        let mut order = Vec::new();
+        let total: usize = pages.iter().map(|p| p.placements.len().max(1)).sum();
+        let mut order = Vec::with_capacity(total);
         for (page, p) in pages.iter().enumerate() {
             if p.placements.is_empty() {
                 order.push((u64::MAX, page, usize::MAX));
@@ -4183,7 +4184,8 @@ impl GpuPage {
 }
 
 fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; WORLD_VIEWS] {
-    let mut order = Vec::new();
+    let total: usize = pages.iter().map(|page| page.placements.len().max(1)).sum();
+    let mut order = Vec::with_capacity(total);
     for (page_idx, page) in pages.iter().enumerate() {
         if page.placements.is_empty() {
             order.push((page_idx, u64::MAX, usize::MAX));

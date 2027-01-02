@@ -1473,8 +1473,8 @@ impl Objects {
             }
         }
 
-        let mut seen_models = HashSet::new();
-        let mut seen_refs = HashSet::new();
+        let mut seen_models = HashSet::with_capacity(ids.len());
+        let mut seen_refs: HashSet<&str> = HashSet::new();
         let mut unique_refs = Vec::new();
         for &i in ids {
             let name = self.model_names[i].as_str();
@@ -1485,11 +1485,13 @@ impl Objects {
                 continue;
             };
             for mesh in &model.meshes {
-                if seen_refs.insert(mesh.texture.clone()) {
+                if seen_refs.insert(mesh.texture.as_str()) {
                     unique_refs.push(mesh.texture.clone());
                 }
             }
         }
+        drop(seen_refs);
+        drop(seen_models);
 
         let mut pending = Vec::new();
         let mut queued_keys = HashSet::new();
@@ -1578,8 +1580,10 @@ impl Objects {
                                 crate::pck::with_serial_inflate(|| {
                                     let mut out = Vec::with_capacity(chunk.len());
                                     for jobs_batch in chunk.chunks(64) {
-                                        let mut lit_jobs: Vec<(String, pck::Entry)> = Vec::new();
-                                        let mut tex_jobs: Vec<(String, pck::Entry)> = Vec::new();
+                                        let mut lit_jobs: Vec<(String, pck::Entry)> =
+                                            Vec::with_capacity(jobs_batch.len());
+                                        let mut tex_jobs: Vec<(String, pck::Entry)> =
+                                            Vec::with_capacity(jobs_batch.len());
                                         for job in jobs_batch {
                                             if let ResolvedJob::Archive { key, mount, entry } = job
                                             {
