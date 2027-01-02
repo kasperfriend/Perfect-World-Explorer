@@ -1756,65 +1756,76 @@ fn henyey_greenstein_bevy(ray_dot_sun: f32, g: f32) -> f32 {
 // ============================================================================
 // STYLE 1: Faithful port of evroon/bevy-volumetric-clouds (HZD + Frostbite)
 // ============================================================================
-fn bevy_intersect_sphere(ray_dir: vec3<f32>, sample_radius: f32) -> f32 {
-    let b = BEVY_PLANET_RADIUS * ray_dir.y;
-    let d = b * b + sample_radius * sample_radius + 2.0 * BEVY_PLANET_RADIUS * sample_radius;
-    return sqrt(max(d, 0.0)) - b;
+// Exact ray-sphere intersection from camera position `oc` (relative to planet center).
+fn bevy_sphere_roots(oc: vec3<f32>, rd: vec3<f32>, radius: f32) -> vec2<f32> {
+    let b = dot(oc, rd);
+    let c = dot(oc, oc) - radius * radius;
+    let disc = b * b - c;
+    if (disc < 0.0) {
+        return vec2<f32>(-1.0, -1.0);
+    }
+    let sq = sqrt(disc);
+    return vec2<f32>(-b - sq, -b + sq);
 }
 
-fn bevy_norm_height(pos: vec3<f32>) -> f32 {
+// World-anchored curved height fraction (never shifts with camera altitude).
+fn bevy_norm_height(world_pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let bottom_h = u.layer.x;
     let top_h = u.layer.y;
     let h = max(top_h - bottom_h, 1.0);
-    return (length(pos) - (BEVY_PLANET_RADIUS + bottom_h)) / h;
+    let dx = world_pos.x - eye_xz.x;
+    let dz = world_pos.z - eye_xz.y;
+    let drop = min((dx * dx + dz * dz) / (2.0 * BEVY_PLANET_RADIUS), 2000.0);
+    return (world_pos.y + drop - bottom_h) / h;
 }
 
 fn bevy_cloud_map_base(p: vec3<f32>, nh: f32) -> f32 {
     let base_scale = max(u.bevy_params.x, 0.1);
-    // Match evroon scale while mapping cleanly onto repeat-filtered 2D atlas.
-    let uv = p.xz * (0.00005 * base_scale * 2.0);
+    let uv = p.xz * (0.00018 * base_scale);
     let cloud_raw = textureSampleLevel(bevy_atlas_tex, linear_samp, uv, 0.0).rgb;
-    let cloud_g = cloud_raw.g - 0.5;
-    let n = nh * nh * cloud_raw.b + pow(max(1.0 - nh, 0.0), 16.0);
-    return remap(cloud_raw.r - n, cloud_g, 1.0);
+    let n = nh * nh * (cloud_raw.b * 0.45) + pow(max(1.0 - nh, 0.0), 8.0) * 0.55;
+    // Remap cleanly so sky stays open between cloud banks (never solid overcast wall).
+    return clamp((cloud_raw.r - n * 0.65) * 1.35, 0.0, 1.0);
 }
 
 fn bevy_cloud_map_detail(position: vec3<f32>) -> f32 {
     let base_scale = max(u.bevy_params.x, 0.1);
     let detail_scale = max(u.bevy_params.y, 1.0);
-    let uvw = position * (0.0016 * base_scale * detail_scale * (1.0 / 32.0));
+    let uvw = position * (0.000045 * base_scale * detail_scale);
     return textureSampleLevel(bevy_worley_tex, linear_samp, uvw, 0.0).r;
 }
 
 fn bevy_cloud_gradient(nh: f32) -> f32 {
-    return linearstep(0.0, 0.1, nh) - linearstep(0.8, 1.2, nh);
+    return linearstep(0.0, 0.12, nh) * (1.0 - linearstep(0.75, 1.0, nh));
 }
 
-fn bevy_density(pos: vec3<f32>, nh: f32) -> f32 {
-    var m = bevy_cloud_map_base(pos, nh) * bevy_cloud_gradient(nh);
-    let d_str = smoothstep(1.0, 0.5, m);
+fn bevy_density(world_pos: vec3<f32>, eye_xz: vec2<f32>, wind_xz: vec2<f32>) -> f32 {
+    let nh = bevy_norm_height(world_pos, eye_xz);
+    if (nh <= 0.001 || nh >= 0.999) { return 0.0; }
+    let ps = vec3<f32>(world_pos.x - wind_xz.x, world_pos.y, world_pos.z - wind_xz.y);
+    var m = bevy_cloud_map_base(ps, nh) * bevy_cloud_gradient(nh);
+    let d_str = smoothstep(1.0, 0.45, m);
     if (d_str > 0.0) {
-        m -= bevy_cloud_map_detail(pos) * d_str * u.bevy_params.z;
+        m -= bevy_cloud_map_detail(ps) * d_str * u.bevy_params.z;
     }
-    let edge_soft = max(u.bevy_params.w, 0.005);
-    let bot_soft = max(u.style_params.x, 0.01);
-    m = smoothstep(0.0, edge_soft, m + u.layer.z - 1.0);
+    let edge_soft = max(u.bevy_params.w, 0.01);
+    let bot_soft = max(u.style_params.x, 0.02);
+    let cov_thresh = 1.0 - clamp(u.layer.z, 0.0, 1.0);
+    m = smoothstep(0.0, edge_soft, m - cov_thresh * 0.72);
     m *= linearstep0(bot_soft, nh);
-    // Scale density into PWE world units so clouds read crisply at game distances.
-    let dens = u.layer.w * 0.025;
+    let dens = max(u.layer.w, 0.0) * 0.012;
     return clamp(m * dens, 0.0, 1.0);
 }
 
-fn bevy_shadow(origin: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
-    var step_size = 18.0;
+fn bevy_shadow(origin: vec3<f32>, sun_dir: vec3<f32>, eye_xz: vec2<f32>, wind_xz: vec2<f32>) -> f32 {
+    var step_size = 24.0;
     var dist = step_size * 0.5;
     var tr = 1.0;
     let steps = max(i32(u.config.y), 1);
     for (var s: i32 = 0; s < steps; s = s + 1) {
         let pos = origin + sun_dir * dist;
-        let nh = bevy_norm_height(pos);
-        if (nh > 1.0) { return tr; }
-        let d = bevy_density(pos, nh);
+        if (bevy_norm_height(pos, eye_xz) > 1.0) { return tr; }
+        let d = bevy_density(pos, eye_xz, wind_xz);
         tr *= exp(-d * step_size);
         step_size *= 1.3;
         dist += step_size;
@@ -1825,43 +1836,60 @@ fn bevy_shadow(origin: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
 fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32> {
     let bottom_h = u.layer.x;
     let top_h = u.layer.y;
-    let wind_speed = u.anim.y;
-    let time = u.anim.x;
-    let wind_disp = vec3<f32>(-1.1, 0.0, 2.3) * (time * wind_speed * 14.0);
-    let origin = eye - wind_disp + vec3<f32>(0.0, BEVY_PLANET_RADIUS, 0.0);
+    let oc = vec3<f32>(0.0, eye.y + BEVY_PLANET_RADIUS, 0.0);
+    let r_bot = BEVY_PLANET_RADIUS + bottom_h;
+    let r_top = BEVY_PLANET_RADIUS + top_h;
+    let bot_roots = bevy_sphere_roots(oc, ray_dir, r_bot);
+    let top_roots = bevy_sphere_roots(oc, ray_dir, r_top);
 
-    var t_start = bevy_intersect_sphere(ray_dir, bottom_h);
-    var t_end = bevy_intersect_sphere(ray_dir, top_h);
-    let t_inside = bevy_intersect_sphere(ray_dir, origin.y - BEVY_PLANET_RADIUS);
-    if (t_start <= t_inside && t_inside <= t_end) {
-        if (ray_dir.y < 0.0) {
-            t_end = t_inside;
-        } else {
-            t_start = t_inside;
+    var t_start = 0.0;
+    var t_end = 0.0;
+    if (eye.y < bottom_h) {
+        // Below cloud deck: only march upward rays between bottom and top shell.
+        if (ray_dir.y <= 0.005 || top_roots.y <= 0.0) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
+        t_start = max(bot_roots.y, 0.0);
+        t_end = top_roots.y;
+    } else if (eye.y <= top_h) {
+        // Inside cloud deck: fly right through clouds in every direction!
+        t_start = 0.0;
+        if (bot_roots.x > 0.0) {
+            t_end = bot_roots.x;
+        } else {
+            t_end = max(top_roots.y, 0.0);
+        }
+    } else {
+        // Above cloud deck: only march rays that enter the top shell from above.
+        if (top_roots.x < 0.0) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        t_start = top_roots.x;
+        t_end = select(top_roots.y, bot_roots.x, bot_roots.x > top_roots.x);
     }
-    if (eye.y < bottom_h && ray_dir.y <= -0.02) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    }
+
     t_start = max(t_start, 0.0);
     t_end = min(t_end, max_dist);
     if (t_start >= t_end) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
+    let time = u.anim.x;
+    let wind_speed = u.anim.y;
+    let wind_xz = vec2<f32>(-1.1, 2.3) * (time * wind_speed * 14.0);
     let steps = max(i32(u.config.x), 8);
     let step_len = (t_end - t_start) / f32(steps);
     let jitter = hash13_bevy(ray_dir + vec3<f32>(fract(time)));
     var t = t_start + step_len * jitter;
 
     let sun_dir = normalize(u.sun_dir.xyz);
-    let daylight = max(u.sun_dir.w, 0.05);
-    let sun_col = max(u.sun_color.rgb * max(u.sun_color.w, 0.0), vec3<f32>(0.0)) * 1.4;
-    let amb_top = mix(u.ambient_color.rgb, vec3<f32>(0.99, 1.11, 1.33) * daylight, 0.65);
-    let amb_bot = mix(u.ambient_color.rgb * 0.6, vec3<f32>(0.26, 0.45, 0.58) * daylight, 0.65);
+    let daylight = max(u.sun_dir.w, 0.08);
+    let sun_col = clamp(u.sun_color.rgb * max(u.sun_color.w, 0.0), vec3<f32>(0.0), vec3<f32>(2.4)) * 1.25;
+    let amb_top = mix(u.ambient_color.rgb, vec3<f32>(0.78, 0.88, 1.05) * daylight, 0.65);
+    let amb_bot = mix(u.ambient_color.rgb * 0.55, vec3<f32>(0.24, 0.38, 0.54) * daylight, 0.65);
 
-    let ray_dot_sun = dot(ray_dir, -sun_dir);
-    let fwd_g = clamp(0.8 * u.anim.z, 0.0, 0.92);
+    let ray_dot_sun = dot(ray_dir, sun_dir);
+    let fwd_g = clamp(0.8 * u.anim.z, 0.0, 0.90);
     let scattering = mix(
         henyey_greenstein_bevy(ray_dot_sun, fwd_g),
         henyey_greenstein_bevy(ray_dot_sun, -0.2),
@@ -1872,14 +1900,14 @@ fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     var tr = 1.0;
     var first_dist = max_dist;
     for (var s: i32 = 0; s < steps; s = s + 1) {
-        let wp = origin + ray_dir * t;
-        let nh = clamp(bevy_norm_height(wp), 0.0, 1.0);
-        let d = bevy_density(wp, nh);
+        let wp = eye + ray_dir * t;
+        let d = bevy_density(wp, eye.xz, wind_xz);
         if (d > 0.0001) {
             first_dist = min(first_dist, t);
+            let nh = clamp(bevy_norm_height(wp, eye.xz), 0.0, 1.0);
             let amb = mix(amb_bot, amb_top, nh);
-            let sh = bevy_shadow(wp, sun_dir);
-            let sc = d * (amb + sun_col * (scattering * 4.5 + 0.35) * sh);
+            let sh = bevy_shadow(wp, sun_dir, eye.xz, wind_xz);
+            let sc = d * (amb + sun_col * (min(scattering * 4.0, 2.2) + 0.35) * sh);
             let dt = exp(-d * step_len);
             let integ = sc * (1.0 - dt) / max(d, 1e-6);
             scattered += tr * integ;
@@ -1889,8 +1917,11 @@ fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
         t += step_len;
         if (t > t_end) { break; }
     }
-    let fog_f = clamp(0.75 * (1.0 - exp(-0.00009 * first_dist)), 0.0, 0.72);
-    let rgb = mix(scattered, u.fog_color.rgb * (1.0 - tr), fog_f);
+    if (tr >= 0.999) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let fog_f = clamp(0.70 * (1.0 - exp(-0.00009 * first_dist)), 0.0, 0.68);
+    let rgb = clamp(mix(scattered, u.fog_color.rgb * (1.0 - tr), fog_f), vec3<f32>(0.0), vec3<f32>(3.0));
     return vec4<f32>(rgb, tr);
 }
 
@@ -2118,7 +2149,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let world_h = u.inv_view_projection * ndc;
     let world_p = world_h.xyz / max(world_h.w, 1e-6);
     let ray_dir = normalize(world_p - u.eye.xyz);
-    let max_dist = max(u.anim.w, 4000.0);
+    var max_dist = max(u.anim.w, 4000.0);
+    let d_dims = vec2<f32>(textureDimensions(depth_tex));
+    let d_px = clamp(vec2<i32>(uv * d_dims), vec2<i32>(0), vec2<i32>(d_dims) - vec2<i32>(1));
+    let scene_d = textureLoad(depth_tex, d_px, 0);
+    if (scene_d > 0.00001) {
+        let s_ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, scene_d, 1.0);
+        let s_wh = u.inv_view_projection * s_ndc;
+        let s_wp = s_wh.xyz / max(s_wh.w, 1e-6);
+        max_dist = min(max_dist, length(s_wp - u.eye.xyz));
+    }
 
     var result = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (u.extra_params.x < 0.5) {

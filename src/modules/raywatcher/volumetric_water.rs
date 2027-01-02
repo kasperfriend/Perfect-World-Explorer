@@ -2275,11 +2275,12 @@ fn texture_bicubic_arr(uv: vec2<f32>, layer: i32) -> vec4<f32> {
 fn sample_fft_disp(xz: vec2<f32>) -> vec3<f32> {
     let d0 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 88.0), 0, 0.0).xyz * 1.0;
     let d1 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 57.0), 1, 0.0).xyz * 0.75;
-    return d0 + d1;
+    let d2 = textureSampleLevel(fft_disp_tex, fft_samp, xz * (1.0 / 16.0), 2, 0.0).xyz * 0.35;
+    return d0 + d1 + d2;
 }
 
 fn swell_height(xz: vec2<f32>, w_amp: f32, _time: f32) -> f32 {
-    return sample_fft_disp(xz).y * w_amp * 0.42;
+    return sample_fft_disp(xz).y * w_amp * 0.85;
 }
 
 // Unidirectional forward-moving 3D curling wave barrel SDF (never rolls backwards from shore).
@@ -2693,23 +2694,90 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Union active water planes cleanly.
+    // True 3D GodotOceanWaves FFT heightfield slab raymarch (real 3D crests even from side views).
+    let wave_h_raw = max(u.optics.x, 0.0);
+    let wave_env = max(wave_h_raw * 2.2, 0.35);
     var best_t = 1e20;
     var best_y = 0.0;
     var hit = false;
-    if (abs(ray_dir.y) >= 1e-4) {
-        let inv_ray_y = 1.0 / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
-        for (var wi = 0u; wi < water_count; wi = wi + 1u) {
-            let b = u.water_planes[wi];
-            let h = u.water_heights[wi / 4u][wi % 4u];
-            let t = (h - eye.y) * inv_ray_y;
-        if (t <= 0.05 || t >= best_t || t > scene_dist) { continue; }
-        let p = eye + ray_dir * t;
-        if (p.x >= b.x - 1.5 && p.x <= b.y + 1.5 && p.z >= b.z - 1.5 && p.z <= b.w + 1.5) {
-            best_t = t;
-            best_y = h;
-            hit = true;
+    for (var wi = 0u; wi < water_count; wi = wi + 1u) {
+        let b = u.water_planes[wi];
+        let h = u.water_heights[wi / 4u][wi % 4u];
+        let y_lo = h - wave_env;
+        let y_hi = h + wave_env;
+        // Slab interval where the ray passes through the 3D wave height envelope [y_lo, y_hi].
+        var t_enter = 0.05;
+        var t_exit = min(scene_dist, 260.0);
+        if (abs(ray_dir.y) >= 1e-4) {
+            let inv_y = 1.0 / ray_dir.y;
+            let t0 = (y_lo - eye.y) * inv_y;
+            let t1 = (y_hi - eye.y) * inv_y;
+            t_enter = max(t_enter, min(t0, t1));
+            t_exit = min(t_exit, max(t0, t1));
+        } else if (eye.y < y_lo || eye.y > y_hi) {
+            continue;
         }
+        if (t_enter >= t_exit) {
+            // Far water beyond 260m falls back cleanly to analytic plane intersection.
+            if (abs(ray_dir.y) >= 1e-4) {
+                let t_far = (h - eye.y) / ray_dir.y;
+                if (t_far > 0.05 && t_far < best_t && t_far <= scene_dist) {
+                    let pf = eye + ray_dir * t_far;
+                    if (pf.x >= b.x - 1.5 && pf.x <= b.y + 1.5 && pf.z >= b.z - 1.5 && pf.z <= b.w + 1.5) {
+                        best_t = t_far;
+                        best_y = h;
+                        hit = true;
+                    }
+                }
+            }
+            continue;
+        }
+        // Check far flat plane beyond raymarch cutoff when ray doesn't hit near waves.
+        let march_end = min(t_exit, min(best_t, scene_dist));
+        let steps = select(18, 28, t_enter < 80.0);
+        let dt = (march_end - t_enter) / f32(steps);
+        var prev_t = t_enter;
+        var prev_d = (eye.y + ray_dir.y * prev_t) - (h + swell_height((eye + ray_dir * prev_t).xz, wave_h_raw, time));
+        var plane_hit = false;
+        if (dt > 0.001) {
+            for (var si = 1; si <= steps; si = si + 1) {
+                let cur_t = t_enter + dt * f32(si);
+                let cp = eye + ray_dir * cur_t;
+                let cur_d = cp.y - (h + swell_height(cp.xz, wave_h_raw, time));
+                if (cur_d <= 0.0 && prev_d >= 0.0) {
+                    // 5-step binary bisection locks tightly onto the true 3D FFT crest/trough silhouette.
+                    var lo = prev_t;
+                    var hi = cur_t;
+                    for (var bi = 0; bi < 5; bi = bi + 1) {
+                        let mid = (lo + hi) * 0.5;
+                        let mp = eye + ray_dir * mid;
+                        let md = mp.y - (h + swell_height(mp.xz, wave_h_raw, time));
+                        if (md > 0.0) { lo = mid; } else { hi = mid; }
+                    }
+                    let ht = (lo + hi) * 0.5;
+                    let hp = eye + ray_dir * ht;
+                    if (ht > 0.05 && ht < best_t && ht <= scene_dist && hp.x >= b.x - 1.5 && hp.x <= b.y + 1.5 && hp.z >= b.z - 1.5 && hp.z <= b.w + 1.5) {
+                        best_t = ht;
+                        best_y = h;
+                        hit = true;
+                        plane_hit = true;
+                    }
+                    break;
+                }
+                prev_t = cur_t;
+                prev_d = cur_d;
+            }
+        }
+        if (!plane_hit && abs(ray_dir.y) >= 1e-4) {
+            let t_pl = (h - eye.y) / ray_dir.y;
+            if (t_pl > 0.05 && t_pl < best_t && t_pl <= scene_dist) {
+                let pp = eye + ray_dir * t_pl;
+                if (pp.x >= b.x - 1.5 && pp.x <= b.y + 1.5 && pp.z >= b.z - 1.5 && pp.z <= b.w + 1.5) {
+                    best_t = t_pl;
+                    best_y = h;
+                    hit = true;
+                }
+            }
         }
     }
 
@@ -2750,18 +2818,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let shoal = 1.0 + 0.52 * smoothstep(0.28, 1.35, water_depth) * (1.0 - smoothstep(2.2, 8.5, water_depth));
     let w_amp = wave_h * mix(0.85, 1.42, shore_prox) * mix(0.28, 1.0, depth_atten) * shoal;
 
-    var hit_pos = eye + ray_dir * best_t;
-    if (abs(ray_dir.y) > 0.04 && best_t < 240.0 && w_amp > 0.01 && water_depth > 0.25) {
-        let iters = select(3, 6, best_t < 85.0);
-        for (var it = 0; it < iters; it = it + 1) {
-            let wh = swell_height(hit_pos.xz, w_amp, time);
-            let t_ref = (best_y + wh - eye.y) / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
-            if (t_ref > 0.05 && t_ref <= scene_dist) {
-                best_t = mix(best_t, t_ref, select(0.85, 0.72, iters > 3));
-                hit_pos = eye + ray_dir * best_t;
-            }
-        }
-    }
+    let hit_pos = eye + ray_dir * best_t;
 
     // Continuous world-space wave heading (never screen-space terrain-triangle depth gradients).
     let dir_bend = sin(hit_pos.x * 0.035 + hit_pos.z * 0.027) * 0.16;
