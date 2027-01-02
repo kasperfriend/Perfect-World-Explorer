@@ -1847,7 +1847,7 @@ fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     if (eye.y < bottom_h) {
         // Below cloud deck: only march upward rays between bottom and top shell.
         if (ray_dir.y <= 0.005 || top_roots.y <= 0.0) {
-            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
         t_start = max(bot_roots.y, 0.0);
         t_end = top_roots.y;
@@ -1862,7 +1862,7 @@ fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     } else {
         // Above cloud deck: only march rays that enter the top shell from above.
         if (top_roots.x < 0.0) {
-            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
         t_start = top_roots.x;
         t_end = select(top_roots.y, bot_roots.x, bot_roots.x > top_roots.x);
@@ -1871,7 +1871,7 @@ fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     t_start = max(t_start, 0.0);
     t_end = min(t_end, max_dist);
     if (t_start >= t_end) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
     let time = u.anim.x;
@@ -1918,11 +1918,11 @@ fn bevy_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
         if (t > t_end) { break; }
     }
     if (tr >= 0.999) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     let fog_f = clamp(0.70 * (1.0 - exp(-0.00009 * first_dist)), 0.0, 0.68);
     let rgb = clamp(mix(scattered, u.fog_color.rgb * (1.0 - tr), fog_f), vec3<f32>(0.0), vec3<f32>(3.0));
-    return vec4<f32>(rgb, tr);
+    return vec4<f32>(rgb, saturate(1.0 - tr));
 }
 
 // ============================================================================
@@ -2084,13 +2084,13 @@ fn wgpu_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     var enter = max(min(t0, t1), 0.0);
     var exit_t = min(max(t0, t1), max_dist);
     if (eye.y < bottom_y && ray_dir.y <= 0.01) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     if (eye.y > top_y && ray_dir.y >= -0.01) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     if (exit_t <= enter) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
     let steps = max(i32(u.config.x), 8);
@@ -2135,7 +2135,7 @@ fn wgpu_raymarch(eye: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> vec4<f32>
     }
     let fog_f = clamp(0.72 * (1.0 - exp(-0.00009 * first_dist)), 0.0, 0.70);
     let rgb = mix(scattered, u.fog_color.rgb * (1.0 - tr), fog_f);
-    return vec4<f32>(rgb, tr);
+    return vec4<f32>(rgb, saturate(1.0 - tr));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2160,7 +2160,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         max_dist = min(max_dist, length(s_wp - u.eye.xyz));
     }
 
-    var result = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    var result = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (u.extra_params.x < 0.5) {
         result = bevy_raymarch(u.eye.xyz, ray_dir, max_dist);
     } else {

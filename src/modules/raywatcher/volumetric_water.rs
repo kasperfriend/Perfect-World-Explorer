@@ -2280,7 +2280,11 @@ fn sample_fft_disp(xz: vec2<f32>) -> vec3<f32> {
 }
 
 fn swell_height(xz: vec2<f32>, w_amp: f32, _time: f32) -> f32 {
-    return sample_fft_disp(xz).y * w_amp * 0.85;
+    // 2-step choppy horizontal Gerstner inversion gives true GodotOceanWaves pinched 3D crests.
+    let scale = w_amp * 1.15;
+    let d0 = sample_fft_disp(xz) * scale;
+    let d1 = sample_fft_disp(xz - d0.xz * 0.65) * scale;
+    return d1.y;
 }
 
 // Unidirectional forward-moving 3D curling wave barrel SDF (never rolls backwards from shore).
@@ -2340,7 +2344,7 @@ fn eval_waves_gerstner(
     jacobian: ptr<function, f32>,
 ) -> f32 {
     let dist_falloff = min(exp(-(dist - 150.0) * 0.007), 1.0);
-    let disp = sample_fft_disp(xz) * w_amp * 0.42 * dist_falloff;
+    let disp = sample_fft_disp(xz) * w_amp * 1.15 * dist_falloff;
 
     // Sample all 3 GodotOceanWaves cascades (bicubic/bilinear blend by pixels per meter).
     let uv0 = xz * (1.0 / 88.0);
@@ -2694,9 +2698,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // True 3D GodotOceanWaves FFT heightfield slab raymarch (real 3D crests even from side views).
+    // True 3D GodotOceanWaves choppy FFT heightfield raymarch (sub-meter near steps + 6-step bisection).
     let wave_h_raw = max(u.optics.x, 0.0);
-    let wave_env = max(wave_h_raw * 2.2, 0.35);
+    let wave_env = max(wave_h_raw * 3.0, 0.65);
+    let march_max = 280.0;
     var best_t = 1e20;
     var best_y = 0.0;
     var hit = false;
@@ -2705,9 +2710,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let h = u.water_heights[wi / 4u][wi % 4u];
         let y_lo = h - wave_env;
         let y_hi = h + wave_env;
-        // Slab interval where the ray passes through the 3D wave height envelope [y_lo, y_hi].
         var t_enter = 0.05;
-        var t_exit = min(scene_dist, 260.0);
+        var t_exit = min(scene_dist, march_max);
         if (abs(ray_dir.y) >= 1e-4) {
             let inv_y = 1.0 / ray_dir.y;
             let t0 = (y_lo - eye.y) * inv_y;
@@ -2718,7 +2722,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         if (t_enter >= t_exit) {
-            // Far water beyond 260m falls back cleanly to analytic plane intersection.
             if (abs(ray_dir.y) >= 1e-4) {
                 let t_far = (h - eye.y) / ray_dir.y;
                 if (t_far > 0.05 && t_far < best_t && t_far <= scene_dist) {
@@ -2732,23 +2735,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             continue;
         }
-        // Check far flat plane beyond raymarch cutoff when ray doesn't hit near waves.
         let march_end = min(t_exit, min(best_t, scene_dist));
-        let steps = select(18, 28, t_enter < 80.0);
-        let dt = (march_end - t_enter) / f32(steps);
-        var prev_t = t_enter;
-        var prev_d = (eye.y + ray_dir.y * prev_t) - (h + swell_height((eye + ray_dir * prev_t).xz, wave_h_raw, time));
+        let span = march_end - t_enter;
         var plane_hit = false;
-        if (dt > 0.001) {
+        if (span > 0.001) {
+            // Adaptive distance-concentrated stepping catches sharp 3D wave crests from side views.
+            let steps = 56;
+            var prev_t = t_enter;
+            var prev_d = (eye.y + ray_dir.y * prev_t) - (h + swell_height((eye + ray_dir * prev_t).xz, wave_h_raw, time));
             for (var si = 1; si <= steps; si = si + 1) {
-                let cur_t = t_enter + dt * f32(si);
+                let u_s = f32(si) / f32(steps);
+                // Quadratic bias packs dense sub-meter steps close to the camera while still reaching march_end.
+                let cur_t = t_enter + span * (u_s * u_s * 0.65 + u_s * 0.35);
                 let cp = eye + ray_dir * cur_t;
                 let cur_d = cp.y - (h + swell_height(cp.xz, wave_h_raw, time));
                 if (cur_d <= 0.0 && prev_d >= 0.0) {
-                    // 5-step binary bisection locks tightly onto the true 3D FFT crest/trough silhouette.
                     var lo = prev_t;
                     var hi = cur_t;
-                    for (var bi = 0; bi < 5; bi = bi + 1) {
+                    for (var bi = 0; bi < 6; bi = bi + 1) {
                         let mid = (lo + hi) * 0.5;
                         let mp = eye + ray_dir * mid;
                         let md = mp.y - (h + swell_height(mp.xz, wave_h_raw, time));
@@ -2758,7 +2762,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let hp = eye + ray_dir * ht;
                     if (ht > 0.05 && ht < best_t && ht <= scene_dist && hp.x >= b.x - 1.5 && hp.x <= b.y + 1.5 && hp.z >= b.z - 1.5 && hp.z <= b.w + 1.5) {
                         best_t = ht;
-                        best_y = h;
+                        best_y = hp.y;
                         hit = true;
                         plane_hit = true;
                     }
@@ -2768,9 +2772,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 prev_d = cur_d;
             }
         }
-        if (!plane_hit && abs(ray_dir.y) >= 1e-4) {
+        // Only fall back to analytic plane beyond the near 3D raymarch horizon (never flatten near crests).
+        if (!plane_hit && march_end >= march_max - 1.0 && abs(ray_dir.y) >= 1e-4) {
             let t_pl = (h - eye.y) / ray_dir.y;
-            if (t_pl > 0.05 && t_pl < best_t && t_pl <= scene_dist) {
+            if (t_pl >= march_max - 1.0 && t_pl > 0.05 && t_pl < best_t && t_pl <= scene_dist) {
                 let pp = eye + ray_dir * t_pl;
                 if (pp.x >= b.x - 1.5 && pp.x <= b.y + 1.5 && pp.z >= b.z - 1.5 && pp.z <= b.w + 1.5) {
                     best_t = t_pl;
