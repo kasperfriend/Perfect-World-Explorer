@@ -1512,8 +1512,8 @@ fn eval_oren_nayar(n: vec3<f32>, v_to_cam: vec3<f32>, l_dir: vec3<f32>, roughnes
     let cos_phi = clamp(dot(v_perp, l_perp) * inverseSqrt(max(dot(v_perp, v_perp) * dot(l_perp, l_perp), 1e-6)), 0.0, 1.0);
     let sin_alpha = sqrt(max(1.0 - min(ndl, ndv) * min(ndl, ndv), 0.0));
     let max_c = max(ndl, ndv);
-    let tan_beta = sqrt(max(1.0 - max_c * max_c, 0.0)) / max(max_c, 0.08);
-    return ndl * (a + b * cos_phi * sin_alpha * min(tan_beta, 2.2));
+    let tan_beta = sqrt(max(1.0 - max_c * max_c, 0.0)) / max(max_c, 0.14);
+    return ndl * (a + b * cos_phi * sin_alpha * min(tan_beta, 1.85));
 }
 
 // Subtle Beer-Lambert Rayleigh/Mie air extinction: blue scatters out slightly faster over distance.
@@ -2359,7 +2359,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
             if (sun_taps > 1u) {
-                let pcss_scale = select(0.75, clamp(h0.t / 18.0, 0.14, 1.45), hit0);
+                let far_damp = 1.0 - smoothstep(75.0, 140.0, dist) * 0.45;
+                let pcss_scale = select(0.70, clamp(h0.t / 20.0, 0.12, 1.30), hit0) * far_damp;
                 let r = sqrt(0.75) * spread_tan * pcss_scale;
                 let theta = 2.39996323 + rot_angle + f32(s) * 1.6180339;
                 let shadow_dir1 = normalize(params.sun_dir.xyz + sun_onb * vec3<f32>(cos(theta) * r, sin(theta) * r, 0.0));
@@ -2371,7 +2372,10 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             trans_tint = trans_tint / f32(sun_taps);
             // Enhancement #10: Foliage canopy depth & warm sun-dapple contrast.
             if (dot(trans_tint, vec3<f32>(1.0)) > 1e-4) {
-                trans_tint = trans_tint * vec3<f32>(1.06, 1.10, 0.90);
+                let tinted = trans_tint * vec3<f32>(1.06, 1.10, 0.90);
+                let orig_l = max(dot(trans_tint, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+                let new_l = max(dot(tinted, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+                trans_tint = min(tinted * clamp(orig_l / new_l, 0.80, 1.15), vec3<f32>(1.0));
             }
             // Enhancement #17: Distant terrain self-shadowing beyond near BLAS bubble (460..1400u).
             if (shadow > 0.5 && dist > 260.0 && params.lens.y > 500.0) {
@@ -2394,7 +2398,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             var bent = vec3<f32>(0.0);
             let inv_ao_r = 1.0 / max(ao_radius, 0.5);
             for (var i = 0u; i < ao_samples; i = i + 1u) {
-                let u1 = (f32(i) + next_f32(&state)) / f32(ao_samples);
+                let u1 = (f32(i) + 0.32 + next_f32(&state) * 0.35) / f32(ao_samples);
                 let phi = f32(i) * 2.39996323 + rot_angle + f32(s) * 0.7548776;
                 let r = sqrt(u1);
                 let d = onb * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
@@ -2402,14 +2406,16 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 if (ao_hit.index != 0xffffffffu) {
                     let t_norm = clamp(ao_hit.t * inv_ao_r, 0.0, 1.0);
                     let w_close = 1.0 - t_norm;
-                    let contact_boost = select(1.0, 1.18, ao_hit.t < 1.8);
+                    let crevice_w = 1.0 - smoothstep(0.1, 1.2, ao_hit.t);
+                    let contact_boost = 1.0 + crevice_w * 0.24;
                     occ_sum = occ_sum + clamp(w_close * sqrt(w_close) * contact_boost, 0.0, 1.0);
                 } else {
                     bent = bent + d;
                 }
             }
             open = mix(1.0, 1.0 - clamp(occ_sum / f32(ao_samples), 0.0, 1.0), ao_fade);
-            accum_bent_n = accum_bent_n + select(normal, normalize(bent), dot(bent, bent) > 1e-4);
+            let bent_fallback = normalize(mix(normal, vec3<f32>(0.0, 1.0, 0.0), 0.35));
+            accum_bent_n = accum_bent_n + select(bent_fallback, normalize(bent), dot(bent, bent) > 1e-4);
         } else {
             accum_bent_n = accum_bent_n + normal;
         }
@@ -3178,7 +3184,10 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let inv = 1.0 / f32(samples);
     let avg_shadow = accum_shadow * inv;
     let avg_open = accum_open * inv;
-    let avg_refl = accum_reflection * inv + point_light_halos;
+    let water_ndv = max(dot(normal, -view_dir), 0.0);
+    let water_edge_w = select(0.0, pow(1.0 - water_ndv, 3.0) * (1.0 - fog_t), is_water);
+    let water_sss_glow = mix(vec3<f32>(0.03, 0.09, 0.12), vec3<f32>(0.12, 0.16, 0.14), sun_strength) * water_edge_w * 0.38;
+    let avg_refl = accum_reflection * inv + point_light_halos + water_sss_glow;
     let bent_normal = select(normal, normalize(accum_bent_n), dot(accum_bent_n, accum_bent_n) > 1e-4);
     let avg_refl_dist = accum_refl_dist * inv;
     let cavity_boost = mix(1.22, 1.0, clamp(avg_open, 0.0, 1.0));
@@ -3223,13 +3232,15 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         let v_ao = select(1.0, avg_open * bent_sky * sky_portal_vis, bits_ao);
         let gi_active = bits_gi && !is_water && max_bounces >= 1u && params.tuning.w > 0.0 && gi_fade > 0.01;
         let amb_keep = select(1.0, mix(1.0, 0.30, gi_fade), gi_active);
-        let night_dark_scale = mix(0.28, 1.0, smoothstep(0.0, 0.25, sun_strength));
+        let night_dark_scale = mix(0.24, 1.0, smoothstep(0.0, 0.30, sun_strength));
         let separated_lf = (amb_base * v_ao * amb_keep * night_dark_scale + sun_base * v_sun) * point_shadow_mod;
         out_lf = mix(separated_lf, 1.0, fog_t);
-        // The raster base is already fogged by the client shader. Attenuate every
-        // additive RT contribution by the same eye-distance transmittance or GI
-        // and point lights remain visible beyond the client's fog end.
-        out_rgb = (avg_gi + point_lighting) * (1.0 - fog_t);
+        let mie_align = clamp(dot(view_dir, params.sun_dir.xyz) * 0.5 + 0.5, 0.0, 1.0);
+        let mie_tint = mix(vec3<f32>(0.95, 0.98, 1.05), vec3<f32>(1.06, 1.00, 0.93), mie_align * mie_align);
+        let aerial_w = smoothstep(45.0, 220.0, dist) * 0.32;
+        let tinted_gi = avg_gi * mix(vec3<f32>(1.0), mie_tint, aerial_w);
+        // Attenuate every additive RT contribution by eye-distance transmittance.
+        out_rgb = (tinted_gi + point_lighting) * (1.0 - fog_t);
     } else {
         let direct = select(vec3<f32>(0.0), params.sun_colour.xyz * (n_dot_l * avg_shadow), bits_lighting);
         let ambient = params.ambient.xyz * (avg_open * params.tuning.z);
@@ -3357,7 +3368,12 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         out_rgb = vec3<f32>(0.0);
         out_lf = 1.0;
     }
-    textureStore(out_colour, ip, vec4<f32>(out_rgb, out_lf));
+    // Sanitize NaN/Inf/negative spikes so temporal accumulation and bloom never flash black/white.
+    let safe_rgb = select(vec3<f32>(0.0), clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(12.0)), (out_rgb == out_rgb));
+    let safe_lf = select(1.0, clamp(out_lf, 0.0, 1.0), out_lf == out_lf);
+    let safe_refl = select(vec3<f32>(0.0), clamp(store_refl, vec3<f32>(0.0), vec3<f32>(10.0)), (store_refl == store_refl));
+    store_refl = safe_refl;
+    textureStore(out_colour, ip, vec4<f32>(safe_rgb, safe_lf));
     textureStore(out_guide, ip, vec4<f32>(avg_open, dist / params.lens.y, avg_shadow, roughness));
     textureStore(out_reflection, ip, vec4<f32>(store_refl, avg_refl_dist / params.lens.y));
     textureStore(out_normals, ip, vec4<f32>(normal, roughness));

@@ -605,8 +605,8 @@ float eval_oren_nayar(float3 n, float3 v_to_cam, float3 l_dir, float roughness) 
     float cos_phi = saturate(dot(v_perp, l_perp) * rsqrt(max(dot(v_perp, v_perp) * dot(l_perp, l_perp), 1e-6)));
     float sin_alpha = sqrt(max(1.0 - min(ndl, ndv) * min(ndl, ndv), 0.0));
     float max_c = max(ndl, ndv);
-    float tan_beta = sqrt(max(1.0 - max_c * max_c, 0.0)) / max(max_c, 0.08);
-    return ndl * (a + b * cos_phi * sin_alpha * min(tan_beta, 2.2));
+    float tan_beta = sqrt(max(1.0 - max_c * max_c, 0.0)) / max(max_c, 0.14);
+    return ndl * (a + b * cos_phi * sin_alpha * min(tan_beta, 1.85));
 }
 
 float3 air_extinction_rgb(float dist) {
@@ -1507,9 +1507,10 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             uint used_taps = 1u;
             if (do_tap2) {
                 used_taps = 2u;
-                float pcss_scale = sr0.occluded
-                    ? clamp(sr0.t_blocker / 18.0, 0.14, 1.45)
-                    : 0.75;
+                float far_damp = 1.0 - smoothstep(75.0, 140.0, dist) * 0.45;
+                float pcss_scale = (sr0.occluded
+                    ? clamp(sr0.t_blocker / 20.0, 0.12, 1.30)
+                    : 0.70) * far_damp;
                 float r = 0.8660254 * spread_tan * pcss_scale;
                 float theta = 2.39996323 + rot_angle + float(s) * 1.6180339;
                 float s_th, c_th;
@@ -1526,6 +1527,12 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             }
             shadow = vis_sum / float(used_taps);
             trans_tint /= float(used_taps);
+            if (dot(trans_tint, float3(1.0, 1.0, 1.0)) > 1e-4) {
+                float3 tinted = trans_tint * float3(1.06, 1.10, 0.90);
+                float orig_l = max(dot(trans_tint, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+                float new_l = max(dot(tinted, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+                trans_tint = min(tinted * clamp(orig_l / new_l, 0.80, 1.15), float3(1.0, 1.0, 1.0));
+            }
             // Enhancement #17: Distant terrain self-shadowing beyond near BLAS bubble (480..1400u).
             if (shadow > 0.5 && dist > 260.0 && params.lens.y > 500.0) {
                 float far_max_t = min(params.lens.y, 1400.0);
@@ -1550,7 +1557,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float3 bent = float3(0.0, 0.0, 0.0);
             float inv_ao_r = 1.0 / max(ao_radius, 0.5);
             for (uint i = 0u; i < ao_samples; i = i + 1u) {
-                float u1 = (float(i) + rand01(state)) / float(ao_samples);
+                float u1 = (float(i) + 0.32 + rand01(state) * 0.35) / float(ao_samples);
                 float phi = float(i) * 2.39996323 + rot_angle + float(s) * 0.7548776;
                 float r = sqrt(u1);
                 float s_phi, c_phi;
@@ -1561,15 +1568,16 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 if (ao_hit.index != 0xffffffffu) {
                     float t_norm = saturate(ao_hit.t * inv_ao_r);
                     float w_close = 1.0 - t_norm;
-                    // Extra crispness in tight contact crevices (< 1.8u)
-                    float contact_boost = (ao_hit.t < 1.8) ? 1.18 : 1.0;
+                    float crevice_w = 1.0 - smoothstep(0.1, 1.2, ao_hit.t);
+                    float contact_boost = 1.0 + crevice_w * 0.24;
                     occ_sum += saturate(w_close * sqrt(w_close) * contact_boost);
                 } else {
                     bent += d;
                 }
             }
             open = lerp(1.0, 1.0 - saturate(occ_sum / float(ao_samples)), ao_fade);
-            accum_bent_n += (dot(bent, bent) > 1e-4) ? normalize(bent) : normal;
+            float3 bent_fallback = normalize(lerp(normal, float3(0.0, 1.0, 0.0), 0.35));
+            accum_bent_n += (dot(bent, bent) > 1e-4) ? normalize(bent) : bent_fallback;
         } else {
             accum_bent_n += normal;
         }
@@ -2359,7 +2367,10 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     float avg_shadow = accum_shadow * inv;
     float avg_open = accum_open * inv;
     float3 bent_normal = (dot(accum_bent_n, accum_bent_n) > 1e-4) ? normalize(accum_bent_n) : normal;
-    float3 avg_refl = accum_reflection * inv + point_light_halos;
+    float water_ndv = max(dot(normal, -view_dir), 0.0);
+    float water_edge_w = is_water ? (pow(1.0 - water_ndv, 3.0) * (1.0 - fog_t)) : 0.0;
+    float3 water_sss_glow = lerp(float3(0.03, 0.09, 0.12), float3(0.12, 0.16, 0.14), sun_strength) * (water_edge_w * 0.38);
+    float3 avg_refl = accum_reflection * inv + point_light_halos + water_sss_glow;
     float avg_refl_dist = accum_refl_dist * inv;
     float cavity_boost = lerp(1.22, 1.0, saturate(avg_open));
     float3 avg_gi = accum_gi * (inv * cavity_boost) + sss_light;
@@ -2404,10 +2415,14 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         float v_ao = bits_ao ? (avg_open * bent_sky * sky_portal_vis) : 1.0;
         bool gi_active = bits_gi && !is_water && max_bounces >= 1u && params.tuning.w > 0.0 && gi_fade > 0.01;
         float amb_keep = gi_active ? lerp(1.0, 0.30, gi_fade) : 1.0;
-        float night_dark_scale = lerp(0.28, 1.0, smoothstep(0.0, 0.25, sun_strength));
+        float night_dark_scale = lerp(0.24, 1.0, smoothstep(0.0, 0.30, sun_strength));
         float separated_lf = (amb_base * v_ao * amb_keep * night_dark_scale + sun_base * v_sun) * point_shadow_mod;
         out_lf = lerp(separated_lf, 1.0, fog_t);
-        out_rgb = avg_gi + point_lighting;
+        float mie_align = saturate(dot(view_dir, params.sun_dir.xyz) * 0.5 + 0.5);
+        float3 mie_tint = lerp(float3(0.95, 0.98, 1.05), float3(1.06, 1.00, 0.93), mie_align * mie_align);
+        float aerial_w = smoothstep(45.0, 220.0, dist) * 0.32;
+        float3 tinted_gi = avg_gi * lerp(float3(1.0, 1.0, 1.0), mie_tint, aerial_w);
+        out_rgb = (tinted_gi + point_lighting) * (1.0 - fog_t);
     } else {
         float3 direct = bits_lighting ? (params.sun_colour.xyz * (n_dot_l * avg_shadow)) : float3(0.0, 0.0, 0.0);
         float3 ambient = params.ambient.xyz * (avg_open * params.tuning.z);
@@ -2544,7 +2559,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         out_rgb = float3(0.0, 0.0, 0.0);
         out_lf = 1.0;
     }
-    out_colour[id.xy] = float4(out_rgb, out_lf);
+    // Sanitize NaN/Inf/negative spikes so temporal accumulation and bloom never flash black/white.
+    float3 safe_rgb = any(isnan(out_rgb)) || any(isinf(out_rgb)) ? float3(0.0, 0.0, 0.0) : clamp(out_rgb, float3(0.0, 0.0, 0.0), float3(12.0, 12.0, 12.0));
+    float safe_lf = (isnan(out_lf) || isinf(out_lf)) ? 1.0 : clamp(out_lf, 0.0, 1.0);
+    store_refl = any(isnan(store_refl)) || any(isinf(store_refl)) ? float3(0.0, 0.0, 0.0) : clamp(store_refl, float3(0.0, 0.0, 0.0), float3(10.0, 10.0, 10.0));
+    out_colour[id.xy] = float4(safe_rgb, safe_lf);
     if (params.point_light_meta.w > 0.5) {
         out_guide[id.xy] = float4(avg_open, dist / params.lens.y, avg_shadow, roughness);
     }
