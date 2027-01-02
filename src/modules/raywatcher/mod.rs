@@ -1329,17 +1329,50 @@ impl Raywatcher {
         )
         .expect("writing Raywatcher settings into String is infallible");
         for (k, v) in [
-            ("volumetric_clouds_base_scale", self.settings.volumetric_clouds_base_scale),
-            ("volumetric_clouds_detail_scale", self.settings.volumetric_clouds_detail_scale),
-            ("volumetric_clouds_detail_strength", self.settings.volumetric_clouds_detail_strength),
-            ("volumetric_clouds_edge_softness", self.settings.volumetric_clouds_edge_softness),
-            ("volumetric_clouds_bottom_softness", self.settings.volumetric_clouds_bottom_softness),
-            ("volumetric_clouds_scattering_lerp", self.settings.volumetric_clouds_scattering_lerp),
-            ("volumetric_clouds_puff_scale", self.settings.volumetric_clouds_puff_scale),
-            ("volumetric_clouds_fluff_factor", self.settings.volumetric_clouds_fluff_factor),
-            ("volumetric_clouds_definition", self.settings.volumetric_clouds_definition),
-            ("volumetric_clouds_sparsity", self.settings.volumetric_clouds_sparsity),
-            ("volumetric_clouds_anvil_amount", self.settings.volumetric_clouds_anvil_amount),
+            (
+                "volumetric_clouds_base_scale",
+                self.settings.volumetric_clouds_base_scale,
+            ),
+            (
+                "volumetric_clouds_detail_scale",
+                self.settings.volumetric_clouds_detail_scale,
+            ),
+            (
+                "volumetric_clouds_detail_strength",
+                self.settings.volumetric_clouds_detail_strength,
+            ),
+            (
+                "volumetric_clouds_edge_softness",
+                self.settings.volumetric_clouds_edge_softness,
+            ),
+            (
+                "volumetric_clouds_bottom_softness",
+                self.settings.volumetric_clouds_bottom_softness,
+            ),
+            (
+                "volumetric_clouds_scattering_lerp",
+                self.settings.volumetric_clouds_scattering_lerp,
+            ),
+            (
+                "volumetric_clouds_puff_scale",
+                self.settings.volumetric_clouds_puff_scale,
+            ),
+            (
+                "volumetric_clouds_fluff_factor",
+                self.settings.volumetric_clouds_fluff_factor,
+            ),
+            (
+                "volumetric_clouds_definition",
+                self.settings.volumetric_clouds_definition,
+            ),
+            (
+                "volumetric_clouds_sparsity",
+                self.settings.volumetric_clouds_sparsity,
+            ),
+            (
+                "volumetric_clouds_anvil_amount",
+                self.settings.volumetric_clouds_anvil_amount,
+            ),
         ] {
             writeln!(out, "{k}={v}")
                 .expect("writing Raywatcher settings into String is infallible");
@@ -1619,7 +1652,8 @@ impl Raywatcher {
         if let Some(v) = get("volumetric_clouds_silver_lining").and_then(|v| v.parse().ok()) {
             s.volumetric_clouds_silver_lining = v;
         }
-        if let Some(v) = get("volumetric_clouds_style").and_then(|v| clouds::CloudStyle::parse(&v))
+        if let Some(v) =
+            get("volumetric_clouds_style").and_then(|v| clouds::CloudStyle::parse(&v))
         {
             s.volumetric_clouds_style = v;
         }

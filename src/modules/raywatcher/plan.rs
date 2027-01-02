@@ -668,8 +668,7 @@ impl Settings {
                 super::clouds::SILVER_LINING_RANGE.0,
                 super::clouds::SILVER_LINING_RANGE.1,
             );
-        self.volumetric_clouds_base_scale = finite_or(self.volumetric_clouds_base_scale, 1.5)
-            .clamp(
+        self.volumetric_clouds_base_scale = finite_or(self.volumetric_clouds_base_scale, 1.5).clamp(
                 super::clouds::BASE_SCALE_RANGE.0,
                 super::clouds::BASE_SCALE_RANGE.1,
             );
@@ -698,8 +697,7 @@ impl Settings {
                 super::clouds::SCATTERING_LERP_RANGE.0,
                 super::clouds::SCATTERING_LERP_RANGE.1,
             );
-        self.volumetric_clouds_puff_scale = finite_or(self.volumetric_clouds_puff_scale, 1.0)
-            .clamp(
+        self.volumetric_clouds_puff_scale = finite_or(self.volumetric_clouds_puff_scale, 1.0).clamp(
                 super::clouds::PUFF_SCALE_RANGE.0,
                 super::clouds::PUFF_SCALE_RANGE.1,
             );
@@ -708,8 +706,7 @@ impl Settings {
                 super::clouds::FLUFF_FACTOR_RANGE.0,
                 super::clouds::FLUFF_FACTOR_RANGE.1,
             );
-        self.volumetric_clouds_definition = finite_or(self.volumetric_clouds_definition, 0.70)
-            .clamp(
+        self.volumetric_clouds_definition = finite_or(self.volumetric_clouds_definition, 0.70).clamp(
                 super::clouds::DEFINITION_RANGE.0,
                 super::clouds::DEFINITION_RANGE.1,
             );
