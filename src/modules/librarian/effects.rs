@@ -589,7 +589,7 @@ mod tests {
             .map(|b| super::super::descriptions::keyed_strings(&b))
             .unwrap_or_default();
         let names = Names::new(&strings);
-        let mut tracks = std::collections::HashSet::new();
+        let mut tracks = ahash::AHashSet::new();
         for e in catalog.entries() {
             let skill = Names::is_skill_path(&e.path);
             assert!(!names.label(&e.path, skill).untranslated, "{}", e.path);

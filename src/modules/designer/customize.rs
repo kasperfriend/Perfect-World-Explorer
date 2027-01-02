@@ -937,7 +937,7 @@ impl PlayerCustomize {
 
 #[derive(Clone, Debug)]
 pub struct Ini {
-    values: std::collections::HashMap<(String, String), String>,
+    values: ahash::AHashMap<(String, String), String>,
 }
 impl Ini {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
@@ -945,7 +945,7 @@ impl Ini {
         if had_errors {
             return Err("character INI is not valid GBK text".into());
         }
-        let mut values = std::collections::HashMap::new();
+        let mut values = ahash::AHashMap::new();
         let mut section = String::new();
         for original in text.lines() {
             let line = original.trim();

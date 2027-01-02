@@ -12,9 +12,10 @@
 use crate::client_weather::{
     PrecipitationProfile, WeatherClock, WeatherSelection, RAIN, SNOW, SNOW_SPEED_SCALE,
 };
+use ahash::AHashMap as HashMap;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use std::{collections::HashMap, fs::File, path::Path};
+use std::{fs::File, path::Path};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]

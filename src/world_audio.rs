@@ -2,8 +2,8 @@
 //! Timing, attenuation and voice limits are viewer approximations.
 use crate::sound_key::asset_key;
 use crate::{music, pck, scene};
+use ahash::AHashMap as HashMap;
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -36,7 +36,7 @@ fn select(emitters: &[Emitter], pos: [f32; 3], yaw: f32, night_factor: f32) -> V
         return Vec::new();
     }
     let (sin, cos) = yaw.sin_cos();
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(emitters.len());
     for (index, e) in emitters.iter().enumerate() {
         let s = &e.sound;
         if e.asset.is_none()

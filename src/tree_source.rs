@@ -1,7 +1,7 @@
 //! Extraction shared by viewer automatic setup and diagnostics.
 use crate::{pck, scene};
+use ahash::AHashMap as HashMap;
 use std::{
-    collections::HashMap,
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,

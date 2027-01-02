@@ -5436,7 +5436,7 @@ impl RaywatcherGpu {
         temporal_colour: &wgpu::TextureView,
         temporal_moments: &wgpu::TextureView,
     ) -> Vec<wgpu::BindGroup> {
-        let mut groups = Vec::new();
+        let mut groups = Vec::with_capacity(MAX_PASSES);
         for i in 0..MAX_PASSES {
             // Pass 0 reads post-temporal output and writes directly into
             // the history pair. This is the same first-filter result that used

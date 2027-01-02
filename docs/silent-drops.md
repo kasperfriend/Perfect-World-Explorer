@@ -84,7 +84,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/objects.rs` | 362 | `ok-question` | **probe** | `.ok()?` |
 | `src/objects.rs` | 364 | `ok-question` | **probe** | `.ok()?;` |
 | `src/objects.rs` | 591 | `let-underscore` | **probe** | `let _ = std::fs::remove_file(&tmp_path);` |
-| `src/sky_gpu.rs` | 1559 | `else-continue` | **probe** | `} else {` |
+| `src/sky_gpu.rs` | 1560 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
 | `src/terrain_store.rs` | 70 | `ok-question` | **probe** | `let raw = fs::read(verified_sidecar_path(path)).ok()?;` |

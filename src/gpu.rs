@@ -5412,7 +5412,7 @@ impl Renderer {
             }
             let mut local_pages: Vec<Option<crate::world_objects::GpuPage>> =
                 (0..m.local_pages.len()).map(|_| None).collect();
-            let mut pending_uploads = Vec::new();
+            let mut pending_uploads = Vec::with_capacity(m.local_pages.len());
             for (index, (page, &key)) in m.local_pages.into_iter().zip(keys.iter()).enumerate() {
                 match reused.get_mut(&key).and_then(|pages| pages.pop()) {
                     Some(page) => {
